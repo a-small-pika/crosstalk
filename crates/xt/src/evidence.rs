@@ -25,9 +25,8 @@ fn folder(repo: &Repo, commit: &str) -> PathBuf {
     root(repo).join(&commit[..commit.len().min(12)])
 }
 
-/// Keep copies of `files` with the landing of `commit`. Returns where each
-/// one is kept. A name already kept there gets a number.
-pub fn add(repo: &Repo, commit: &str, files: &[PathBuf]) -> Result<Vec<PathBuf>> {
+/// Check that every evidence path is an existing file within [`MAX_FILE`].
+pub fn validate(files: &[PathBuf]) -> Result<()> {
     for file in files {
         let meta = fs::metadata(file).with_context(|| format!("the evidence file {} cannot be read", file.display()))?;
         if !meta.is_file() {
@@ -42,6 +41,20 @@ pub fn add(repo: &Repo, commit: &str, files: &[PathBuf]) -> Result<Vec<PathBuf>>
             );
         }
     }
+    Ok(())
+}
+
+/// Keep copies of `files` with the landing of `commit`. Returns where each
+/// one is kept. A name already kept there gets a number.
+pub fn add(repo: &Repo, commit: &str, files: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let kept = add_quiet(repo, commit, files)?;
+    let _ = crate::web::write(repo);
+    Ok(kept)
+}
+
+/// As [`add`], without rewriting the notes web page (for callers that write it once).
+pub fn add_quiet(repo: &Repo, commit: &str, files: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    validate(files)?;
     let dir = folder(repo, commit);
     fs::create_dir_all(&dir)?;
     let mut kept = Vec::new();
@@ -60,7 +73,6 @@ pub fn add(repo: &Repo, commit: &str, files: &[PathBuf]) -> Result<Vec<PathBuf>>
         fs::copy(file, &dest).with_context(|| format!("keeping {}", file.display()))?;
         kept.push(dest);
     }
-    let _ = crate::web::write(repo);
     Ok(kept)
 }
 
@@ -93,7 +105,7 @@ pub fn landing(repo: &Repo, which: Option<&str>) -> Result<crate::checks::Record
             landed
                 .iter()
                 .rev()
-                .find(|r| r.commit.starts_with(&c) || r.wire == c)
+                .find(|r| r.commit.starts_with(&c) || r.wire.to_lowercase() == c)
                 .cloned()
                 .with_context(|| format!("no landing on record matches `{c}`: give a landed commit or wire name, or `last`"))
         }

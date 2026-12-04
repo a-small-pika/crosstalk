@@ -25,6 +25,9 @@ pub struct WireStatus {
     pub age_days: u64,
     /// Some process has this folder, or something inside it, open.
     pub in_use: bool,
+    /// Only file browser or editor windows hold it, by its folders: nobody's
+    /// work, though it cannot be removed until they let go.
+    pub in_use_harmless: bool,
     /// What is using it, in words.
     pub in_use_by: Option<String>,
     /// The processes using it, as far as they can be named.
@@ -55,6 +58,9 @@ pub struct Measured {
     pub wires: Vec<(String, u64, u64)>,
     /// Crosstalk's own folders: (what, bytes owned, when measured).
     pub folders: Vec<(String, u64, u64)>,
+    /// Scratch folders: (folded path, bytes of their files, when measured).
+    #[serde(default)]
+    pub scratch: Vec<(String, u64, u64)>,
 }
 
 fn measured_file(repo: &Repo) -> PathBuf {
@@ -66,17 +72,22 @@ pub fn measured(repo: &Repo) -> Measured {
 }
 
 /// Keep what `xt du` measured. Wires that are gone are forgotten.
-pub fn save_measured(repo: &Repo, wires: &[(String, u64)], folders: &[(String, u64)]) {
+pub fn save_measured(repo: &Repo, wires: &[(String, u64)], folders: &[(String, u64)], scratch: &[(PathBuf, u64)]) {
     let now = now_unix();
-    let names: Vec<String> = repo.records().into_iter().map(|r| r.name).collect();
+    let records = repo.records();
+    let names: Vec<String> = records.iter().map(|r| r.name.clone()).collect();
     let mut m = measured(repo);
     m.wires.retain(|(n, _, _)| names.contains(n) && !wires.iter().any(|(w, _)| w == n));
     m.wires.extend(wires.iter().map(|(n, b)| (n.clone(), *b, now)));
     if !folders.is_empty() {
         m.folders = folders.iter().map(|(n, b)| (n.clone(), *b, now)).collect();
     }
+    let still: Vec<String> = records.iter().flat_map(|r| r.scratch.iter().map(|p| crate::procs::fold(p))).collect();
+    let fresh: Vec<(String, u64)> = scratch.iter().map(|(p, b)| (crate::procs::fold(p), *b)).collect();
+    m.scratch.retain(|(p, _, _)| still.contains(p) && !fresh.iter().any(|(f, _)| f == p));
+    m.scratch.extend(fresh.into_iter().map(|(p, b)| (p, b, now)));
     if let Ok(bytes) = serde_json::to_vec(&m) {
-        let _ = std::fs::write(measured_file(repo), bytes);
+        let _ = crate::repo::atomic_write(measured_file(repo), &bytes);
     }
 }
 
@@ -112,11 +123,15 @@ pub struct Report {
 
 pub fn gather(repo: &Repo, cwd: &Path) -> Result<Report> {
     let records = repo.records();
+    let record_folds: Vec<String> = records.iter().map(|r| crate::procs::fold(&r.path)).collect();
     let here = match wire::locate(repo, cwd) {
-        Some((root, _)) => match records.iter().find(|r| r.path == root) {
-            Some(r) => format!("wire {}", r.name),
-            None => "a wire".to_string(),
-        },
+        Some((root, _)) => {
+            let root_fold = crate::procs::fold(&root);
+            match records.iter().zip(&record_folds).find(|(_, f)| **f == root_fold) {
+                Some((r, _)) => format!("wire {}", r.name),
+                None => "a wire".to_string(),
+            }
+        }
         None if is_inside(cwd, &repo.main) => "main folder".to_string(),
         None => "outside the repository's folders".to_string(),
     };
@@ -124,10 +139,10 @@ pub fn gather(repo: &Repo, cwd: &Path) -> Result<Report> {
     let (managed, others): (Vec<Listed>, Vec<Listed>) =
         wire::list(repo)?.into_iter().partition(|w| w.kind != "unregistered");
     // Where each worktree stands, so a wire level with trunk needs no count.
-    let heads: Vec<(PathBuf, String)> = crate::git::worktrees(&repo.main)
+    let heads: Vec<(String, String)> = crate::git::worktrees(&repo.main)
         .unwrap_or_default()
         .into_iter()
-        .map(|w| (w.path, w.head))
+        .map(|w| (crate::procs::fold(&w.path), w.head))
         .collect();
     let now = now_unix();
     let users = wire::Users::look(repo);
@@ -139,38 +154,51 @@ pub fn gather(repo: &Repo, cwd: &Path) -> Result<Report> {
             managed
                 .into_par_iter()
                 .map(|w| {
-                    let uncommitted = wire::status(&w.path, &[]).map(|s| s.lines().count()).unwrap_or(0);
-                    let level = heads.iter().any(|(p, h)| *p == w.path && !trunk.is_empty() && *h == trunk);
-                    let counts = match level {
+                    let exists = w.path.is_dir();
+                    let w_fold = crate::procs::fold(&w.path);
+                    let uncommitted = if exists {
+                        wire::status(&w.path, &[]).map(|s| s.lines().count()).unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let level = exists && heads.iter().any(|(p, h)| *p == w_fold && !trunk.is_empty() && *h == trunk);
+                    let counts = match !exists || level {
                         true => "0 0".to_string(),
                         false => git(&w.path, ["rev-list", "--left-right", "--count", &format!("{trunk}...HEAD")])
                             .unwrap_or_default(),
                     };
                     let mut nums = counts.split_whitespace().filter_map(|n| n.parse::<u64>().ok());
                     let (behind, ahead) = (nums.next().unwrap_or(0), nums.next().unwrap_or(0));
-                    let record = records.iter().find(|r| r.path == w.path);
+                    let record = records.iter().zip(&record_folds).find(|(_, f)| **f == w_fold).map(|(r, _)| r);
                     let created = record.map(|r| r.created_unix).unwrap_or(now);
                     let from = record.and_then(|r| r.from.clone());
+                    // As `xt du` last measured them: walking a scratch folder
+                    // (a build's output) on every status would take long.
                     let scratch = record
                         .map(|r| {
                             r.scratch
                                 .iter()
-                                .map(|p| (p.clone(), p.exists().then(|| crate::fsclone::measure(p).1)))
+                                .map(|p| {
+                                    let folded = crate::procs::fold(p);
+                                    (p.clone(), sizes.scratch.iter().find(|(f, _, _)| *f == folded).map(|(_, b, _)| *b))
+                                })
                                 .collect()
                         })
                         .unwrap_or_default();
                     let owns = sizes.wires.iter().find(|(n, _, _)| *n == w.name).map(|(_, b, _)| *b);
-                    let used = users.of_named(&w.path);
-                    let clean = uncommitted == 0 && ahead == 0;
+                    let used = if exists { users.of_named(&w.path) } else { None };
+                    let in_use = used.is_some();
+                    let clean = exists && uncommitted == 0 && ahead == 0;
                     let landed = clean
                         && landings.iter().any(|r| r.wire == w.name && r.state == "landed" && r.when_unix >= created);
                     WireStatus {
-                        in_use: used.is_some(),
+                        in_use,
+                        in_use_harmless: used.as_ref().is_some_and(|u| u.harmless()),
                         in_use_by: used.as_ref().map(|u| u.describe()),
                         holders: used.map(|u| u.holders).unwrap_or_default(),
                         from,
                         landed,
-                        removable: false,
+                        removable: exists && uncommitted == 0 && ahead == 0 && !in_use && w.kind == "wire",
                         queued: record.is_some_and(|r| r.remove_when_free.is_some()),
                         owns,
                         scratch,
@@ -183,10 +211,6 @@ pub fn gather(repo: &Repo, cwd: &Path) -> Result<Report> {
                         behind,
                         age_days: now.saturating_sub(created) / 86_400,
                     }
-                })
-                .map(|mut s| {
-                    s.removable = s.uncommitted == 0 && s.ahead == 0 && !s.in_use && s.kind == "wire";
-                    s
                 })
                 .collect::<Vec<_>>()
         },
@@ -211,7 +235,7 @@ pub fn gather(repo: &Repo, cwd: &Path) -> Result<Report> {
                 }))
                 .filter(|(_, b)| *b >= 256 << 20)
                 .collect();
-            all.sort_by(|a, b| b.1.cmp(&a.1));
+            all.sort_by_key(|e| std::cmp::Reverse(e.1));
             all.truncate(5);
             all
         }
@@ -302,7 +326,11 @@ pub fn render(report: &Report, all: bool) -> String {
             versus,
             age,
             w.owns.map(|b| format!("  owns {}", crate::repo::human(b))).unwrap_or_default(),
-            if w.in_use { "  IN USE" } else { "" },
+            match (w.in_use, w.in_use_harmless) {
+                (true, true) => "  OPEN IN A WINDOW",
+                (true, false) => "  IN USE",
+                _ => "",
+            },
             match (&w.from, w.kind) {
                 (Some(from), _) => format!("  (from {from})"),
                 (None, "adopted") => "  (adopted)".to_string(),
@@ -311,7 +339,11 @@ pub fn render(report: &Report, all: bool) -> String {
             fate,
         ));
         for (path, bytes) in &w.scratch {
-            let size = bytes.map(crate::repo::human).unwrap_or_else(|| "gone".into());
+            let size = match (path.exists(), bytes) {
+                (false, _) => "gone".to_string(),
+                (true, Some(b)) => crate::repo::human(*b),
+                (true, None) => "not measured: `xt du`".to_string(),
+            };
             out.push_str(&format!("      {indent}scratch {} ({size})\n", path.display()));
         }
         // Who holds it, so that a leftover can be told from live work.

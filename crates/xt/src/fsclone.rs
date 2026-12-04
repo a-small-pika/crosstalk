@@ -151,10 +151,11 @@ mod sys {
         Ok(())
     }
 
-    /// The bytes of an open file that no other file shares, and how many
-    /// names the file has. `None` for the bytes when the volume cannot say
-    /// (it has no block sharing, so everything a file holds is its own).
-    pub fn own_bytes(file: &File, cluster: u64) -> io::Result<(Option<u64>, u32)> {
+    /// The bytes of an open file that no other file shares, how many names
+    /// the file has, and the runs of clusters it shares (see [`FileBlocks`]).
+    /// `None` for the bytes when the volume cannot say (it has no block
+    /// sharing, so everything a file holds is its own).
+    pub fn blocks(file: &File, cluster: u64, supports_clone: bool, buffer: &mut [u64]) -> io::Result<FileBlocks> {
         use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
         use windows_sys::Win32::System::Ioctl::{
             FSCTL_GET_RETRIEVAL_POINTERS_AND_REFCOUNT, RETRIEVAL_POINTERS_AND_REFCOUNT_BUFFER,
@@ -169,10 +170,13 @@ mod sys {
             return Err(io::Error::last_os_error());
         }
         let links = info.nNumberOfLinks;
+        let index = ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64;
+        let mut out = FileBlocks { own: None, links, index, shared: Vec::new() };
+        if !supports_clone {
+            return Ok(out);
+        }
         let mut own = 0u64;
         let mut start = 0i64;
-        // Room for 2,700 extents per call, as whole words so it is aligned.
-        let mut buffer = vec![0u64; 8192];
         let header = std::mem::size_of::<RETRIEVAL_POINTERS_AND_REFCOUNT_BUFFER>()
             - std::mem::size_of::<RETRIEVAL_POINTERS_AND_REFCOUNT_BUFFER_0>();
         loop {
@@ -195,12 +199,12 @@ mod sys {
             match error {
                 None | Some(MORE_DATA) => {}
                 // An empty file has no extents to list.
-                Some(HANDLE_EOF) => return Ok((Some(own), links)),
+                Some(HANDLE_EOF) => return Ok(FileBlocks { own: Some(own), ..out }),
                 // No reference counts on this volume.
-                Some(_) => return Ok((None, links)),
+                Some(_) => return Ok(out),
             }
             if (returned as usize) < header {
-                return Ok((Some(own), links));
+                return Ok(FileBlocks { own: Some(own), ..out });
             }
             // SAFETY: the volume filled the buffer with this layout.
             let head = unsafe { &*(buffer.as_ptr() as *const RETRIEVAL_POINTERS_AND_REFCOUNT_BUFFER) };
@@ -209,13 +213,18 @@ mod sys {
             let extents = unsafe { std::slice::from_raw_parts(head.Extents.as_ptr(), count) };
             let mut vcn = head.StartingVcn;
             for e in extents {
-                if e.Lcn >= 0 && e.ReferenceCount <= 1 {
-                    own += (e.NextVcn - vcn).max(0) as u64 * cluster;
+                let clusters = (e.NextVcn - vcn).max(0) as u64;
+                // A file with several names owns nothing alone: its blocks
+                // are shared by its names.
+                if e.Lcn >= 0 && e.ReferenceCount <= 1 && links <= 1 {
+                    own += clusters * cluster;
+                } else if e.Lcn >= 0 && clusters > 0 {
+                    out.shared.push((e.Lcn as u64, clusters));
                 }
                 vcn = e.NextVcn;
             }
             if error != Some(MORE_DATA) || count == 0 {
-                return Ok((Some(own), links));
+                return Ok(FileBlocks { own: Some(own), ..out });
             }
             start = vcn;
         }
@@ -267,9 +276,10 @@ mod sys {
     }
 
     /// Not measured here: the volume is not asked which blocks are shared.
-    pub fn own_bytes(file: &File, _cluster: u64) -> io::Result<(Option<u64>, u32)> {
+    pub fn blocks(file: &File, _cluster: u64, _supports_clone: bool, _buffer: &mut [u64]) -> io::Result<FileBlocks> {
         use std::os::unix::fs::MetadataExt;
-        Ok((None, file.metadata()?.nlink() as u32))
+        let meta = file.metadata()?;
+        Ok(FileBlocks { own: None, links: meta.nlink() as u32, index: meta.ino(), shared: Vec::new() })
     }
 }
 
@@ -521,6 +531,19 @@ pub fn clone_tree(src: &Path, dst: &Path, cloner: &Cloner, keep: Keep) -> io::Re
     })
 }
 
+/// What one file's blocks are, as the volume says.
+pub struct FileBlocks {
+    /// Bytes no other file shares; `None` where the volume cannot say.
+    pub own: Option<u64>,
+    /// How many names the file has.
+    pub links: u32,
+    /// The file's number on its volume, the same for every name it has.
+    pub index: u64,
+    /// Runs of clusters it shares with other files, or, for a file with
+    /// several names, every run it has: (first cluster, how many).
+    pub shared: Vec<(u64, u64)>,
+}
+
 /// What a folder holds on its own, for `xt du`.
 #[derive(Debug, Default, Clone, serde::Serialize)]
 pub struct Footprint {
@@ -534,13 +557,59 @@ pub struct Footprint {
     pub hard_linked: u64,
     /// The volume said which blocks are shared.
     pub measured: bool,
+    /// What it shares with other files, for [`Shared`] to count once.
+    #[serde(skip)]
+    pub shared: Shared,
+}
+
+/// Blocks several files share, gathered from many folders and counted once:
+/// runs of clusters where the volume names them, and files with several
+/// names where it does not.
+#[derive(Debug, Default, Clone)]
+pub struct Shared {
+    runs: Vec<(u64, u64)>,
+    /// (file number, bytes it takes up), for files with several names on a
+    /// volume that does not list clusters.
+    files: Vec<(u64, u64)>,
+    cluster: u64,
+}
+
+impl Shared {
+    pub fn add(&mut self, other: &Shared) {
+        self.runs.extend_from_slice(&other.runs);
+        self.files.extend_from_slice(&other.files);
+        self.cluster = self.cluster.max(other.cluster);
+    }
+
+    /// The bytes these blocks take up, each counted once.
+    pub fn bytes(&self) -> u64 {
+        let mut runs = self.runs.clone();
+        runs.sort_unstable();
+        let (mut clusters, mut end) = (0u64, 0u64);
+        for (start, len) in runs {
+            let stop = start + len;
+            if stop <= end {
+                continue;
+            }
+            clusters += stop - start.max(end);
+            end = stop;
+        }
+        let mut files = self.files.clone();
+        files.sort_unstable();
+        files.dedup_by_key(|f| f.0);
+        clusters * self.cluster + files.iter().map(|f| f.1).sum::<u64>()
+    }
 }
 
 /// What `root` holds on its own: files are asked which of their blocks no
 /// other file shares, on every core. Hard links to a base, and folders that
 /// are links, are left out: they belong to the base. Rounded to clusters.
+/// What files share is kept aside, so that it can be counted once over many
+/// folders.
 pub fn footprint(root: &Path) -> Footprint {
-    let cluster = volume_info(root).map(|v| v.cluster).unwrap_or(4096);
+    let vol = volume_info(root).ok();
+    let cluster = vol.as_ref().map(|v| v.cluster).unwrap_or(4096);
+    let supports_clone = vol.as_ref().is_some_and(|v| v.supports_clone);
     let files: Vec<(PathBuf, u64)> = walkdir::WalkDir::new(root)
         .follow_links(false)
         .into_iter()
@@ -551,33 +620,49 @@ pub fn footprint(root: &Path) -> Footprint {
             (e.into_path(), len)
         })
         .collect();
-    let rows: Vec<(u64, u64, bool, Option<bool>)> = files
+    // (size, own bytes, several names, measured, what it shares)
+    type Row = (u64, u64, bool, Option<bool>, Option<FileBlocks>);
+    let rows: Vec<Row> = files
         .par_iter()
-        .map(|(path, len)| {
-            let mut open = OpenOptions::new();
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::OpenOptionsExt;
-                // Attributes only, sharing everything: never in anyone's way.
-                open.access_mode(0x80).share_mode(7);
-            }
-            #[cfg(not(windows))]
-            open.read(true);
-            let Ok(file) = open.open(path) else { return (*len, 0, false, None) };
-            match sys::own_bytes(&file, cluster) {
-                Ok((_, links)) if links > 1 => (*len, 0, true, None),
-                Ok((Some(own), _)) => (*len, own, false, Some(true)),
-                Ok((None, _)) => (*len, len.div_ceil(cluster) * cluster, false, Some(false)),
-                Err(_) => (*len, 0, false, None),
-            }
-        })
+        .map_init(
+            || if supports_clone { vec![0u64; 8192] } else { Vec::new() },
+            |buffer, (path, len)| {
+                let mut open = OpenOptions::new();
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::OpenOptionsExt;
+                    // Attributes only, sharing everything: never in anyone's way.
+                    open.access_mode(0x80).share_mode(7);
+                }
+                #[cfg(not(windows))]
+                open.read(true);
+                let Ok(file) = open.open(path) else { return (*len, 0, false, None, None) };
+                match sys::blocks(&file, cluster, supports_clone && *len > 0, buffer) {
+                    Ok(b) if b.links > 1 => (*len, 0, true, None, Some(b)),
+                    Ok(b) => match b.own {
+                        Some(own) => (*len, own, false, Some(true), Some(b)),
+                        None => (*len, len.div_ceil(cluster) * cluster, false, Some(false), None),
+                    },
+                    Err(_) => (*len, 0, false, None, None),
+                }
+            },
+        )
         .collect();
     let mut out = Footprint { files: rows.len() as u64, ..Footprint::default() };
-    for (len, own, hard, measured) in rows {
+    out.shared.cluster = cluster;
+    for (len, own, hard, measured, blocks) in rows {
         out.logical += len;
         out.owned += own;
         out.hard_linked += hard as u64;
         out.measured |= measured == Some(true);
+        if let Some(b) = blocks {
+            match (b.own.is_none() && b.links > 1, b.shared.is_empty()) {
+                // No clusters to name: the file itself, by its number.
+                (true, _) => out.shared.files.push((b.index, len.div_ceil(cluster) * cluster)),
+                (false, false) => out.shared.runs.extend(b.shared),
+                (false, true) => {}
+            }
+        }
     }
     out
 }
@@ -592,4 +677,21 @@ pub fn measure(root: &Path) -> (u64, u64) {
         }
     }
     (files, bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_blocks_are_counted_once_however_many_files_name_them() {
+        let mut a = Shared { runs: vec![(100, 10), (300, 5)], files: vec![(7, 4096)], cluster: 4096 };
+        // Another folder names part of the same run, one run reaching past
+        // it, a new run, and the same file with several names again.
+        let b = Shared { runs: vec![(104, 4), (108, 6), (500, 1)], files: vec![(7, 4096), (9, 8192)], cluster: 4096 };
+        a.add(&b);
+        // Clusters 100-113, 300-304 and 500; files 7 and 9 once each.
+        assert_eq!(a.bytes(), (14 + 5 + 1) * 4096 + 4096 + 8192);
+        assert_eq!(Shared::default().bytes(), 0);
+    }
 }

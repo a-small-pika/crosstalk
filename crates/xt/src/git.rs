@@ -109,9 +109,18 @@ fn is_object_id(text: &str) -> bool {
 /// and left to Git. Reading two small files takes microseconds; starting Git
 /// to do it takes thirty to a hundred milliseconds, on nearly every command.
 pub fn stored_ref(common: &Path, name: &str) -> Stored {
-    if common.join("reftable").exists() {
+    if !common.is_dir() || common.join("reftable").exists() {
         return Stored::Unknown;
     }
+    let packed = match std::fs::read_to_string(common.join("packed-refs")) {
+        Ok(text) => Some(Ok(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Err(())),
+        Err(_) => None,
+    };
+    stored_ref_with_packed(common, name, packed.as_ref().map(|r| r.as_deref().ok()))
+}
+
+fn stored_ref_with_packed(common: &Path, name: &str, packed: Option<Option<&str>>) -> Stored {
     let mut name = name.to_string();
     for _ in 0..5 {
         match std::fs::read_to_string(common.join(&name)) {
@@ -126,16 +135,16 @@ pub fn stored_ref(common: &Path, name: &str) -> Stored {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => return Stored::Unknown,
         }
-        return match std::fs::read_to_string(common.join("packed-refs")) {
-            Ok(packed) => packed
+        return match packed {
+            Some(Some(packed)) => packed
                 .lines()
                 .find_map(|line| {
                     let (oid, stored) = line.split_once(' ')?;
                     (stored == name && is_object_id(oid)).then(|| Stored::At(oid.to_string()))
                 })
                 .unwrap_or(Stored::Absent),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Stored::Absent,
-            Err(_) => Stored::Unknown,
+            Some(None) => Stored::Absent,
+            None => Stored::Unknown,
         };
     }
     Stored::Unknown
@@ -159,6 +168,12 @@ fn worktrees_from_files(main: &Path) -> Option<Vec<Worktree>> {
     if !common.is_dir() || common.join("reftable").exists() {
         return None;
     }
+    let packed = match std::fs::read_to_string(common.join("packed-refs")) {
+        Ok(text) => Some(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
+        Err(_) => None,
+    };
+    let packed_ref = packed.as_ref().map(|o| o.as_deref());
     // `HEAD` names a branch, or holds a commit when detached.
     let head_of = |dir: &Path| -> Option<(String, Option<String>)> {
         let text = std::fs::read_to_string(dir.join("HEAD")).ok()?;
@@ -166,7 +181,7 @@ fn worktrees_from_files(main: &Path) -> Option<Vec<Worktree>> {
         match text.strip_prefix("ref:") {
             Some(target) => {
                 let target = target.trim();
-                let commit = match stored_ref(&common, target) {
+                let commit = match stored_ref_with_packed(&common, target, packed_ref) {
                     Stored::At(oid) => oid,
                     // A branch with no commit yet.
                     Stored::Absent => String::new(),
@@ -189,7 +204,22 @@ fn worktrees_from_files(main: &Path) -> Option<Vec<Worktree>> {
         // `gitdir` holds the path of the worktree's own `.git` file.
         let pointer = std::fs::read_to_string(dir.join("gitdir")).ok()?;
         let pointer = pointer.trim();
-        let dot_git = if Path::new(pointer).is_absolute() { PathBuf::from(pointer) } else { dir.join(pointer) };
+        let dot_git = if Path::new(pointer).is_absolute() {
+            PathBuf::from(pointer)
+        } else {
+            let joined = dir.join(pointer);
+            let mut clean = PathBuf::new();
+            for part in joined.components() {
+                match part {
+                    std::path::Component::CurDir => {}
+                    std::path::Component::ParentDir => {
+                        clean.pop();
+                    }
+                    other => clean.push(other.as_os_str()),
+                }
+            }
+            clean
+        };
         let path = dot_git.parent()?.to_path_buf();
         let (head, branch) = head_of(&dir)?;
         rest.push(Worktree { path, head, branch, locked: dir.join("locked").exists() });
@@ -250,12 +280,25 @@ where
     }
     let started = std::time::Instant::now();
     let mut child = c.spawn().with_context(|| "could not start git")?;
-    child.stdin.take().expect("piped stdin").write_all(input)?;
-    let out = child.wait_with_output()?;
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    // Write stdin on a worker thread while the main thread drains stdout and
+    // stderr, so commands that write while reading (cat-file --batch-check,
+    // update-index/checkout-index) cannot deadlock on full pipe buffers.
+    let (write_res, out) = std::thread::scope(|s| {
+        let writer = s.spawn(move || -> std::io::Result<()> {
+            let res = stdin.write_all(input);
+            drop(stdin);
+            res
+        });
+        let out = child.wait_with_output();
+        (writer.join().unwrap_or(Ok(())), out)
+    });
+    let out = out?;
     crate::trace::git_call(&args, started);
     if !out.status.success() {
         bail!("git failed: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
+    write_res.context("writing to git stdin")?;
     Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
 }
 

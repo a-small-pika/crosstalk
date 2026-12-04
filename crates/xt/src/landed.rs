@@ -111,13 +111,13 @@ pub fn mark_for_removal(repo: &Repo, name: &str, head: &str) -> Result<()> {
 }
 
 fn queue(repo: &Repo, name: &str, head: &str) -> Result<()> {
-    let mut rec = repo.records().into_iter().find(|r| r.name == name).ok_or_else(|| anyhow::anyhow!("not registered"))?;
+    let mut rec = repo.record(name).ok_or_else(|| anyhow::anyhow!("not registered"))?;
     rec.remove_when_free = Some(head.to_string());
     repo.save_record(&rec)
 }
 
 fn unqueue(repo: &Repo, name: &str) {
-    if let Some(mut rec) = repo.records().into_iter().find(|r| r.name == name) {
+    if let Some(mut rec) = repo.record(name) {
         rec.remove_when_free = None;
         let _ = repo.save_record(&rec);
     }
@@ -146,13 +146,13 @@ pub enum Freed {
 pub fn remove_if_free(repo: &Repo, users: &wire::Users, name: &str) -> Freed {
     // Two removers of one wire take turns.
     let Ok(Some(_turn)) = crate::slots::try_named(repo, &format!("remove-{}", dir_name(name))) else { return Freed::InUse };
-    let Some(rec) = repo.records().into_iter().find(|r| r.name == name) else { return Freed::Done("it is gone".into()) };
+    let Some(rec) = repo.record(name) else { return Freed::Done("it is gone".into()) };
     let Some(landed) = rec.remove_when_free.clone() else { return Freed::Done("it is no longer marked".into()) };
     if !rec.path.is_dir() {
         repo.remove_record(name);
         return Freed::Done("its folder is gone".into());
     }
-    let head = git(&rec.path, ["rev-parse", "HEAD"]).unwrap_or_default();
+    let Ok(head) = git(&rec.path, ["rev-parse", "HEAD"]) else { return Freed::InUse };
     let trunk = repo.trunk_commit().unwrap_or_default();
     if head != landed && !git_ok(&repo.main, ["merge-base", "--is-ancestor", &head, &trunk]) {
         unqueue(repo, name);
@@ -165,10 +165,17 @@ pub fn remove_if_free(repo: &Repo, users: &wire::Users, name: &str) -> Freed {
         unqueue(repo, name);
         return Freed::Done("it has uncommitted work, so it stays".into());
     }
-    match wire::drop_wire(repo, name, false) {
+    match wire::drop_wire_in_turn(repo, name, false) {
         Ok(d) => Freed::Removed(wire::describe_drop(&d)),
-        // Usually something took hold of it between the look and the removal.
-        Err(_) => Freed::InUse,
+        Err(e) => {
+            let text = format!("{e:#}");
+            if text.contains("keep list") || text.contains("scratch folders") {
+                unqueue(repo, name);
+                return Freed::Done(format!("could not remove automatically: {}", text.lines().next().unwrap_or("")));
+            }
+            // Usually something took hold of it between the look and the removal.
+            Freed::InUse
+        }
     }
 }
 

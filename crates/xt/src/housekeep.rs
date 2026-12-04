@@ -325,22 +325,41 @@ fn due(repo: &Repo) -> bool {
     true
 }
 
-/// After a build in slot `index`, which the caller still holds: trim that
-/// slot's folder, then, at most every few minutes, the compile cache and
-/// the slots nothing is building in, and make room if the volume is short.
-pub fn after_build(repo: &Repo, index: Option<usize>) -> (Freed, Option<Room>) {
-    let mut out = Freed::default();
-    if let Some(index) = index {
-        out.add(trim_slot(repo, index));
+/// Trim only the slot the caller just built in (still holding that slot).
+pub fn after_slot(repo: &Repo, index: Option<usize>) -> Freed {
+    match index {
+        Some(index) => trim_slot(repo, index),
+        None => Freed::default(),
     }
-    if due(repo) {
+}
+
+/// Global periodic housekeeping and low-disk room recovery, called *after* the
+/// build slot is released so waiting builds are not blocked. Runs at most one
+/// global pass at a time across processes.
+pub fn after_build_global(repo: &Repo, already_trimmed: Option<usize>) -> (Freed, Option<Room>) {
+    let Ok(Some(_guard)) = crate::slots::try_named(repo, "housekeep") else {
+        return (Freed::default(), None);
+    };
+    let mut out = Freed::default();
+    let is_due = due(repo);
+    let low = crate::volume::space(repo).is_some_and(|s| s.low);
+    if is_due && !low {
         out.add(trim_cache(repo));
-        let (taken, _) = take_free_slots(repo, index);
-        for (i, _slot) in taken.iter().filter(|(i, _)| Some(*i) != index) {
-            out.add(trim_slot(repo, *i));
+        // Trim other idle slots one at a time, only while nobody is waiting in
+        // line for a build slot.
+        if crate::slots::waiting(repo).is_empty() {
+            for i in 0..repo.build_slots() {
+                if Some(i) == already_trimmed || !crate::slots::waiting(repo).is_empty() {
+                    continue;
+                }
+                if let Ok(Some(_slot)) = crate::slots::try_index(repo, i, "xt", "trimming warm build folder") {
+                    out.add(trim_slot(repo, i));
+                }
+            }
         }
     }
-    (out, make_room(repo, index))
+    let room = if low { make_room(repo, None) } else { None };
+    (out, room)
 }
 
 /// What making room did.
@@ -405,6 +424,12 @@ pub fn make_room(repo: &Repo, holding: Option<usize>) -> Option<Room> {
                     f.bytes += bytes;
                 }
             }
+            for (gone, bytes) in crate::landed::superseded(&profile.join("deps")) {
+                if fs::remove_file(&gone).is_ok() {
+                    f.programs += 1;
+                    f.bytes += bytes;
+                }
+            }
             freed.add(f);
             candidates.extend(folders.into_iter().filter(|f| f.path.exists()).map(|f| (f.last, f.path, false)));
         }
@@ -412,9 +437,18 @@ pub fn make_room(repo: &Repo, holding: Option<usize>) -> Option<Room> {
     candidates.extend(crate::rustcache::kept(repo).into_iter().map(|k| (k.last, k.path, true)));
     candidates.sort_by_key(|(last, _, _)| *last);
     let recent = SystemTime::now() - RECENT;
+    let mut since_check = 0usize;
+    let mut removed_since_check = 0u64;
     for (last, path, compile) in candidates {
-        if free_now(repo) >= wanted || last > recent {
+        if last > recent {
             break;
+        }
+        if since_check == 0 || since_check >= 8 || removed_since_check >= (64 << 20) {
+            if free_now(repo) >= wanted {
+                break;
+            }
+            since_check = 0;
+            removed_since_check = 0;
         }
         let removed = match compile {
             true => crate::rustcache::remove(&path),
@@ -422,6 +456,8 @@ pub fn make_room(repo: &Repo, holding: Option<usize>) -> Option<Room> {
         };
         if let Some(bytes) = removed {
             freed.bytes += bytes;
+            since_check += 1;
+            removed_since_check += bytes;
             match compile {
                 true => freed.compiles += 1,
                 false => freed.folders += 1,
@@ -445,11 +481,21 @@ pub fn says_disk_full(text: &str) -> bool {
         || lower.contains("os error 28)")
 }
 
-/// Whether a log file says so, from its last part.
+/// Whether a log file says so, from its last 256 KB (without reading a huge
+/// log file completely into memory).
 pub fn log_says_disk_full(log: &Path) -> bool {
-    let Ok(bytes) = fs::read(log) else { return false };
-    let tail = &bytes[bytes.len().saturating_sub(256 * 1024)..];
-    says_disk_full(&String::from_utf8_lossy(tail))
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = fs::File::open(log) else { return false };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = len.saturating_sub(256 * 1024);
+    if f.seek(SeekFrom::Start(start)).is_err() {
+        return false;
+    }
+    let mut bytes = Vec::with_capacity((len - start) as usize);
+    if f.read_to_end(&mut bytes).is_err() {
+        return false;
+    }
+    says_disk_full(&String::from_utf8_lossy(&bytes))
 }
 
 #[cfg(test)]

@@ -88,7 +88,7 @@ pub fn trunk_branch(repo: &Repo) -> Result<String> {
     )?;
     let mut cfg = repo.cfg.clone();
     cfg.trunk_branch = branch.clone();
-    fs::write(repo.state.join("config.json"), serde_json::to_vec_pretty(&cfg)?).context("recording the trunk branch")?;
+    crate::repo::atomic_write(repo.state.join("config.json"), serde_json::to_vec_pretty(&cfg)?).context("recording the trunk branch")?;
     eprintln!("crosstalk: recorded `{branch}` as the trunk branch (`xt init --trunk-branch <name>` changes it)");
     Ok(branch)
 }
@@ -178,15 +178,18 @@ fn follow_main(repo: &Repo, branch: &str, trunk: &str, behind: &str) -> (bool, S
         return (false, "the main folder has commits trunk lacks".into());
     }
     // Git overwrites ignored files without asking, so look first.
-    let added = git(&repo.main, ["diff", "--name-only", "--diff-filter=A", &head, trunk]).unwrap_or_default();
-    let blocked: Vec<&str> = added
-        .lines()
-        .filter(|f| !f.is_empty() && repo.main.join(f).exists())
-        .filter(|f| !git_ok(&repo.main, ["ls-files", "--error-unmatch", "--", f]))
-        .take(5)
-        .collect();
-    if !blocked.is_empty() {
-        return (false, format!("untracked files are in the way: {}", blocked.join(", ")));
+    let added = git(&repo.main, ["diff", "--name-only", "--no-renames", "-z", "--diff-filter=A", &head, trunk])
+        .unwrap_or_default();
+    let existing: Vec<&str> = added.split('\0').filter(|f| !f.is_empty() && repo.main.join(f).exists()).collect();
+    if !existing.is_empty() {
+        let mut args = vec!["ls-files", "-z", "--"];
+        args.extend(existing.iter().copied());
+        let tracked = git(&repo.main, args).unwrap_or_default();
+        let tracked: std::collections::HashSet<&str> = tracked.split('\0').filter(|f| !f.is_empty()).collect();
+        let blocked: Vec<&str> = existing.into_iter().filter(|f| !tracked.contains(f)).take(5).collect();
+        if !blocked.is_empty() {
+            return (false, format!("untracked files are in the way: {}", blocked.join(", ")));
+        }
     }
     // Git's own fast-forward: a local change to a file that has to change
     // stops it with nothing written.
@@ -249,6 +252,8 @@ struct Job<'a> {
     retries: u32,
     /// Files to keep with the landing as evidence of what was verified.
     evidence: Vec<PathBuf>,
+    /// Whether `--keep-wire` was passed.
+    keep_wire: bool,
 }
 
 impl Job<'_> {
@@ -256,7 +261,12 @@ impl Job<'_> {
     /// the changed files no limited check covers. The wire's own checks
     /// (`xt plug --check`, `xt wire check add`) run with the repository's.
     fn checks_for(&self, merged: &str) -> Coverage {
-        let all: Vec<Check> = self.repo.cfg.checks.iter().cloned().chain(self.own_checks.iter().cloned()).collect();
+        let mut all: Vec<Check> = self.repo.cfg.checks.clone();
+        for c in &self.own_checks {
+            if !all.iter().any(|existing| existing.run == c.run && existing.paths == c.paths) {
+                all.push(c.clone());
+            }
+        }
         if all.iter().all(|c| c.paths.is_empty()) {
             return Coverage { run: all, skipped: Vec::new(), uncovered: Vec::new() };
         }
@@ -290,9 +300,7 @@ impl Job<'_> {
                 ms: self.started.elapsed().as_millis() as u64,
                 description: self
                     .repo
-                    .records()
-                    .into_iter()
-                    .find(|r| r.name == self.name)
+                    .record(self.name)
                     .map(|r| r.about())
                     .unwrap_or_default(),
                 author: Some(crate::ident::Author::here(Some(self.repo), self.name)),
@@ -314,17 +322,21 @@ impl Job<'_> {
         // fails a plug that passed.
         let evidence = match self.evidence.is_empty() {
             true => Vec::new(),
-            false => crate::evidence::add(repo, commit, &self.evidence).unwrap_or_else(|e| {
+            false => crate::evidence::add_quiet(repo, commit, &self.evidence).unwrap_or_else(|e| {
                 eprintln!("crosstalk: the evidence could not be kept: {e:#}");
                 Vec::new()
             }),
         };
         // `commit` was made on top of `onto`, so a folder at `onto` is behind it.
         let (main_followed, main_note) = follow_main(repo, &from.branch, commit, &from.onto);
-        let (wire_followed, wire_note) = follow_wire(repo, self.root, self.head, commit);
+        let will_drop = repo.cfg.drop_after_plug && !self.keep_wire;
+        let (wire_followed, wire_note) = match will_drop {
+            true => (false, String::new()),
+            false => follow_wire(repo, self.root, self.head, commit),
+        };
         // Tasks this wire is working on get a line saying so, which is what
         // tells a later reader that "doing" may mean "landed".
-        crate::tasks::note_landing(repo, self.name, commit);
+        crate::tasks::note_landing(repo, self.name, commit, &from.onto);
         Ok(Outcome::Landed {
             commit: commit.to_string(),
             main_followed,
@@ -372,16 +384,29 @@ fn follow_wire(repo: &Repo, root: &Path, head: &str, commit: &str) -> (bool, Str
 /// soon as nothing uses it.
 pub fn plug(repo: &Repo, root: &Path, name: &str, options: &PlugOptions) -> Result<Outcome> {
     let keep_wire = options.keep_wire;
-    for file in &options.evidence {
-        if !file.is_file() {
-            bail!("the evidence file {} does not exist. Nothing was plugged.", file.display());
-        }
-    }
+    crate::evidence::validate(&options.evidence).context("Nothing was plugged.")?;
+    let head = git(root, ["rev-parse", "HEAD"]).ok();
     let mut outcome = plug_in_queue(repo, root, name, options)?;
-    if let Outcome::Landed { commit, wire_after, trunk_check_started, .. } = &mut outcome {
+    if let Outcome::Landed {
+        commit,
+        wire_followed,
+        wire_note,
+        wire_after,
+        trunk_check_started,
+        ..
+    } = &mut outcome
+    {
         // Other wires that were waiting to be removed may be free now.
         crate::landed::sweep(repo);
-        *wire_after = Some(crate::landed::after_landing(repo, root, name, commit, keep_wire));
+        let after = crate::landed::after_landing(repo, root, name, commit, keep_wire);
+        if repo.cfg.drop_after_plug && !keep_wire && !matches!(after, crate::landed::After::Removed { .. }) {
+            if let Some(head) = &head {
+                let (followed, note) = follow_wire(repo, root, head, commit);
+                *wire_followed = followed;
+                *wire_note = note;
+            }
+        }
+        *wire_after = Some(after);
         *trunk_check_started = crate::trunkcheck::start_if_due(repo);
         let _ = crate::web::write(repo);
     }
@@ -411,9 +436,7 @@ fn plug_in_queue(repo: &Repo, root: &Path, name: &str, options: &PlugOptions) ->
         id: format!("{}-{}", now_unix(), std::process::id()),
         started,
         own_checks: repo
-            .records()
-            .into_iter()
-            .find(|r| r.name == name)
+            .record(name)
             .map(|r| r.checks)
             .unwrap_or_default()
             .iter()
@@ -422,6 +445,7 @@ fn plug_in_queue(repo: &Repo, root: &Path, name: &str, options: &PlugOptions) ->
             .collect(),
         retries: options.retries,
         evidence: options.evidence.clone(),
+        keep_wire: options.keep_wire,
     };
     // Two questions for Git, asked at the same time: is there anything to
     // plug, and does it merge.
@@ -472,7 +496,7 @@ fn plug_in_queue(repo: &Repo, root: &Path, name: &str, options: &PlugOptions) ->
     // lane's own, which is how their times are told from the base's.
     let before = SystemTime::now();
     let lane = cargo::lane_path(repo);
-    let made = wire::materialize(repo, &lane, &from.onto, None, false, false).context("preparing the gate lane")?;
+    let made = wire::materialize(repo, &lane, &from.onto, None, false, false, true).context("preparing the gate lane")?;
     let outcome = in_lane(&job, &lane, commit.as_deref(), &made, before);
     wire::dematerialize(repo, &lane);
     // A failure may not be the wire's: say what else was in the merge.
@@ -566,12 +590,19 @@ fn in_lane(job: &Job, lane: &Path, commit: Option<&str>, made: &wire::Materializ
     fs::create_dir_all(&logs)?;
     let mut ran: Vec<CheckRun> = Vec::new();
     let env = crate::cache::prepare(repo);
+    // Acquire one build slot for the whole check run instead of re-queuing
+    // between checks while holding the plug queue.
+    let _slot = match run.is_empty() {
+        true => None,
+        false => Some(slots::acquire_slot(repo, job.name, &format!("plug checks ({})", run.len()))?),
+    };
     for (i, check) in run.iter().enumerate() {
         // For whoever waits behind this plug.
         job.queue.say(&format!("check {} of {}: {}", i + 1, run.len(), check.run));
         let mut log = logs.join(format!("plug-{}-{i}.log", job.id));
         let (mut passed, mut note, mut seconds) = run_check(job, check, lane, &env, &log)?;
-        let own = job.own_checks.contains(check);
+        let own = !repo.cfg.checks.iter().any(|c| c.run == check.run && c.paths == check.paths)
+            && job.own_checks.contains(check);
         let mut volume_full = !passed && crate::housekeep::log_says_disk_full(&log);
         if volume_full {
             // Not the work's fault: give back room builds took for speed,
@@ -597,7 +628,7 @@ fn in_lane(job: &Job, lane: &Path, commit: Option<&str>, made: &wire::Materializ
         }
         // A failure that is not the disk's: run it again if asked, to tell a
         // flaky check from a failing one. It lands only if every run passed.
-        let (mut runs, mut failures) = (1u32, u32::from(!passed));
+        let (mut runs, mut failures) = (1u32, u32::from(!passed && !volume_full));
         if !passed && !volume_full && note.is_empty() {
             for again in 1..=job.retries {
                 job.queue.say(&format!("check {} of {}, run {} of {}: {}", i + 1, run.len(), again + 1, job.retries + 1, check.run));
@@ -642,13 +673,11 @@ fn in_lane(job: &Job, lane: &Path, commit: Option<&str>, made: &wire::Materializ
     job.land(&merged, ran, cov, build_output)
 }
 
-/// Run one check in the lane, in a build slot, with its output in `log`.
+/// Run one check in the lane (caller holds a build slot), with its output in `log`.
 /// Returns whether it passed, a note when it was stopped, and its seconds.
 fn run_check(job: &Job, check: &Check, lane: &Path, env: &[(&'static str, PathBuf)], log: &Path) -> Result<(bool, String, u64)> {
     let repo = job.repo;
     let file = fs::File::create(log)?;
-    // Checks are heavy builds: they wait for a build slot like any other.
-    let _slot = slots::acquire_slot(repo, job.name, &format!("plug check: {}", check.run))?;
     let mut cmd = slots::shell(&check.run);
     crate::cache::apply(&mut cmd, env);
     // The lane keeps its incremental state from plug to plug (see `rustcache`).
@@ -678,7 +707,10 @@ fn run_check(job: &Job, check: &Check, lane: &Path, env: &[(&'static str, PathBu
         }
         std::thread::sleep(Duration::from_millis(150));
     };
-    Ok((passed, note, began.elapsed().as_secs()))
+    let seconds = began.elapsed().as_secs();
+    let slot_job = slots::Job::new(job.name, &format!("plug check: {}", check.run));
+    slots::remember(repo, &slot_job, seconds, if passed { 0 } else { 1 });
+    Ok((passed, note, seconds))
 }
 
 /// Plain-language summary of an outcome, for people and for agents.

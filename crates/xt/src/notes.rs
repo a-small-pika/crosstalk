@@ -102,6 +102,54 @@ pub fn transact(
     bail!("could not save: other writers kept winning")
 }
 
+/// Files to write: `(path, content)`.
+type Entries = Vec<(String, String)>;
+
+/// Write multiple files in one commit on the notes ref, regenerating the web
+/// page once.
+pub fn transact_many(
+    repo: &Repo,
+    message: &str,
+    change: &dyn Fn(&Snapshot) -> Result<Entries>,
+) -> Result<usize> {
+    let main = &repo.main;
+    let _turn = crate::slots::acquire_quiet(repo, "notes")?;
+    for attempt in 0..8u64 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(40 * attempt));
+        }
+        let snap = snapshot(repo)?;
+        let old = snap.head.clone();
+        let updates = change(&snap)?;
+        if updates.is_empty() {
+            return Ok(0);
+        }
+        let mut list = snap.files.clone();
+        for (file, body) in &updates {
+            let blob = git_stdin(main, ["hash-object", "-w", "--stdin"], body.as_bytes(), &[])?;
+            list.retain(|(n, _)| n != file);
+            list.push((file.clone(), blob));
+        }
+        list.sort();
+        let tree_input: String = list.iter().map(|(n, b)| format!("100644 blob {b}\t{n}\n")).collect();
+        let tree = git_stdin(main, ["mktree"], tree_input.as_bytes(), &[])?;
+        let mut args = vec!["commit-tree".to_string(), tree, "-m".to_string(), message.to_string()];
+        if let Some(parent) = &old {
+            args.push("-p".into());
+            args.push(parent.clone());
+        }
+        let commit = git_stdin(main, &args, b"", &identity())?;
+        let expected = old.clone().unwrap_or_else(|| "0".repeat(40));
+        if git(main, ["update-ref", NOTES_REF, &commit, &expected]).is_ok() {
+            if let Err(e) = crate::web::write(repo) {
+                eprintln!("xt: saved, but the notes page was not updated: {e:#}");
+            }
+            return Ok(updates.len());
+        }
+    }
+    bail!("could not save: other writers kept winning")
+}
+
 /// Append an entry to a topic, creating the topic if needed. The entry is
 /// headed with its time and wire, and says which model, conversation and
 /// transcript wrote it.
@@ -225,8 +273,9 @@ pub struct Summary {
 pub fn list(repo: &Repo) -> Result<Vec<Summary>> {
     let snap = snapshot(repo)?;
     let mut out = Vec::new();
-    // Order by the latest commit that touched each file.
-    let recent = git(&repo.main, ["log", "--format=", "--name-only", NOTES_REF]).unwrap_or_default();
+    // Order by the latest recent commit that touched each file (bounded so
+    // long task histories do not slow down every session start).
+    let recent = git(&repo.main, ["log", "-n", "200", "--format=", "--name-only", NOTES_REF]).unwrap_or_default();
     let mut order: Vec<String> = Vec::new();
     for name in recent.lines().filter(|l| !l.is_empty()) {
         if !order.iter().any(|n| n == name) {

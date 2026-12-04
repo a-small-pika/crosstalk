@@ -46,8 +46,9 @@ const LFS: i64 = 2;
 /// Text, but left out for its size. These are the ones a search could miss.
 const LARGE: i64 = 3;
 
-/// Changes when the tables do; an index made by another version is rebuilt.
-const SCHEMA: i64 = 3;
+/// Changes when the tables do, or how text is cut into words; an index made
+/// by another version is rebuilt.
+const SCHEMA: i64 = 4;
 
 /// The index file, named after its layout. An older `xt` that is still
 /// running (an MCP server, say) keeps using its own file; with one shared
@@ -64,6 +65,21 @@ fn open(repo: &Repo) -> Result<Connection> {
         // The file an earlier layout used is of no use to this one.
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(repo.state.join(format!("index.db{suffix}")));
+        }
+        // Older layouts' files, once no older `xt` (an MCP server still
+        // running, say) has used them for a day.
+        for old in 1..SCHEMA {
+            let file = repo.state.join(format!("search-{old}.db"));
+            let idle = std::fs::metadata(&file)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > Duration::from_secs(86_400));
+            if idle {
+                for suffix in ["", "-wal", "-shm"] {
+                    let _ = std::fs::remove_file(repo.state.join(format!("search-{old}.db{suffix}")));
+                }
+            }
         }
     }
     conn.busy_timeout(Duration::from_secs(60))?;
@@ -88,6 +104,7 @@ fn open(repo: &Repo) -> Result<Connection> {
     }
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS blobs(id INTEGER PRIMARY KEY, oid TEXT UNIQUE NOT NULL, state INTEGER NOT NULL, size INTEGER NOT NULL);
+         CREATE INDEX IF NOT EXISTS blobs_large ON blobs(oid) WHERE state = 3;
          CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(body, content = '', contentless_delete = 1);
          CREATE TABLE IF NOT EXISTS texts(blob INTEGER PRIMARY KEY, body BLOB NOT NULL);
          CREATE TABLE IF NOT EXISTS symbols(blob INTEGER NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, line INTEGER NOT NULL);
@@ -196,11 +213,13 @@ fn scopes(repo: &Repo) -> Result<Vec<Scope>> {
     }
     let records: Vec<(String, String)> = repo.records().into_iter().map(|r| (fold(&r.path), r.name)).collect();
     let main = fold(&repo.main);
+    let xt = fold(&repo.cfg.xt_dir);
     // One Git process answers for every checkpoint, and only if there is one.
     let mut reader: Option<git::Reader> = None;
+    let mut wires: Vec<(String, String)> = Vec::new();
     for w in git::worktrees(&repo.main)? {
         let path = fold(&w.path);
-        if path == main || w.head.is_empty() {
+        if path == main || crate::procs::within(&path, &xt) || w.head.is_empty() {
             continue;
         }
         let name = records
@@ -223,12 +242,26 @@ fn scopes(repo: &Repo) -> Result<Vec<Scope>> {
                 }
             }
         }
-        out.push(Scope {
-            name: format!("wire:{name}"),
-            key: format!("{trunk}..{head}"),
-            kind: Kind::Changes { trunk: trunk.clone(), head },
-        });
+        wires.push((name, head));
     }
+    // Diff each wire from its merge-base with trunk, so a wire's scope holds
+    // only what that wire changed—not stale copies of files trunk moved on.
+    let wire_scopes: Vec<Scope> = wires
+        .into_par_iter()
+        .map(|(name, head)| {
+            let base = if head == trunk {
+                trunk.clone()
+            } else {
+                git(&repo.main, ["merge-base", &trunk, &head]).unwrap_or_else(|_| trunk.clone())
+            };
+            Scope {
+                name: format!("wire:{name}"),
+                key: format!("{base}..{head}"),
+                kind: Kind::Changes { trunk: base, head },
+            }
+        })
+        .collect();
+    out.extend(wire_scopes);
     Ok(out)
 }
 
@@ -246,9 +279,12 @@ fn tree_files(repo: &Repo, commit: &str) -> Result<Vec<(String, String)>> {
         .collect())
 }
 
+/// `(path, new oid)` for each file added or changed, and the paths removed.
+type Changes = (Vec<(String, String)>, Vec<String>);
+
 /// `(path, new oid)` for each file added or changed between two commits, and
 /// the paths removed.
-fn changed_files(repo: &Repo, from: &str, to: &str) -> Result<(Vec<(String, String)>, Vec<String>)> {
+fn changed_files(repo: &Repo, from: &str, to: &str) -> Result<Changes> {
     let out = git(&repo.main, ["diff-tree", "-r", "--no-renames", "-z", from, to])?;
     let mut fields = out.split('\0');
     let (mut changed, mut removed) = (Vec::new(), Vec::new());
@@ -298,15 +334,14 @@ fn read_blobs(cwd: &Path, oids: &[String], each: &mut dyn FnMut(&str, Vec<u8>) -
         let mut parts = header.split_whitespace();
         let (oid, kind) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
         if kind == "missing" || kind.is_empty() {
-            result = each(oid, Vec::new());
-        } else {
-            let size: usize = parts.next().and_then(|s| s.parse().ok()).context("unexpected git cat-file output")?;
-            let mut buf = vec![0u8; size];
-            out.read_exact(&mut buf)?;
-            let mut newline = [0u8; 1];
-            out.read_exact(&mut newline)?;
-            result = each(oid, buf);
+            continue;
         }
+        let size: usize = parts.next().and_then(|s| s.parse().ok()).context("unexpected git cat-file output")?;
+        let mut buf = vec![0u8; size];
+        out.read_exact(&mut buf)?;
+        let mut newline = [0u8; 1];
+        out.read_exact(&mut newline)?;
+        result = each(oid, buf);
         if result.is_err() {
             let _ = child.kill();
             break;
@@ -320,13 +355,16 @@ fn read_blobs(cwd: &Path, oids: &[String], each: &mut dyn FnMut(&str, Vec<u8>) -
 
 // ------------------------------------------------------------------- words
 
-/// `LoadTextureAtlas` becomes `Load Texture Atlas`, so each word is findable.
-/// Underscores and punctuation already separate words for the tokenizer.
+/// `LoadTextureAtlas` becomes `Load Texture Atlas`, and `HTTPServer` becomes
+/// `HTTP Server`, so each word is findable. Underscores and punctuation
+/// already separate words for the tokenizer.
 fn split_words(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + text.len() / 16);
     let mut prev = ' ';
-    for c in text.chars() {
-        if c.is_uppercase() && (prev.is_lowercase() || prev.is_ascii_digit()) {
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let next_lower = chars.peek().is_some_and(|n| n.is_lowercase());
+        if c.is_uppercase() && (prev.is_lowercase() || prev.is_ascii_digit() || (prev.is_uppercase() && next_lower)) {
             out.push(' ');
         }
         out.push(c);
@@ -428,15 +466,23 @@ fn ingest(repo: &Repo, conn: &Connection, missing: Vec<(String, String)>, report
     let readers = (cores / 4).clamp(1, 6).min(oids.len().div_ceil(500).max(1));
     let (raw_tx, raw_rx) = std::sync::mpsc::sync_channel::<(String, Vec<u8>)>(256);
     let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<Prepared>(256);
+    let reader_err: std::sync::Mutex<Option<anyhow::Error>> = std::sync::Mutex::new(None);
     let main = repo.main.as_path();
     let paths = &paths;
-    std::thread::scope(|s| -> Result<()> {
+    let res = std::thread::scope(|s| -> Result<()> {
         for part in oids.chunks(oids.len().div_ceil(readers)) {
             let tx = raw_tx.clone();
+            let err_slot = &reader_err;
             s.spawn(move || {
-                let _ = read_blobs(main, part, &mut |oid, bytes| {
+                let r = read_blobs(main, part, &mut |oid, bytes| {
                     tx.send((oid.to_string(), bytes)).map_err(|_| anyhow::anyhow!("the index stopped reading"))
                 });
+                if let Err(e) = r {
+                    let mut guard = err_slot.lock().unwrap_or_else(|p| p.into_inner());
+                    if guard.is_none() {
+                        *guard = Some(e);
+                    }
+                }
             });
         }
         drop(raw_tx);
@@ -448,38 +494,54 @@ fn ingest(repo: &Repo, conn: &Connection, missing: Vec<(String, String)>, report
         });
 
         conn.execute_batch("BEGIN")?;
-        let mut add_blob = conn.prepare("INSERT OR IGNORE INTO blobs(oid, state, size) VALUES(?1, ?2, ?3)")?;
-        let mut add_words = conn.prepare("INSERT INTO fts(rowid, body) VALUES(?1, ?2)")?;
-        let mut add_text = conn.prepare("INSERT OR REPLACE INTO texts(blob, body) VALUES(?1, ?2)")?;
-        let mut add_symbol = conn.prepare("INSERT INTO symbols(blob, name, kind, line) VALUES(?1, ?2, ?3, ?4)")?;
-        let mut done = 0usize;
-        for ready in done_rx {
-            if add_blob.execute(params![ready.oid, ready.state, ready.size as i64])? == 0 {
-                continue;
-            }
-            let id = conn.last_insert_rowid();
-            if ready.state == INDEXED {
-                add_words.execute(params![id, ready.words])?;
-                add_text.execute(params![id, ready.packed])?;
-                for sym in &ready.symbols {
-                    add_symbol.execute(params![id, sym.name, sym.kind, sym.line])?;
+        let written = (|| -> Result<()> {
+            let mut add_blob = conn.prepare("INSERT OR IGNORE INTO blobs(oid, state, size) VALUES(?1, ?2, ?3)")?;
+            let mut add_words = conn.prepare("INSERT INTO fts(rowid, body) VALUES(?1, ?2)")?;
+            let mut add_text = conn.prepare("INSERT OR REPLACE INTO texts(blob, body) VALUES(?1, ?2)")?;
+            let mut add_symbol = conn.prepare("INSERT INTO symbols(blob, name, kind, line) VALUES(?1, ?2, ?3, ?4)")?;
+            let mut done = 0usize;
+            for ready in done_rx {
+                if add_blob.execute(params![ready.oid, ready.state, ready.size as i64])? == 0 {
+                    continue;
                 }
-                report.indexed += 1;
-            } else {
-                report.skipped += 1;
+                let id = conn.last_insert_rowid();
+                if ready.state == INDEXED {
+                    add_words.execute(params![id, ready.words])?;
+                    add_text.execute(params![id, ready.packed])?;
+                    for sym in &ready.symbols {
+                        add_symbol.execute(params![id, sym.name, sym.kind, sym.line])?;
+                    }
+                    report.indexed += 1;
+                } else {
+                    report.skipped += 1;
+                }
+                done += 1;
+                if done.is_multiple_of(5000) {
+                    conn.execute_batch("COMMIT; BEGIN")?;
+                }
             }
-            done += 1;
-            if done % 5000 == 0 {
-                conn.execute_batch("COMMIT; BEGIN")?;
+            Ok(())
+        })();
+        match written {
+            Ok(()) => conn.execute_batch("COMMIT")?,
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err(e);
             }
         }
-        conn.execute_batch("COMMIT")?;
         Ok(())
-    })?;
+    });
     if many {
-        // One segment instead of many: every later search reads less.
-        let _t = crate::trace::span("merge the full-text index");
-        conn.execute_batch("INSERT INTO fts(fts) VALUES('optimize'); PRAGMA synchronous = NORMAL;")?;
+        if res.is_ok() {
+            // One segment instead of many: every later search reads less.
+            let _t = crate::trace::span("merge the full-text index");
+            let _ = conn.execute_batch("INSERT INTO fts(fts) VALUES('optimize');");
+        }
+        let _ = conn.execute_batch("PRAGMA synchronous = NORMAL;");
+    }
+    res?;
+    if let Some(err) = reader_err.into_inner().unwrap_or(None) {
+        return Err(err);
     }
     Ok(())
 }
@@ -511,9 +573,13 @@ fn prune(conn: &Connection, report: &mut Updated) -> Result<()> {
     Ok(())
 }
 
-fn update_with(repo: &Repo, conn: &Connection) -> Result<Updated> {
+fn update_with(repo: &Repo, conn: &Connection, check_fingerprint: bool) -> Result<Updated> {
     let started = Instant::now();
     let _one_at_a_time = slots::acquire_named(repo, "index", "xt", "bringing the search index up to date")?;
+    let mark = fingerprint(repo);
+    if check_fingerprint && mark.is_some() && mark == meta_get(conn, "fingerprint") {
+        return Ok(Updated::default());
+    }
     let mut report = Updated::default();
 
     let known: HashMap<String, String> = conn
@@ -523,8 +589,7 @@ fn update_with(repo: &Repo, conn: &Connection) -> Result<Updated> {
     let wanted = scopes(repo)?;
     let stale: Vec<&Scope> = wanted.iter().filter(|s| known.get(&s.name) != Some(&s.key)).collect();
 
-    // What each changed place now holds, asked of Git for all of them at
-    // once. When trunk moves, every wire's difference from it changes.
+    // What each changed place now holds, asked of Git for all of them at once.
     enum Listing {
         Replace(Vec<(String, String)>),
         Patch(Vec<(String, String)>, Vec<String>),
@@ -533,14 +598,23 @@ fn update_with(repo: &Repo, conn: &Connection) -> Result<Updated> {
         .par_iter()
         .map(|scope| match &scope.kind {
             Kind::Whole(commit) => {
-                // From a known commit only the difference is applied.
-                let old = known.get(&scope.name).filter(|c| git::resolve(&repo.main, &format!("{c}^{{commit}}")).is_some());
-                match old {
-                    Some(old) => changed_files(repo, old, commit).map(|(changed, removed)| Listing::Patch(changed, removed)),
+                // From a known commit only the difference is applied; fall back
+                // to full tree listing if the old commit is gone (no extra Git call).
+                match known.get(&scope.name) {
+                    Some(old) => match changed_files(repo, old, commit) {
+                        Ok((changed, removed)) => Ok(Listing::Patch(changed, removed)),
+                        Err(_) => tree_files(repo, commit).map(Listing::Replace),
+                    },
                     None => tree_files(repo, commit).map(Listing::Replace),
                 }
             }
-            Kind::Changes { trunk, head } => changed_files(repo, trunk, head).map(|(changed, _)| Listing::Replace(changed)),
+            Kind::Changes { trunk, head } => {
+                if trunk == head {
+                    Ok(Listing::Replace(Vec::new()))
+                } else {
+                    changed_files(repo, trunk, head).map(|(changed, _)| Listing::Replace(changed))
+                }
+            }
         })
         .collect();
 
@@ -565,7 +639,6 @@ fn update_with(repo: &Repo, conn: &Connection) -> Result<Updated> {
                     }
                 }
             }
-            conn.execute("INSERT OR REPLACE INTO scopes(name, key) VALUES(?1, ?2)", params![scope.name, scope.key])?;
         }
         // Scopes whose worktree is gone.
         for name in known.keys().filter(|n| !wanted.iter().any(|s| &s.name == *n)) {
@@ -576,17 +649,30 @@ fn update_with(repo: &Repo, conn: &Connection) -> Result<Updated> {
     }
     conn.execute_batch("COMMIT")?;
 
-    if report.scopes_changed > 0 {
-        // Content never seen before, with one path each to judge its language by.
-        let missing: Vec<(String, String)> = conn
-            .prepare(
-                "SELECT f.oid, MIN(f.path) FROM files f LEFT JOIN blobs b ON b.oid = f.oid
-                 WHERE b.oid IS NULL GROUP BY f.oid",
-            )?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?;
+    // Always ingest any unresolved blobs (including leftovers from an earlier
+    // interrupted run), and only mark scopes & fingerprint current afterwards.
+    let missing: Vec<(String, String)> = conn
+        .prepare(
+            "SELECT f.oid, MIN(f.path) FROM files f LEFT JOIN blobs b ON b.oid = f.oid
+             WHERE b.oid IS NULL GROUP BY f.oid",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    if !missing.is_empty() {
         ingest(repo, conn, missing, &mut report)?;
+    }
+    if !stale.is_empty() {
+        conn.execute_batch("BEGIN")?;
+        for scope in &stale {
+            conn.execute("INSERT OR REPLACE INTO scopes(name, key) VALUES(?1, ?2)", params![scope.name, scope.key])?;
+        }
+        conn.execute_batch("COMMIT")?;
+    }
+    if report.scopes_changed > 0 {
         prune(conn, &mut report)?;
+    }
+    if let Some(mark) = mark {
+        meta_set(conn, "fingerprint", &mark)?;
     }
     report.ms = started.elapsed().as_millis() as u64;
     Ok(report)
@@ -595,12 +681,7 @@ fn update_with(repo: &Repo, conn: &Connection) -> Result<Updated> {
 /// Bring the index up to date with trunk, every worktree and the notes.
 pub fn update(repo: &Repo) -> Result<Updated> {
     let conn = open(repo)?;
-    let mark = fingerprint(repo);
-    let report = update_with(repo, &conn)?;
-    if let Some(mark) = mark {
-        meta_set(&conn, "fingerprint", &mark)?;
-    }
-    Ok(report)
+    update_with(repo, &conn, false)
 }
 
 /// Bring the index up to date, but only if something it is built from may
@@ -612,11 +693,7 @@ fn refresh(repo: &Repo, conn: &Connection) -> Result<()> {
     if mark.is_some() && mark == meta_get(conn, "fingerprint") {
         return Ok(());
     }
-    update_with(repo, conn)?;
-    // The mark taken before the update: a change made meanwhile shows next time.
-    if let Some(mark) = mark {
-        meta_set(conn, "fingerprint", &mark)?;
-    }
+    update_with(repo, conn, true)?;
     Ok(())
 }
 
@@ -782,8 +859,13 @@ fn must_contain(needle: &str) -> Option<String> {
         while i < chars.len() && chars[i].1.is_alphanumeric() {
             i += 1;
         }
-        let word: String = chars[start..i].iter().map(|(_, c)| *c).collect::<String>().to_lowercase();
+        let mut word: String = chars[start..i].iter().map(|(_, c)| *c).collect::<String>().to_lowercase();
         let (at_start, at_end) = (start == 0, i == chars.len());
+        // `xHTTPS` ends in capitals: in `xHTTPServer` the text is cut before
+        // its last letter (`HTTP Server`), so only `http` is sure.
+        if at_end && i - start >= 2 && chars[i - 1].1.is_uppercase() && chars[i - 2].1.is_uppercase() {
+            word.pop();
+        }
         match (at_start, at_end) {
             (false, false) => terms.push(format!("\"{word}\"")),
             (false, true) => terms.push(format!("\"{word}\"*")),
@@ -902,6 +984,9 @@ fn unpack(packed: &[u8], size: usize) -> Option<Vec<u8>> {
     zstd::bulk::decompress(packed, size.max(1)).ok()
 }
 
+/// The lines found in each file: its content id, and `(line number, text)` for each.
+type FileHits = Vec<(i64, Vec<(u32, String)>)>;
+
 /// Look for `needle` exactly as typed in every indexed file, on every core.
 /// Returns `(content id, matching lines)` for up to `cap` files.
 fn scan_everything(
@@ -910,9 +995,41 @@ fn scan_everything(
     exact_case: bool,
     only: Option<&HashSet<i64>>,
     cap: usize,
-) -> Result<Vec<(i64, Vec<(u32, String)>)>> {
+) -> Result<FileHits> {
     let _t = crate::trace::span("scan every indexed file");
-    let conn = open(repo)?;
+    let want = Want::Literal { needle, exact_case };
+    // Fast path when scoped to a small set of blobs (e.g., one wire or notes).
+    if let Some(set) = only.filter(|s| s.len() <= 2000) {
+        if set.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = open_reader(repo)?;
+        let mut unzip = zstd::bulk::Decompressor::new().context("decompressor")?;
+        let mut text = Vec::<u8>::new();
+        let mut stmt = conn.prepare_cached("SELECT t.body, b.size FROM texts t JOIN blobs b ON b.id = t.blob WHERE t.blob = ?1")?;
+        let mut ids: Vec<i64> = set.iter().copied().collect();
+        ids.sort_unstable();
+        let mut out = Vec::new();
+        for id in ids {
+            if out.len() >= cap {
+                break;
+            }
+            let Ok((packed, size)) = stmt.query_row([id], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?))) else {
+                continue;
+            };
+            text.clear();
+            text.reserve(size as usize + 1);
+            if unzip.decompress_to_buffer(&packed, &mut text).is_err() {
+                continue;
+            }
+            let lines = matching_lines(&text, &want, 3);
+            if !lines.is_empty() {
+                out.push((id, lines));
+            }
+        }
+        return Ok(out);
+    }
+    let conn = open_reader(repo)?;
     let last: i64 = conn.query_row("SELECT COALESCE(MAX(blob), 0) FROM texts", [], |r| r.get(0))?;
     drop(conn);
     if last == 0 {
@@ -922,14 +1039,13 @@ fn scan_everything(
     let slices = cores * 4;
     let step = (last / slices).max(1);
     let found = AtomicUsize::new(0);
-    let want = Want::Literal { needle, exact_case };
-    let parts: Vec<Result<Vec<(i64, Vec<(u32, String)>)>>> = (0..=last / step)
+    let parts: Vec<Result<FileHits>> = (0..=last / step)
         .into_par_iter()
         // A connection per thread: readers do not wait for each other.
         // Each thread also keeps one decompressor and one buffer for all its files.
         .map_init(
             || (open_reader(repo), zstd::bulk::Decompressor::new(), Vec::<u8>::new()),
-            |(conn, unzip, text), slice| -> Result<Vec<(i64, Vec<(u32, String)>)>> {
+            |(conn, unzip, text), slice| -> Result<FileHits> {
             let mut out = Vec::new();
             if found.load(Ordering::Relaxed) >= cap {
                 return Ok(out);
@@ -994,27 +1110,36 @@ fn bind(filter_arg: &Option<String>, first: Args) -> Args {
     all
 }
 
+/// Exclusive upper bound for an ASCII `COLLATE NOCASE` prefix range scan on
+/// `symbols_name`. Returns `None` if `needle` is empty, non-ASCII, or ends on
+/// `0x7f` (in which case callers fall back to `LIKE ... ESCAPE`).
+fn ascii_prefix_upper(needle: &str) -> Option<(String, String)> {
+    if needle.is_empty() || !needle.is_ascii() {
+        return None;
+    }
+    let lower = needle.to_ascii_lowercase();
+    let mut upper = lower.as_bytes().to_vec();
+    let last = upper.last_mut()?;
+    if *last == b'@' || *last >= 0x7e {
+        return None;
+    }
+    *last += 1;
+    Some((lower, String::from_utf8(upper).ok()?))
+}
+
 /// Declared names: the exact name, then names that start with the text, then
-/// names that contain it. The first two use the index on names; the last
-/// reads them all, and runs only if there is still room.
+/// names that contain it. The first two use the B-tree index on `symbols(name
+/// COLLATE NOCASE)`; the last reads them all and runs only if there is room.
 fn find_names(conn: &Connection, needle: &str, place: &str, limit: usize) -> Result<Vec<Hit>> {
     let _t = crate::trace::span("  declared names");
-    let (filter, arg) = place_filter(place, 2);
-    let escaped = needle.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
     let mut seen: HashSet<(String, String, u32)> = HashSet::new();
     let mut hits = Vec::new();
-    for pattern in [escaped.clone(), format!("{escaped}%"), format!("%{escaped}%")] {
+    let mut collect = |sql: &str, params: Args| -> Result<bool> {
         if seen.len() >= limit {
-            break;
+            return Ok(true);
         }
-        let sql = format!(
-            "SELECT f.scope, f.path, s.kind, s.line, s.name FROM symbols s
-             JOIN blobs b ON b.id = s.blob JOIN files f ON f.oid = b.oid
-             WHERE s.name LIKE ?1 ESCAPE '\\' AND {filter}
-             ORDER BY LENGTH(s.name), f.scope, f.path LIMIT {limit}"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(bind(&arg, vec![Box::new(pattern)])), |r| {
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(params), |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)? as u32, r.get::<_, String>(4)?))
         })?;
         for row in rows {
@@ -1023,6 +1148,53 @@ fn find_names(conn: &Connection, needle: &str, place: &str, limit: usize) -> Res
                 hits.push(Hit { place: place_label(&scope), path, kind, line, text: name });
             }
         }
+        Ok(seen.len() >= limit)
+    };
+    // 1. Exact match (uses `symbols_name` index).
+    let mut full = {
+        let (filter, arg) = place_filter(place, 2);
+        let sql = format!(
+            "SELECT f.scope, f.path, s.kind, s.line, s.name FROM symbols s
+             JOIN blobs b ON b.id = s.blob JOIN files f ON f.oid = b.oid
+             WHERE s.name = ?1 COLLATE NOCASE AND {filter}
+             ORDER BY LENGTH(s.name), f.scope, f.path LIMIT {limit}"
+        );
+        collect(&sql, bind(&arg, vec![Box::new(needle.to_string())]))?
+    };
+    // 2. Prefix match (uses `symbols_name` index for ASCII prefixes).
+    if !full {
+        full = if let Some((lo, hi)) = ascii_prefix_upper(needle) {
+            let (filter, arg) = place_filter(place, 3);
+            let sql = format!(
+                "SELECT f.scope, f.path, s.kind, s.line, s.name FROM symbols s
+                 JOIN blobs b ON b.id = s.blob JOIN files f ON f.oid = b.oid
+                 WHERE s.name >= ?1 COLLATE NOCASE AND s.name < ?2 COLLATE NOCASE AND {filter}
+                 ORDER BY LENGTH(s.name), f.scope, f.path LIMIT {limit}"
+            );
+            collect(&sql, bind(&arg, vec![Box::new(lo), Box::new(hi)]))?
+        } else {
+            let (filter, arg) = place_filter(place, 2);
+            let escaped = needle.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+            let sql = format!(
+                "SELECT f.scope, f.path, s.kind, s.line, s.name FROM symbols s
+                 JOIN blobs b ON b.id = s.blob JOIN files f ON f.oid = b.oid
+                 WHERE s.name LIKE ?1 ESCAPE '\\' AND {filter}
+                 ORDER BY LENGTH(s.name), f.scope, f.path LIMIT {limit}"
+            );
+            collect(&sql, bind(&arg, vec![Box::new(format!("{escaped}%"))]))?
+        };
+    }
+    // 3. Substring fallback.
+    if !full {
+        let (filter, arg) = place_filter(place, 2);
+        let escaped = needle.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+        let sql = format!(
+            "SELECT f.scope, f.path, s.kind, s.line, s.name FROM symbols s
+             JOIN blobs b ON b.id = s.blob JOIN files f ON f.oid = b.oid
+             WHERE s.name LIKE ?1 ESCAPE '\\' AND {filter}
+             ORDER BY LENGTH(s.name), f.scope, f.path LIMIT {limit}"
+        );
+        let _ = collect(&sql, bind(&arg, vec![Box::new(format!("%{escaped}%"))]))?;
     }
     Ok(hits)
 }
@@ -1110,11 +1282,24 @@ pub fn search(repo: &Repo, q: &Query) -> Result<Found> {
     if needle.is_empty() {
         bail!("give something to search for");
     }
+    // Fast path: when the index exists with the right schema and matching
+    // fingerprint, open read-only with no WAL/DDL work.
     let conn = {
         let _t = crate::trace::span("open the index");
-        open(repo)?
+        let fast = db_path(repo).is_file().then(|| open_reader(repo).ok()).flatten().filter(|c| {
+            let ver = c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).ok();
+            let mark = fingerprint(repo);
+            ver == Some(SCHEMA) && mark.is_some() && mark == meta_get(c, "fingerprint")
+        });
+        match fast {
+            Some(c) => c,
+            None => {
+                let c = open(repo)?;
+                refresh(repo, &c)?;
+                c
+            }
+        }
     };
-    refresh(repo, &conn)?;
     let _t = crate::trace::span("search");
     let limit = q.limit.clamp(1, 200);
 
@@ -1250,7 +1435,18 @@ mod tests {
 
     #[test]
     fn splits_joined_words() {
-        assert_eq!(split_words("LoadTextureAtlas v2Beta load_atlas"), "Load Texture Atlas v2 Beta load_atlas");
+        assert_eq!(
+            split_words("LoadTextureAtlas HTTPServer JSONValue v2Beta load_atlas"),
+            "Load Texture Atlas HTTP Server JSON Value v2 Beta load_atlas"
+        );
+    }
+
+    #[test]
+    fn ascii_prefix_bounds_stay_monotonic_under_nocase() {
+        assert_eq!(ascii_prefix_upper("Foo"), Some(("foo".into(), "fop".into())));
+        assert_eq!(ascii_prefix_upper("foo_"), Some(("foo_".into(), "foo`".into())));
+        assert_eq!(ascii_prefix_upper("foo@"), None);
+        assert_eq!(ascii_prefix_upper(""), None);
     }
 
     #[test]
@@ -1270,6 +1466,9 @@ mod tests {
         assert_eq!(must_contain("a.b.c").as_deref(), Some("\"b\" \"c\"*"));
         assert_eq!(must_contain("fn loadAtlas").as_deref(), Some("\"load\" \"atlas\"*"));
         assert_eq!(must_contain("atl"), None);
+        // The text may cut a run of capitals before its last letter.
+        assert_eq!(must_contain("xHTTPS").as_deref(), Some("\"http\"*"));
+        assert_eq!(must_contain("xHTTPServer").as_deref(), Some("\"http\" \"server\"*"));
     }
 
     #[test]

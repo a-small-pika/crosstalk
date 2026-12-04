@@ -194,6 +194,20 @@ pub struct WireRecord {
     pub scratch: Vec<PathBuf>,
 }
 
+/// A wire removed with commits trunk did not have yet: where its work ended,
+/// and the branch that held it then, if any.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct DroppedWire {
+    pub name: String,
+    /// Its last commit.
+    pub tip: String,
+    /// Another branch holding every commit of it, as a lane merged into an
+    /// integration wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub also_on: Option<String>,
+    pub dropped_unix: u64,
+}
+
 impl WireRecord {
     /// What the wire is for, as people should read it.
     pub fn about(&self) -> String {
@@ -230,6 +244,41 @@ pub struct Repo {
     pub state: PathBuf,
     pub cfg: Config,
     pub initialised: bool,
+    tier_cache: std::sync::OnceLock<(PathBuf, PathBuf, Tier)>,
+}
+
+/// Write `bytes` to `path` atomically via a sibling temporary file and rename,
+/// retrying transient sharing violations on Windows.
+pub fn atomic_write(path: impl AsRef<Path>, bytes: impl AsRef<[u8]>) -> Result<()> {
+    let (path, bytes) = (path.as_ref(), bytes.as_ref());
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+    if let Err(e) = fs::write(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("writing {}", tmp.display()));
+    }
+    let mut last_err = None;
+    for attempt in 0..5u64 {
+        match fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if cfg!(windows) && attempt < 4 {
+                    std::thread::sleep(std::time::Duration::from_millis(10 << attempt));
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+    let _ = fs::remove_file(&tmp);
+    Err(last_err.unwrap()).with_context(|| format!("replacing {}", path.display()))
 }
 
 /// Storage tier of a repository's wires.
@@ -319,11 +368,12 @@ impl Repo {
                     .with_context(|| format!("unreadable {}", cfg_path.display()))?,
                 true,
             ),
-            Err(_) => (Repo::default_config(&main), false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Repo::default_config(&main), false),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", cfg_path.display())),
         };
         cfg.wires_root = crate::procs::long_name(&cfg.wires_root).into_owned();
         cfg.xt_dir = crate::procs::long_name(&cfg.xt_dir).into_owned();
-        Ok(Repo { main, common, state, cfg, initialised })
+        Ok(Repo { main, common, state, cfg, initialised, tier_cache: std::sync::OnceLock::new() })
     }
 
     /// Like [`Repo::discover`], but the repository must have been set up.
@@ -400,7 +450,7 @@ impl Repo {
 
     pub fn save_config(&self) -> Result<()> {
         fs::create_dir_all(self.state.join("wires"))?;
-        fs::write(self.state.join("config.json"), serde_json::to_vec_pretty(&self.cfg)?)?;
+        atomic_write(self.state.join("config.json"), &serde_json::to_vec_pretty(&self.cfg)?)?;
         Ok(())
     }
 
@@ -421,26 +471,71 @@ impl Repo {
     }
 
     pub fn tier(&self) -> Tier {
-        let cloner = fsclone::Cloner::for_paths(&self.cfg.xt_dir, &self.cfg.wires_root);
-        if cloner.share {
-            Tier::Shared
-        } else {
-            Tier::Plain
+        if let Some((xt, wires, tier)) = self.tier_cache.get() {
+            if xt == &self.cfg.xt_dir && wires == &self.cfg.wires_root {
+                return *tier;
+            }
         }
+        let cloner = fsclone::Cloner::for_paths(&self.cfg.xt_dir, &self.cfg.wires_root);
+        let tier = if cloner.share { Tier::Shared } else { Tier::Plain };
+        let _ = self.tier_cache.set((self.cfg.xt_dir.clone(), self.cfg.wires_root.clone(), tier));
+        tier
     }
 
     fn record_path(&self, name: &str) -> PathBuf {
         self.state.join("wires").join(format!("{}.json", dir_name(name)))
     }
 
+    pub fn record(&self, name: &str) -> Option<WireRecord> {
+        let bytes = fs::read(self.record_path(name)).ok()?;
+        let mut rec = serde_json::from_slice::<WireRecord>(&bytes).ok()?;
+        rec.path = crate::procs::long_name(&rec.path).into_owned();
+        Some(rec)
+    }
+
     pub fn save_record(&self, rec: &WireRecord) -> Result<()> {
         fs::create_dir_all(self.state.join("wires"))?;
-        fs::write(self.record_path(&rec.name), serde_json::to_vec_pretty(rec)?)?;
+        atomic_write(self.record_path(&rec.name), &serde_json::to_vec_pretty(rec)?)?;
         Ok(())
     }
 
     pub fn remove_record(&self, name: &str) {
         let _ = fs::remove_file(self.record_path(name));
+    }
+
+    /// Remember where a removed wire's work ended, so that a later landing
+    /// that holds those commits, such as an integration wire's that a lane
+    /// was merged into, can still tell the lane's tasks. Records older than
+    /// 30 days are pruned here.
+    pub fn save_dropped(&self, rec: &DroppedWire) {
+        let dir = self.state.join("dropped");
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let old = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age.as_secs() > 30 * 86_400);
+                if old {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+        let _ = fs::create_dir_all(&dir);
+        if let Ok(bytes) = serde_json::to_vec_pretty(rec) {
+            let _ = atomic_write(dir.join(format!("{}.json", dir_name(&rec.name))), &bytes);
+        }
+    }
+
+    /// What was remembered of a removed wire of this name.
+    pub fn dropped(&self, name: &str) -> Option<DroppedWire> {
+        let file = self.state.join("dropped").join(format!("{}.json", dir_name(name)));
+        serde_json::from_slice(&fs::read(file).ok()?).ok()
+    }
+
+    pub fn forget_dropped(&self, name: &str) {
+        let _ = fs::remove_file(self.state.join("dropped").join(format!("{}.json", dir_name(name))));
     }
 
     pub fn records(&self) -> Vec<WireRecord> {

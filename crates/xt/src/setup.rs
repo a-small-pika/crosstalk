@@ -77,7 +77,7 @@ pub fn choose_links(repo: &Repo) -> Result<Vec<Choice>> {
             Choice { kind, folder, files: count, touched: share }
         })
         .collect();
-    out.sort_by(|a, b| b.files.cmp(&a.files));
+    out.sort_by_key(|e| std::cmp::Reverse(e.files));
     Ok(out)
 }
 
@@ -178,7 +178,7 @@ fn write_json(path: &Path, value: &Value) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(path, serde_json::to_string_pretty(value)? + "\n")?;
+    crate::repo::atomic_write(path, serde_json::to_string_pretty(value)? + "\n")?;
     Ok(())
 }
 
@@ -215,8 +215,9 @@ pub fn install_agents(
             .entry(event.clone())
             .or_insert_with(|| json!([]));
         let list = list.as_array_mut().context("a hook list is not an array")?;
-        // Replace earlier Crosstalk entries; leave everyone else's alone.
-        list.retain(|e| !e.to_string().contains(&exe));
+        // Replace earlier Crosstalk entries, also those of an xt that has
+        // moved since; leave everyone else's alone.
+        list.retain(|e| !e.to_string().contains(&exe) && !hook::is_xt_hook_entry(e));
         list.extend(entries.as_array().unwrap().iter().cloned());
     }
     write_json(&settings_path, &settings)?;
@@ -232,7 +233,7 @@ pub fn install_agents(
                 text.push('\n');
             }
             text.push_str("/.claude/settings.local.json\n");
-            fs::write(&exclude, text)?;
+            crate::repo::atomic_write(&exclude, text)?;
         }
     }
 
@@ -276,7 +277,7 @@ pub fn install_agents(
     if instructions || section_range(&existing).is_some() {
         let text = with_section(&existing, hook::agents_md());
         if text != existing {
-            fs::write(&agents_path, text)?;
+            crate::repo::atomic_write(&agents_path, text)?;
             written.push(agents_path.display().to_string());
         }
     }
@@ -353,7 +354,7 @@ mod tests {
         // An older copy is replaced; text before and after it is kept.
         let old = "# Project\n\n## Working in this repository (Crosstalk)\n\n- an old rule\n\n## Style\n\nTabs.\n";
         let new = with_section(old, section);
-        assert!(!new.contains("an old rule") && new.contains("xt task claim"));
+        assert!(!new.contains("an old rule") && new.contains("`xt task`"));
         assert!(new.starts_with("# Project\n\n## Working") && new.ends_with("\n\n## Style\n\nTabs.\n"), "{new}");
         assert_eq!(new.matches("(Crosstalk)").count(), 1);
         assert_eq!(with_section(&new, section), new);

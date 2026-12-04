@@ -138,16 +138,17 @@ pub fn materialize(
     branch: Option<&str>,
     full: bool,
     verify: bool,
+    build_output: bool,
 ) -> Result<Materialized> {
     let (base, delta) = {
         let _t = crate::trace::span("base ready");
         base::choose(repo, commit)?
     };
-    match materialize_from(repo, path, commit, branch, full, verify, &base, delta.as_ref()) {
+    match materialize_from(repo, path, commit, branch, full, verify, build_output, &base, delta.as_ref()) {
         // The quick way did not work for this commit: take the sure one.
         Err(e) if delta.is_some() && format!("{e:#}").contains(DELTA_FAILED) => {
             let exact = base::ensure(repo, commit)?;
-            materialize_from(repo, path, commit, branch, full, verify, &exact, None)
+            materialize_from(repo, path, commit, branch, full, verify, build_output, &exact, None)
         }
         other => other,
     }
@@ -161,6 +162,7 @@ fn materialize_from(
     branch: Option<&str>,
     full: bool,
     verify: bool,
+    build_output: bool,
     base: &Base,
     delta: Option<&base::Delta>,
 ) -> Result<Materialized> {
@@ -269,7 +271,7 @@ fn materialize_from(
         }
         // Build output is a bonus: a failure here never fails the wire.
         let _t = crate::trace::span("build output");
-        let warmed = cargo::restore(repo, path).unwrap_or(None);
+        let warmed = if build_output { cargo::restore(repo, path).unwrap_or(None) } else { None };
         Ok((stats, warmed))
     })();
     match filled {
@@ -340,7 +342,14 @@ pub fn remove_worktree(repo: &Repo, path: &Path) -> Result<()> {
                 } else if is_dir {
                     delete_tree(&p, false);
                 } else {
-                    let _ = fs::remove_file(&p);
+                    if fs::remove_file(&p).is_err() {
+                        if let Ok(mut perm) = fs::metadata(&p).map(|m| m.permissions()) {
+                            #[allow(clippy::permissions_set_readonly_false)]
+                            perm.set_readonly(false);
+                            let _ = fs::set_permissions(&p, perm);
+                        }
+                        let _ = fs::remove_file(&p);
+                    }
                 }
             });
         }
@@ -467,6 +476,9 @@ pub struct Purpose {
     /// 8 to 32 words; checked. `None` records a stand-in that asks for one.
     pub description: Option<String>,
     pub author: Option<crate::ident::Author>,
+    /// Leave out the saved build output (`target`): for work that builds
+    /// nothing, such as documentation. Cargo makes it again if needed.
+    pub no_build_output: bool,
 }
 
 /// Create a wire named `name` from `from` (trunk when `None`).
@@ -487,7 +499,7 @@ pub fn create(repo: &Repo, name: &str, from: Option<&str>, verify: bool, full: b
         Some(r) => commit_of(repo, r)?,
         None => repo.trunk_commit()?,
     };
-    let made = materialize(repo, &path, &commit, Some(&branch), full, verify).map_err(|e| {
+    let made = materialize(repo, &path, &commit, Some(&branch), full, verify, !purpose.no_build_output).map_err(|e| {
         if format!("{e:#}").contains("already exists") {
             anyhow::anyhow!("branch {branch} already exists; pick another name or delete the branch")
         } else {
@@ -587,13 +599,28 @@ pub fn seed(repo: &Repo, wire: &Path) -> Seeded {
 
 /// The files Git LFS tracks that are still pointer files under `root`: Git
 /// LFS was not installed when the base was checked out, or its smudge filter
-/// did not run. Looked for only where `.gitattributes` names LFS.
+/// did not run.
 pub fn lfs_pointers(root: &Path) -> Vec<String> {
-    let names_lfs = fs::read_to_string(root.join(".gitattributes")).is_ok_and(|t| t.contains("filter=lfs"));
-    if !names_lfs {
-        return Vec::new();
-    }
     let Ok(listed) = git(root, ["ls-files", "-z", ":(attr:filter=lfs)"]) else { return Vec::new() };
+    filter_lfs_pointers(root, &listed)
+}
+
+/// As [`lfs_pointers`], for a standalone checkout tree (such as a staging base)
+/// whose `.git` and index live outside `tree`.
+pub fn lfs_pointers_in(repo: &Repo, tree: &Path, index: &Path) -> Vec<String> {
+    let git_dir = format!("--git-dir={}", repo.common.display());
+    let work_tree = format!("--work-tree={}", tree.display());
+    let Ok(listed) = crate::git::git_env(
+        tree,
+        [git_dir.as_str(), work_tree.as_str(), "ls-files", "-z", ":(attr:filter=lfs)"],
+        &[("GIT_INDEX_FILE", index.as_os_str())],
+    ) else {
+        return Vec::new();
+    };
+    filter_lfs_pointers(tree, &listed)
+}
+
+fn filter_lfs_pointers(root: &Path, listed: &str) -> Vec<String> {
     const POINTER: &[u8] = b"version https://git-lfs.github.com/spec/v1";
     listed
         .split('\0')
@@ -819,7 +846,7 @@ pub fn ignore_locally(repo: &Repo, rel: &str) -> Result<()> {
         text.push('\n');
     }
     text.push_str(&format!("# Crosstalk copies this untracked file into wires. To commit it, use `git add -f`.\n/{rel}\n"));
-    fs::write(&exclude, text).context("updating .git/info/exclude")
+    crate::repo::atomic_write(&exclude, text).context("updating .git/info/exclude")
 }
 
 /// Which of `names` Git tracks in the worktree at `at`: one call for all.
@@ -954,14 +981,21 @@ fn copy_worktreeinclude(repo: &Repo, wire: &Path) -> Result<()> {
     }
     let candidates = git(
         &repo.main,
-        ["ls-files", "--others", "--ignored", "--exclude-from=.worktreeinclude"],
+        ["ls-files", "-z", "--others", "--ignored", "--exclude-from=.worktreeinclude"],
     )?;
+    let list: Vec<&str> = candidates.split('\0').filter(|l| !l.is_empty()).collect();
+    if list.is_empty() {
+        return Ok(());
+    }
+    // Only files Git itself ignores are copied; tracked files never are.
+    let mut stdin = Vec::new();
+    for rel in &list {
+        stdin.extend_from_slice(rel.as_bytes());
+        stdin.push(0);
+    }
+    let ignored = crate::git::git_stdin(&repo.main, ["check-ignore", "--stdin", "-z"], &stdin, &[]).unwrap_or_default();
     let cloner = Cloner::for_paths(&repo.main, wire);
-    for rel in candidates.lines().filter(|l| !l.is_empty()) {
-        // Only files Git itself ignores are copied; tracked files never are.
-        if !git_ok(&repo.main, ["check-ignore", "-q", "--", rel]) {
-            continue;
-        }
+    for rel in ignored.split('\0').filter(|l| !l.is_empty()) {
         let (from, to) = (repo.main.join(rel), wire.join(rel));
         if to.exists() || !from.is_file() {
             continue;
@@ -1109,9 +1143,9 @@ pub fn own_listed(repo: &Repo, root: &Path) -> Owned {
 
 /// Own every folder that merging or checking out `reference` would write to.
 pub fn own_for(root: &Path, reference: &str) -> Result<Owned> {
-    let changed = git(root, ["diff", "--name-only", &format!("HEAD...{reference}")])?;
+    let changed = git(root, ["diff", "--name-only", "-z", &format!("HEAD...{reference}")])?;
     let mut total = Owned::default();
-    for file in changed.lines().filter(|l| !l.is_empty()) {
+    for file in changed.split('\0').filter(|l| !l.is_empty()) {
         let got = own(root, Path::new(file), false)?;
         total.files += got.files;
         total.folders.extend(got.folders);
@@ -1134,7 +1168,11 @@ fn norm(p: &Path) -> String {
 /// The wire that contains `path`, and the path relative to it. Compared by
 /// name only, because a path under a link resolves into the base.
 pub fn locate(repo: &Repo, path: &Path) -> Option<(PathBuf, PathBuf)> {
-    let wanted = norm(path);
+    let long = crate::procs::long_name(path);
+    let abs = std::path::absolute(&long).unwrap_or_else(|_| long.to_path_buf());
+    let raw = abs.to_string_lossy().replace('/', "\\");
+    let raw = raw.strip_prefix(r"\\?\").unwrap_or(&raw).trim_end_matches('\\');
+    let wanted = if cfg!(windows) { raw.to_lowercase() } else { raw.replace('\\', "/") };
     for rec in repo.records() {
         let root = norm(&rec.path);
         if wanted == root {
@@ -1142,10 +1180,14 @@ pub fn locate(repo: &Repo, path: &Path) -> Option<(PathBuf, PathBuf)> {
         }
         let sep = if cfg!(windows) { '\\' } else { '/' };
         if let Some(rest) = wanted.strip_prefix(&format!("{root}{sep}")) {
-            // Take the tail from the original text to keep its letter case.
-            let abs = std::path::absolute(path).ok()?;
-            let text = abs.to_string_lossy().replace('/', "\\");
-            let tail = &text[text.len() - rest.len()..];
+            // Preserve letter case from `raw` when its byte layout matches.
+            let tail = raw
+                .len()
+                .checked_sub(rest.len())
+                .filter(|&at| raw.is_char_boundary(at))
+                .map(|at| &raw[at..])
+                .filter(|t| t.eq_ignore_ascii_case(rest))
+                .unwrap_or(rest);
             return Some((rec.path, PathBuf::from(tail)));
         }
     }
@@ -1318,7 +1360,7 @@ pub fn migrate(repo: &Repo, name: &str, keep: &[String], dry_run: bool) -> Resul
             let _ = git(&w.path, ["symbolic-ref", "HEAD", &format!("refs/heads/{b}")]);
         }
     };
-    let made = match materialize(repo, &to, &w.head, None, false, false) {
+    let made = match materialize(repo, &to, &w.head, None, false, false, true) {
         Ok(m) => m,
         Err(e) => {
             give_back();
@@ -1489,37 +1531,71 @@ pub struct Holder {
     /// `--stop-orphans` stops it: its starter has ended, and it works in the
     /// wire or only reads (`tail -f`, `grep`, a `sleep` loop).
     pub stoppable: bool,
-    /// The agent session it belongs to (its `XT_SESSION`), when it has one.
+    /// The agent session it belongs to (its `XT_SESSION`, or the
+    /// `CLAUDE_CODE_SESSION_ID` Claude Code gave it), when it has one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
+    /// Whether that session's agent program is known to have ended.
+    #[serde(skip)]
+    pub session_ended: bool,
+    /// Whether the process that started it still runs (it can be an orphan
+    /// all the same, when that is a shell whose own starter has ended).
+    #[serde(skip)]
+    pub parent_running: bool,
+    /// A desktop program a person keeps open, such as "a file browser" or
+    /// "an editor" (see `procs::desktop_kind`). Never stopped by xt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub desktop: Option<String>,
+    /// A desktop program that only holds folders open, to show or watch
+    /// them: not anyone's work. The wire still cannot be removed while it
+    /// does, but closing that window (or pointing it elsewhere) is safe.
+    pub harmless: bool,
 }
 
 impl Holder {
     /// One line for people.
     pub fn describe(&self) -> String {
-        let mut out = format!("pid {} {}", self.pid, self.program);
+        let program = match &self.desktop {
+            Some(kind) => format!("{} ({kind})", self.program),
+            None => self.program.clone(),
+        };
+        let mut out = format!("pid {} {program}", self.pid);
         if !self.how.is_empty() {
             out.push_str(&format!(": {}", self.how.join(", ")));
+        }
+        if self.harmless {
+            // Who started a desktop program, and whether that has ended (a
+            // file browser's starter always has), says nothing here.
+            out.push_str("; a window showing or watching the folder, not an agent's work: closing it is safe");
+            return out;
         }
         if let Some(command) = &self.command {
             out.push_str(&format!("; `{command}`"));
         }
         if let Some(session) = &self.session {
-            let mine = std::env::var("XT_SESSION").is_ok_and(|s| s.trim() == session);
+            let mine = crate::procs::my_session().is_some_and(|s| s == *session);
             out.push_str(&format!(
                 "; agent session {}{}",
                 crate::slots::short_session(session),
-                if mine { " (this session)" } else { " (another session: do not stop it)" }
+                match (mine, self.session_ended) {
+                    (true, _) => " (this session)",
+                    (false, true) => " (another session, which has ended)",
+                    (false, false) => " (another session: do not stop it)",
+                }
             ));
         }
         let started = self
             .started_unix
             .map(|s| format!("started {} ago", crate::checks::ago(now_unix().saturating_sub(s))))
             .unwrap_or_else(|| "started".to_string());
-        match (self.parent, self.orphan) {
-            (0, _) => {}
-            (parent, true) => out.push_str(&format!("; {started} by pid {parent}, which has ended")),
-            (parent, false) => out.push_str(&format!("; {started} by pid {parent}, which is still running")),
+        match (self.parent, self.orphan, self.desktop.is_some()) {
+            (0, _, _) => {}
+            (_, _, true) => out.push_str(&format!("; {started}; a desktop program a person keeps open, not an agent")),
+            (parent, true, false) if self.parent_running => {
+                out.push_str(&format!("; {started} by pid {parent}, a shell whose own starter has ended"))
+            }
+            (parent, true, false) => out.push_str(&format!("; {started} by pid {parent}, which has ended")),
+            (parent, false, false) => out.push_str(&format!("; {started} by pid {parent}, which is still running")),
         }
         out
     }
@@ -1545,6 +1621,11 @@ pub struct InUse {
 }
 
 impl InUse {
+    /// Only desktop windows hold it, and only by its folders: nobody's work.
+    pub fn harmless(&self) -> bool {
+        !self.holders.is_empty() && self.holders.iter().all(|h| h.harmless)
+    }
+
     /// The reason with every process that could be named, on one line.
     pub fn describe(&self) -> String {
         match self.holders.is_empty() {
@@ -1583,6 +1664,8 @@ pub struct Users {
     mine: Vec<u32>,
     /// Files open under any worktree, looked up the first time it is needed.
     open: std::sync::OnceLock<Vec<(u32, String)>>,
+    /// Crosstalk's state folder, where sessions' agent programs are recorded.
+    state: PathBuf,
 }
 
 impl Users {
@@ -1608,6 +1691,7 @@ impl Users {
             bases: crate::procs::fold(&repo.cfg.xt_dir.join("base")),
             mine,
             open: std::sync::OnceLock::new(),
+            state: repo.state.clone(),
         }
     }
 
@@ -1639,6 +1723,10 @@ impl Users {
         match self.procs.iter().find(|p| p.pid == pid) {
             Some(p) => {
                 let orphan = crate::procs::is_orphan(p, &self.procs);
+                let session = crate::procs::session_of(pid);
+                let session_ended = session
+                    .as_deref()
+                    .is_some_and(|s| crate::ident::session_running(&self.state, s, &self.procs) == Some(false));
                 Holder {
                     pid,
                     program: p.name.clone(),
@@ -1654,7 +1742,11 @@ impl Users {
                     orphan,
                     how: Vec::new(),
                     stoppable: false,
-                    session: crate::procs::session_of(pid),
+                    session,
+                    session_ended,
+                    parent_running: crate::procs::parent_running(p, &self.procs),
+                    desktop: crate::procs::desktop_kind(p).map(String::from),
+                    harmless: false,
                 }
             }
             // Ended between the two looks.
@@ -1668,6 +1760,10 @@ impl Users {
                 how: Vec::new(),
                 stoppable: false,
                 session: None,
+                session_ended: false,
+                parent_running: false,
+                desktop: None,
+                harmless: false,
             },
         }
     }
@@ -1685,6 +1781,8 @@ impl Users {
             }
         };
         let mut out: Vec<Holder> = Vec::new();
+        // Processes that hold a file open, not only folders.
+        let mut hold_files: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
         let note = |out: &mut Vec<Holder>, pid: u32, how: String| {
             if let Some(h) = out.iter_mut().find(|h| h.pid == pid) {
                 if !h.how.contains(&how) {
@@ -1722,14 +1820,22 @@ impl Users {
                     .iter()
                     .filter(|(p, _, _)| *p == pid)
                     .map(|(_, _, path)| {
-                        let shown = match path.get(root.len()..) {
+                        let shown = match path.get(..root.len()).filter(|p| p.eq_ignore_ascii_case(root)).and_then(|_| path.get(root.len()..)) {
                             Some(rest) if !rest.trim_start_matches('\\').is_empty() => {
                                 rest.trim_start_matches('\\').replace('\\', "/")
                             }
-                            _ => "the wire itself".to_string(),
+                            _ => {
+                                let folded = crate::procs::fold(Path::new(path));
+                                let rest = folded.strip_prefix(root).unwrap_or("").trim_start_matches('\\');
+                                if rest.is_empty() { "the wire itself".to_string() } else { rest.replace('\\', "/") }
+                            }
                         };
                         // A folder ends with `/`, as Git shows one.
-                        match Path::new(path).is_dir() && shown != "the wire itself" {
+                        let folder = Path::new(path).is_dir();
+                        if !folder {
+                            hold_files.insert(pid);
+                        }
+                        match folder && shown != "the wire itself" {
                             true => format!("{shown}/"),
                             false => shown,
                         }
@@ -1750,10 +1856,27 @@ impl Users {
                 }
             }
         }
+        let my_session = crate::procs::my_session();
         for h in &mut out {
             let works_here = h.how.iter().any(|w| w.starts_with("works in") || w.starts_with("runs "));
-            let reads = self.procs.iter().find(|p| p.pid == h.pid).is_some_and(crate::procs::only_reads);
-            h.stoppable = h.orphan && (works_here || reads);
+            let proc = self.procs.iter().find(|p| p.pid == h.pid);
+            let reads = proc.is_some_and(crate::procs::only_reads);
+            let stem = h.program.to_lowercase();
+            let stem = stem.strip_suffix(".exe").unwrap_or(&stem);
+            let interactive_terminal = matches!(
+                stem,
+                "windowsterminal" | "conhost" | "openconsole" | "mintty" | "wezterm-gui" | "alacritty" | "kitty"
+            );
+            // Another session's process is left alone unless that session's
+            // agent program is known to have ended.
+            let another_session = h.session.as_deref().is_some_and(|s| my_session.as_deref() != Some(s)) && !h.session_ended;
+            // Never stop a person's window, an interactive terminal, or a process
+            // of another agent session that is still running.
+            h.stoppable = h.orphan && (works_here || reads) && h.desktop.is_none() && !interactive_terminal && !another_session;
+            h.harmless = h.desktop.is_some()
+                && !hold_files.contains(&h.pid)
+                && !h.how.is_empty()
+                && h.how.iter().all(|w| w.starts_with("holds "));
         }
         let _ = wire;
         out
@@ -1790,16 +1913,20 @@ impl Users {
         }
         if is_in_use(wire) {
             let holders = match look {
-                Look::Quick => self.holders(wire, &root, false),
+                Look::Quick => quick,
                 Look::Full => self.holders(wire, &root, true),
                 Look::IfUnknown if !quick.is_empty() => quick,
                 Look::IfUnknown => self.holders(wire, &root, true),
             };
-            let why = match holders.is_empty() {
-                true => "something holds it open, but no process of this user could be named: it may be another \
-                         user's, or Windows' own (an indexer or a virus scan lets go by itself)"
+            let only_windows = !holders.is_empty() && holders.iter().all(|h| h.harmless);
+            let why = match (holders.is_empty(), only_windows) {
+                (true, _) => "something holds it open, but no process of this user could be named: it may be another \
+                              user's, or Windows' own (an indexer or a virus scan lets go by itself)"
                     .to_string(),
-                false => "a process is working in it or holds a file in it open".to_string(),
+                (false, true) => "held open only by a file browser or editor window showing or watching a folder in it: \
+                                  nobody's work, and safe to close, but it cannot be removed until that window lets go"
+                    .to_string(),
+                (false, false) => "a process is working in it or holds a file in it open".to_string(),
             };
             return Some(InUse { why, holders });
         }
@@ -2222,8 +2349,15 @@ pub fn describe_plan(p: &DropPlan, options: &DropOptions) -> String {
     let force = options.force;
     let mut out = format!("Would remove the folder {}\n", p.path.display());
     if let Some(why) = p.in_use_why.as_ref().or(p.in_use_by.as_ref()) {
+        let only_windows = !p.holders.is_empty() && p.holders.iter().all(|h| h.harmless);
         match p.holders.is_empty() {
             true => out.push_str(&format!("  BLOCKED: a process is using the wire: {why}.\n")),
+            false if only_windows => {
+                out.push_str(&format!("  BLOCKED: the wire is {why}. Close it first:\n"));
+                for h in &p.holders {
+                    out.push_str(&format!("    - {}\n", h.describe()));
+                }
+            }
             false => {
                 out.push_str(&format!("  BLOCKED: a process is using the wire: {why}. Close it first:\n"));
                 for h in &p.holders {
@@ -2427,6 +2561,12 @@ pub fn drop_wire(repo: &Repo, name_or_path: &str, force: bool) -> Result<Dropped
     drop_wire_with(repo, name_or_path, &DropOptions { force, scratch: Some(false), ..DropOptions::default() })
 }
 
+/// As [`drop_wire`], for a caller that already holds the wire's removal turn
+/// (`landed::remove_if_free`).
+pub fn drop_wire_in_turn(repo: &Repo, name_or_path: &str, force: bool) -> Result<Dropped> {
+    drop_wire_unturned(repo, name_or_path, &DropOptions { force, scratch: Some(false), ..DropOptions::default() })
+}
+
 /// A wire and every wire started from it, and from those, for removing a
 /// lane group at once: the lanes first, the wire they came from last.
 pub fn group_of(repo: &Repo, name: &str) -> Vec<String> {
@@ -2449,6 +2589,17 @@ pub fn group_of(repo: &Repo, name: &str) -> Vec<String> {
 /// As [`drop_wire`], with a keep list for this removal and, if asked for, the
 /// stopping of processes inside the wire that nothing is waiting for.
 pub fn drop_wire_with(repo: &Repo, name_or_path: &str, options: &DropOptions) -> Result<Dropped> {
+    // Two removers of one wire take turns: a person's `xt wire drop` and the
+    // removal that waits for a landed wire to be free.
+    let (w, rec) = find_worktree(repo, name_or_path)?;
+    let name = rec.as_ref().map(|r| r.name.clone()).unwrap_or_else(|| {
+        w.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+    });
+    let _turn = crate::slots::acquire_quiet(repo, &format!("remove-{}", crate::repo::dir_name(&name)))?;
+    drop_wire_unturned(repo, name_or_path, options)
+}
+
+fn drop_wire_unturned(repo: &Repo, name_or_path: &str, options: &DropOptions) -> Result<Dropped> {
     let force = options.force;
     let (w, rec) = find_worktree(repo, name_or_path)?;
     let mut plan = plan_for(repo, &w, &rec, options);
@@ -2489,17 +2640,27 @@ pub fn drop_wire_with(repo: &Repo, name_or_path: &str, options: &DropOptions) ->
             stopped.push(h.describe());
             crate::slots::kill_tree(h.pid);
         }
-        // Windows lets go of a stopped process's folder a moment later.
+        // Windows lets go of a stopped process's folder a moment later. Poll
+        // cheaply without scanning the system handle table on every tick.
         for _ in 0..20 {
-            let now = Users::look(repo).of(&w.path);
-            plan.in_use_by = now.as_ref().map(|u| u.describe());
-            plan.in_use_why = now.as_ref().map(|u| u.why.clone());
-            plan.holders = now.map(|u| u.holders).unwrap_or_default();
-            if plan.in_use_by.is_none() {
+            if Users::look(repo).of_quickly(&w.path).is_none() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(150));
         }
+        let now = Users::look(repo).of(&w.path);
+        plan.in_use_by = now.as_ref().map(|u| u.describe());
+        plan.in_use_why = now.as_ref().map(|u| u.why.clone());
+        plan.holders = now.map(|u| u.holders).unwrap_or_default();
+    }
+    if plan.in_use_by.is_some() && !plan.holders.is_empty() && plan.holders.iter().all(|h| h.harmless) {
+        let windows: Vec<String> = plan.holders.iter().map(|h| format!("pid {} {}", h.pid, h.program)).collect();
+        bail!(
+            "{} is held open by a file browser or editor window ({}) that shows or watches a folder in it: nobody's work, \
+             and safe to close. Close that window, or point it at another folder, and try again. Nothing was removed.",
+            w.path.display(),
+            windows.join(", ")
+        );
     }
     if let Some(who) = &plan.in_use_by {
         let hint = match plan.orphans.is_empty() || options.stop_orphans {
@@ -2532,6 +2693,13 @@ pub fn drop_wire_with(repo: &Repo, name_or_path: &str, options: &DropOptions) ->
     if let Some(to) = &plan.kept_to {
         move_kept(&w.path, &plan.kept, to).context("nothing was removed")?;
     }
+    let room = || fsclone::volume_info(&repo.cfg.wires_root).map(|v| v.free).unwrap_or(0);
+    let file_size = || repo.cfg.volume_file.as_ref().and_then(|f| fs::metadata(f).ok()).map(|m| m.len());
+    let (room_before, file_before) = (room(), file_size());
+    // Links are removed as links, so that nothing can follow one into the base.
+    remove_worktree(repo, &w.path)?;
+    // Delete scratch folders only after the wire itself has been removed, so a
+    // failed drop never leaves the wire registered with its scratch gone.
     let mut scratch_deleted = Vec::new();
     if options.scratch == Some(true) {
         for s in plan.scratch.iter().filter(|s| s.exists) {
@@ -2549,11 +2717,6 @@ pub fn drop_wire_with(repo: &Repo, name_or_path: &str, options: &DropOptions) ->
             }
         }
     }
-    let room = || fsclone::volume_info(&repo.cfg.wires_root).map(|v| v.free).unwrap_or(0);
-    let file_size = || repo.cfg.volume_file.as_ref().and_then(|f| fs::metadata(f).ok()).map(|m| m.len());
-    let (room_before, file_before) = (room(), file_size());
-    // Links are removed as links, so that nothing can follow one into the base.
-    remove_worktree(repo, &w.path)?;
     // Compiles the cache kept for this wire alone: nothing else can use them.
     crate::rustcache::forget_owner(repo, &w.path);
     // Who last said who they are there: a new wire of the same name is another's.
@@ -2572,6 +2735,17 @@ pub fn drop_wire_with(repo: &Repo, name_or_path: &str, options: &DropOptions) ->
         if plan.unlanded == 0 || plan.branch_also_on.is_some() {
             branch_deleted = git(&repo.main, ["branch", "-D", branch.trim_start_matches("refs/heads/")]).is_ok();
         }
+    }
+    // Work trunk does not have yet: where it ended, so that the landing that
+    // later brings it (a lane merged into an integration wire) can tell this
+    // wire's tasks.
+    if plan.unlanded > 0 {
+        repo.save_dropped(&crate::repo::DroppedWire {
+            name: plan.name.clone(),
+            tip: w.head.clone(),
+            also_on: plan.branch_also_on.clone(),
+            dropped_unix: now_unix(),
+        });
     }
     if let Some(rec) = rec {
         repo.remove_record(&rec.name);
@@ -2612,6 +2786,9 @@ pub struct Usage {
     pub measured: bool,
     /// Files that are hard links to the base.
     pub hard_linked: u64,
+    /// What it shares with other files, for `xt du` to count once.
+    #[serde(skip)]
+    pub shared: fsclone::Shared,
 }
 
 /// What each wire (or one) holds, measured in parallel: the sizes of its
@@ -2641,6 +2818,7 @@ pub fn usage(repo: &Repo, only: Option<&str>) -> Result<Vec<Usage>> {
                 owned: f.owned,
                 measured: f.measured,
                 hard_linked: f.hard_linked,
+                shared: f.shared,
             }
         })
         .collect())

@@ -3,6 +3,59 @@
 Crosstalk is a preview. Versions before 1.0 may change commands and the layout of
 `.git\crosstalk` between minor versions; the notes below say when one does.
 
+## Unreleased
+
+- **Rules the hook holds, not only states:** in Claude Code, the hook refuses `git stash`,
+  deleting a wire's folder by hand, the owner's set-up and housekeeping commands (unless
+  `XT_OWNER=1`), stopping a process of another agent session that is still running, an
+  edit aimed at the main folder from a session that works in a wire, `xt wire new`
+  without a description, and `xt plug` from a wire that has none. Each refusal says what
+  to do instead. The hooks now cover the PowerShell tool as well as Bash, explain a write
+  refused by a read-only link also when the command failed, and say once per session to
+  run Cargo's builds through `xt build`. Run `xt agents install` again to get them.
+- **Shorter instructions for agents:** the section in AGENTS.md is about 2 KB and the
+  session-start message a few lines; `xt agents guide` prints the details (plug's exit
+  codes, builds, read-only links, removal, the MCP tools). The session-start message
+  asks for the model only when it is not known.
+- **Light wires:** `xt wire new --no-build-output` (`no_build_output` for the MCP tool)
+  leaves out the saved build output, for work that builds nothing.
+- **Removal and housekeeping:** removing a wire takes a lock of its own, so a landing's
+  clean-up and `xt wire drop` no longer race; state files are written whole or not at
+  all; `xt agents install` replaces the hooks of an xt that has moved since.
+  `--stop-orphans` also stops a process of a session that has ended. `xt status` shows
+  scratch folder sizes from the last `xt du` instead of measuring them each time.
+- **Search:** a word ending in capitals (`HTTPS`, `HTTPServer`) finds what it names. The
+  index is built again once, on the first search after upgrading.
+- **Tasks of removed lanes land:** a lane merged into an integration wire and then
+  removed used to keep its tasks at `doing` when the integration wire landed. Removal
+  now remembers where a wire's unlanded work ended, so the landing that brings it
+  moves those tasks, and `xt task list` says where the work is meanwhile. A landing
+  no longer moves the task of a wire whose work was already on trunk.
+- **Who you are, once:** xt takes Claude Code's session id and finds its transcript
+  without being told. `xt whoami` accepts a model alone, and what it is told is kept
+  for the program that runs the commands (Claude Code's process, say), in the main
+  folder too. The reminder of what is missing is said in full once per program, then
+  in one line.
+- **Windows that only show a folder:** a file browser or editor (Explorer, VS Code and
+  the like) that holds a folder of a wire open is shown as `OPEN IN A WINDOW`, named
+  as harmless and safe to close, and never offered to `--stop-orphans`.
+- **`xt du` adds up:** it lists the tool caches and scratch folders, and on a volume of
+  its own says where all its used space goes: owned by the folders listed, shared by
+  several and owned by none, other folders on the volume, and the rest (mostly the
+  volume's own records).
+- **Reliability and speed across multi-agent runs:** fixed a pipe-buffer deadlock in
+  `git_stdin`; fixed Windows `\n`-prefixed path unescaping and relative path keying in
+  the shared Rust compile cache, batched its SQLite updates and guarded DDL behind
+  `user_version`; closed `OpenProcess` handles in the open-file scan, added cancellation
+  for abandoned helper threads, and prevented `--stop-orphans` from stopping other
+  sessions or interactive terminals; switched bases to OS file locks, protected them
+  before publishing, and fixed LFS pointer checkout during base creation; fixed search
+  index wire diffs (`merge-base..head`), post-ingest scope commits, acronym splitting,
+  and indexed symbol lookups; kept one build slot per plug/trunk-check run (recording
+  timings for queue ETAs), released build slots before global housekeeping, batched
+  `xt task import` into one commit, and fixed MCP identity/path handling and
+  per-connection status rule repetition.
+
 ## 0.5.0
 
 The first public preview, for Windows.

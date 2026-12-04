@@ -177,6 +177,10 @@ fn parse(rustc: PathBuf, args: Vec<String>) -> Option<Compile> {
         target: None,
         args: Vec::new(),
     };
+    let abs = |p: &str| {
+        let pb = PathBuf::from(p);
+        if pb.is_absolute() { pb } else { c.cwd.join(pb) }
+    };
     let mut inputs = 0;
     let mut emits_depinfo = false;
     let mut i = 0;
@@ -191,7 +195,7 @@ fn parse(rustc: PathBuf, args: Vec<String>) -> Option<Compile> {
             continue;
         }
         if let Some((v, n)) = value_of(&args, i, "--out-dir") {
-            c.out_dir = PathBuf::from(v);
+            c.out_dir = abs(v);
             i += n;
             continue;
         }
@@ -206,15 +210,15 @@ fn parse(rustc: PathBuf, args: Vec<String>) -> Option<Compile> {
             continue;
         }
         if let Some((v, n)) = value_of(&args, i, "--emit") {
-            for kind in v.split(',') {
-                let kind = kind.split('=').next().unwrap_or("");
+            for item in v.split(',') {
+                let kind = item.split('=').next().unwrap_or("");
                 match kind {
                     "dep-info" => emits_depinfo = true,
                     "metadata" | "link" => {}
                     // An output named by hand, or one Cargo does not ask for.
                     _ => return None,
                 }
-                if kind != "dep-info" && v.contains('=') {
+                if kind != "dep-info" && item.contains('=') {
                     return None;
                 }
             }
@@ -223,7 +227,7 @@ fn parse(rustc: PathBuf, args: Vec<String>) -> Option<Compile> {
         }
         if let Some((v, n)) = value_of(&args, i, "--extern") {
             if let Some((_, path)) = v.split_once('=') {
-                c.externs.push(PathBuf::from(path));
+                c.externs.push(abs(path));
             }
             i += n;
             continue;
@@ -231,7 +235,7 @@ fn parse(rustc: PathBuf, args: Vec<String>) -> Option<Compile> {
         if let Some((v, n)) = value_of(&args, i, "-L") {
             let (kind, dir) = v.split_once('=').unwrap_or(("all", v));
             if matches!(kind, "native" | "all" | "framework") {
-                c.native_dirs.push(PathBuf::from(dir));
+                c.native_dirs.push(abs(dir));
             }
             i += n;
             continue;
@@ -299,23 +303,55 @@ fn root_of(out_dir: &Path) -> Option<(PathBuf, Root)> {
 /// and times; what each compiler says it is; how often it helped.
 struct Book {
     db: rusqlite::Connection,
+    pending_files: std::cell::RefCell<Vec<PendingFile>>,
 }
+
+/// A file's hash waiting to be written: path, size, modified and changed times, hash.
+type PendingFile = (String, i64, i64, i64, String);
+
+const BOOK_VERSION: i64 = 1;
 
 impl Book {
     fn open(dir: &Path) -> Result<Book> {
         fs::create_dir_all(dir)?;
         let db = rusqlite::Connection::open(dir.join("book.db"))?;
         db.busy_timeout(std::time::Duration::from_secs(20))?;
-        db.execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
-             CREATE TABLE IF NOT EXISTS files (path TEXT PRIMARY KEY, size INTEGER, mtime INTEGER, ctime INTEGER, hash TEXT);
-             CREATE TABLE IF NOT EXISTS compilers (path TEXT PRIMARY KEY, size INTEGER, mtime INTEGER, info TEXT);
-             CREATE TABLE IF NOT EXISTS days (day TEXT PRIMARY KEY, hits INTEGER DEFAULT 0, misses INTEGER DEFAULT 0,
-                 shared INTEGER DEFAULT 0, own INTEGER DEFAULT 0, saved_ms INTEGER DEFAULT 0, compile_ms INTEGER DEFAULT 0);
-             CREATE TABLE IF NOT EXISTS owners (key TEXT PRIMARY KEY, root TEXT);
-             CREATE INDEX IF NOT EXISTS owners_root ON owners (root);",
-        )?;
-        Ok(Book { db })
+        let ver: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap_or(0);
+        if ver < BOOK_VERSION {
+            db.execute_batch(
+                "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
+                 CREATE TABLE IF NOT EXISTS files (path TEXT PRIMARY KEY, size INTEGER, mtime INTEGER, ctime INTEGER, hash TEXT);
+                 CREATE TABLE IF NOT EXISTS compilers (path TEXT PRIMARY KEY, size INTEGER, mtime INTEGER, info TEXT);
+                 CREATE TABLE IF NOT EXISTS days (day TEXT PRIMARY KEY, hits INTEGER DEFAULT 0, misses INTEGER DEFAULT 0,
+                     shared INTEGER DEFAULT 0, own INTEGER DEFAULT 0, saved_ms INTEGER DEFAULT 0, compile_ms INTEGER DEFAULT 0);
+                 CREATE TABLE IF NOT EXISTS owners (key TEXT PRIMARY KEY, root TEXT);
+                 CREATE INDEX IF NOT EXISTS owners_root ON owners (root);
+                 PRAGMA user_version = 1;",
+            )?;
+        } else {
+            db.execute_batch("PRAGMA synchronous=NORMAL;")?;
+        }
+        Ok(Book { db, pending_files: std::cell::RefCell::new(Vec::new()) })
+    }
+
+    /// Flush queued file-hash updates in one SQLite transaction to avoid
+    /// per-file write-lock contention under `cargo -j N`.
+    fn flush(&self) {
+        let rows = std::mem::take(&mut *self.pending_files.borrow_mut());
+        if rows.is_empty() {
+            return;
+        }
+        if self.db.execute_batch("BEGIN IMMEDIATE").is_ok() {
+            if let Ok(mut stmt) = self
+                .db
+                .prepare("INSERT OR REPLACE INTO files (path, size, mtime, ctime, hash) VALUES (?1, ?2, ?3, ?4, ?5)")
+            {
+                for (key, size, mtime, ctime, hash) in rows {
+                    let _ = stmt.execute(rusqlite::params![key, size, mtime, ctime, hash]);
+                }
+            }
+            let _ = self.db.execute_batch("COMMIT");
+        }
     }
 
     /// Note that kept compile `key` serves only the folder `root`.
@@ -355,10 +391,7 @@ impl Book {
     }
 
     fn remember(&self, key: &str, size: i64, mtime: i64, ctime: i64, hash: &str) {
-        let _ = self.db.execute(
-            "INSERT OR REPLACE INTO files (path, size, mtime, ctime, hash) VALUES (?1, ?2, ?3, ?4, ?5)",
-            rusqlite::params![key, size, mtime, ctime, hash],
-        );
+        self.pending_files.borrow_mut().push((key.to_string(), size, mtime, ctime, hash.to_string()));
     }
 
     /// Record a file whose content is known, as after a restore.
@@ -431,10 +464,10 @@ fn shapes_messages_only(arg: &str) -> bool {
 }
 
 /// The key of everything a compile reads that is known before it runs.
-fn first_key(book: &Book, c: &Compile, root: &Root) -> Option<String> {
+fn first_key(book: &Book, compiler_info: &str, c: &Compile, root: &Root) -> Option<String> {
     let mut h = Sha256::new();
     h.update(VERSION);
-    h.update(book.compiler(&c.rustc)?);
+    h.update(compiler_info);
     h.update(root.normalize(&c.cwd.to_string_lossy()));
     let mut skip_next = false;
     for (i, a) in c.args.iter().enumerate() {
@@ -447,7 +480,7 @@ fn first_key(book: &Book, c: &Compile, root: &Root) -> Option<String> {
             continue;
         }
         // Where incremental state goes is the wire's; whether there is any is not.
-        if a.starts_with("incremental=") && i > 0 && c.args[i - 1] == "-C" {
+        if (a.starts_with("incremental=") && i > 0 && c.args[i - 1] == "-C") || a.starts_with("-Cincremental=") {
             h.update("incremental");
             continue;
         }
@@ -532,15 +565,39 @@ struct Stored {
     owner: Option<String>,
 }
 
+/// Unescape a single rustc `# env-dep:` value in one pass so `\\net` becomes
+/// `\net` rather than `\<LF>et`.
+fn unescape_env_dep(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    let mut chars = v.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('0') => out.push('\0'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// What rustc's dependency list (`.d`) says the compile read.
 fn read_depinfo(text: &str) -> (Vec<String>, Vec<(String, Option<String>)>) {
     let mut files = Vec::new();
     let mut env = Vec::new();
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("# env-dep:") {
-            let unescape = |v: &str| v.replace("\\n", "\n").replace("\\\\", "\\");
             match rest.split_once('=') {
-                Some((name, value)) => env.push((name.to_string(), Some(unescape(value)))),
+                Some((name, value)) => env.push((name.to_string(), Some(unescape_env_dep(value)))),
                 None => env.push((rest.to_string(), None)),
             }
             continue;
@@ -609,9 +666,16 @@ fn find(book: &Book, dir: &Path, c: &Compile, root: &Root, firsts: &[String]) ->
 
 /// Put a stored compile's outputs into the wire, as clones, with the times of
 /// now, and say what the compile said.
-fn restore(book: &Book, dir: &Path, key: &str, stored: &Stored, c: &Compile, root: &Root) -> Result<()> {
+fn restore(
+    book: &Book,
+    dir: &Path,
+    cloner: &crate::fsclone::Cloner,
+    key: &str,
+    stored: &Stored,
+    c: &Compile,
+    root: &Root,
+) -> Result<()> {
     let from = dir.join("o").join(key);
-    let cloner = crate::fsclone::Cloner::for_paths(&from, &c.out_dir);
     let now = SystemTime::now();
     for out in &stored.outputs {
         let (src, dest) = (from.join(&out.name), c.out_dir.join(&out.name));
@@ -634,23 +698,56 @@ fn restore(book: &Book, dir: &Path, key: &str, stored: &Stored, c: &Compile, roo
     Ok(())
 }
 
-/// Whether any of the outputs has the wire's folder written in it.
-fn names_the_wire(paths: &[PathBuf], root: &Root) -> bool {
-    let forms: Vec<Vec<u8>> = [root.plain.clone(), root.plain.to_lowercase(), root.forward(), root.forward().to_lowercase()]
-        .into_iter()
-        .map(String::into_bytes)
-        .collect();
-    let finders: Vec<memchr::memmem::Finder> = forms.iter().map(|f| memchr::memmem::Finder::new(f)).collect();
-    paths.iter().any(|p| {
-        let skip = p.extension().is_some_and(|e| matches!(e.to_string_lossy().as_ref(), "d" | "pdb" | "exp"));
-        if skip {
-            return false;
+/// Deduplicated byte patterns for `root` as it can appear inside compiled outputs.
+fn wire_patterns(root: &Root) -> Vec<Vec<u8>> {
+    let mut forms: Vec<Vec<u8>> = [
+        root.plain.clone(),
+        root.plain.to_lowercase(),
+        root.escaped(),
+        root.escaped().to_lowercase(),
+        root.forward(),
+        root.forward().to_lowercase(),
+    ]
+    .into_iter()
+    .filter(|s| !s.is_empty())
+    .map(String::into_bytes)
+    .collect();
+    forms.sort();
+    forms.dedup();
+    forms
+}
+
+/// Stream a compiled output once to compute its SHA-256 hash and (unless
+/// `scan` is false) check whether it embeds any wire-path pattern.
+fn scan_and_hash(path: &Path, finders: &[memchr::memmem::Finder], max_pat: usize, scan: bool) -> Option<(String, bool)> {
+    let mut f = fs::File::open(path).ok()?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut overlap: Vec<u8> = Vec::new();
+    let mut named = false;
+    loop {
+        let n = f.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
         }
-        match fs::read(p) {
-            Ok(bytes) => finders.iter().any(|f| f.find(&bytes).is_some()),
-            Err(_) => true,
+        let chunk = &buf[..n];
+        h.update(chunk);
+        if scan && !named && !finders.is_empty() {
+            if overlap.is_empty() {
+                named = finders.iter().any(|finder| finder.find(chunk).is_some());
+            } else {
+                let tail_take = (max_pat.saturating_sub(1)).min(chunk.len());
+                overlap.extend_from_slice(&chunk[..tail_take]);
+                named = finders.iter().any(|finder| finder.find(&overlap).is_some() || finder.find(chunk).is_some());
+            }
+            if !named && max_pat > 1 {
+                let keep = (max_pat - 1).min(chunk.len());
+                overlap.clear();
+                overlap.extend_from_slice(&chunk[chunk.len() - keep..]);
+            }
         }
-    })
+    }
+    Some((hex(&h.finalize()), named))
 }
 
 /// The files this compile made in its output folder.
@@ -663,7 +760,11 @@ fn outputs_of(c: &Compile, since: SystemTime) -> Vec<PathBuf> {
             let name = e.file_name().to_string_lossy().into_owned();
             starts.iter().any(|s| name.starts_with(s.as_str()))
         })
-        .filter(|e| e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t + std::time::Duration::from_secs(2) >= since))
+        .filter(|e| {
+            e.metadata()
+                .ok()
+                .is_some_and(|m| m.is_file() && m.modified().is_ok_and(|t| t + std::time::Duration::from_secs(2) >= since))
+        })
         .map(|e| e.path())
         .collect();
     out.sort();
@@ -671,7 +772,18 @@ fn outputs_of(c: &Compile, since: SystemTime) -> Vec<PathBuf> {
 }
 
 /// Keep what a compile made, under its keys.
-fn store(book: &Book, dir: &Path, c: &Compile, root: &Root, first: &str, said: (&[u8], &[u8]), since: SystemTime, ms: u64) -> Result<()> {
+#[allow(clippy::too_many_arguments)]
+fn store(
+    book: &Book,
+    dir: &Path,
+    cloner: &crate::fsclone::Cloner,
+    c: &Compile,
+    root: &Root,
+    first: &str,
+    said: (&[u8], &[u8]),
+    since: SystemTime,
+    ms: u64,
+) -> Result<()> {
     let outputs = outputs_of(c, since);
     let Some(depinfo) = outputs.iter().find(|p| p.extension().is_some_and(|e| e == "d")) else {
         bail!("no dependency list was written");
@@ -685,8 +797,25 @@ fn store(book: &Book, dir: &Path, c: &Compile, root: &Root, first: &str, said: (
         files.push((root.normalize(&f), hash));
     }
     let env: Vec<(String, Option<String>)> = env.into_iter().map(|(n, v)| (n, v.map(|v| root.normalize(&v)))).collect();
-    // Kept for this wire only when its outputs name it.
-    let own = names_the_wire(&outputs, root);
+    // Hash and scan each output in a single streaming pass.
+    let forms = wire_patterns(root);
+    let max_pat = forms.iter().map(Vec::len).max().unwrap_or(0);
+    let finders: Vec<memchr::memmem::Finder> = forms.iter().map(memchr::memmem::Finder::new).collect();
+    let mut own = false;
+    let mut hashed_outputs: Vec<(&PathBuf, String)> = Vec::with_capacity(outputs.len());
+    for p in &outputs {
+        let ext = p.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+        if ext == "d" {
+            hashed_outputs.push((p, String::new()));
+            continue;
+        }
+        let scan = !matches!(ext.as_str(), "pdb" | "exp");
+        let (hash, named) = scan_and_hash(p, &finders, max_pat, scan)
+            .with_context(|| format!("{} could not be read", p.display()))?;
+        own |= named;
+        book.known(p, &hash);
+        hashed_outputs.push((p, hash));
+    }
     let mut own_because: Vec<String> = Vec::new();
     if own {
         own_because = env
@@ -712,7 +841,6 @@ fn store(book: &Book, dir: &Path, c: &Compile, root: &Root, first: &str, said: (
     let tmp = dir.join("o").join(format!("{key}.tmp{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp)?;
-    let cloner = crate::fsclone::Cloner::for_paths(&c.out_dir, &tmp);
     let mut stored = Stored {
         outputs: Vec::new(),
         stdout: root.normalize(&String::from_utf8_lossy(said.0)),
@@ -723,13 +851,12 @@ fn store(book: &Book, dir: &Path, c: &Compile, root: &Root, first: &str, said: (
         owner: own.then(|| root.plain.clone()),
     };
     let filled = (|| -> Result<()> {
-        for p in &outputs {
+        for (p, hash) in hashed_outputs {
             let name = p.file_name().context("an output has no name")?.to_string_lossy().into_owned();
             if name.ends_with(".d") {
                 fs::write(tmp.join(&name), root.normalize(&fs::read_to_string(p)?))?;
                 stored.outputs.push(Output { name, hash: String::new() });
             } else {
-                let hash = book.hash(p).context("an output could not be read")?;
                 cloner.clone_file(p, &tmp.join(&name))?;
                 stored.outputs.push(Output { name, hash });
             }
@@ -746,11 +873,15 @@ fn store(book: &Book, dir: &Path, c: &Compile, root: &Root, first: &str, said: (
         return Ok(());
     }
     let index = dir.join("m").join(&first[..2]).join(&first);
-    fs::create_dir_all(&index)?;
     if own {
         book.own(&key, Path::new(&root.plain));
     }
-    fs::write(index.join(format!("{key}.json")), serde_json::to_vec(&Entry { key, files, env })?)?;
+    let entry_bytes = serde_json::to_vec(&Entry { key: key.clone(), files, env })?;
+    let entry_path = index.join(format!("{key}.json"));
+    // Retry once if `tidy_index` removed the empty folder concurrently.
+    if crate::repo::atomic_write(&entry_path, &entry_bytes).is_err() {
+        crate::repo::atomic_write(&entry_path, &entry_bytes)?;
+    }
     book.count_store(!own);
     Ok(())
 }
@@ -869,19 +1000,37 @@ pub fn wrap(argv: &[OsString]) -> i32 {
 /// Where the cache is for a compile in `root`: the variable xt sets, else the
 /// repository's own folder. `None` when it is on another volume than the
 /// wire, where nothing could be shared.
-fn cache_dir(root: &Path) -> Option<PathBuf> {
+fn cache_dir(root: &Path) -> Option<(PathBuf, crate::fsclone::Cloner)> {
     let dir = match std::env::var_os("XT_RUST_CACHE") {
         Some(d) => PathBuf::from(d),
         None => folder(&crate::repo::Repo::discover(root).ok().filter(|r| r.initialised)?),
     };
     fs::create_dir_all(&dir).ok()?;
     let (a, b) = (crate::fsclone::volume_info(&dir).ok()?, crate::fsclone::volume_info(root).ok()?);
-    (a.serial == b.serial && a.root == b.root).then_some(dir)
+    if a.serial != b.serial || a.root != b.root {
+        return None;
+    }
+    let cloner = crate::fsclone::Cloner {
+        share: a.supports_clone && b.supports_clone,
+        cluster: b.cluster,
+        min_share: std::env::var("XT_MIN_SHARE").ok().and_then(|v| v.parse().ok()).unwrap_or(b.cluster),
+        hard: false,
+    };
+    Some((dir, cloner))
 }
 
 fn cached(c: &Compile) -> Result<i32> {
     let (root_path, root) = root_of(&c.out_dir).context("not inside a worktree")?;
-    let dir = cache_dir(&root_path).context("no cache on this volume")?;
+    let (dir, cloner) = cache_dir(&root_path).context("no cache on this volume")?;
+    if c.program && !keeps_programs() && (!c.links || c.target.is_some()) {
+        // Skip opening SQLite for uncached programs when host info is not needed.
+        let args = with_our_arguments(c, &root, "");
+        let status = std::process::Command::new(&c.rustc)
+            .args(&args)
+            .status()
+            .with_context(|| format!("could not run {}", c.rustc.display()))?;
+        return Ok(status.code().unwrap_or(1));
+    }
     let book = Book::open(&dir)?;
     let info = book.compiler(&c.rustc).context("the compiler did not say what it is")?;
     let host = info.lines().find_map(|l| l.strip_prefix("host: ")).unwrap_or("").to_string();
@@ -892,14 +1041,15 @@ fn cached(c: &Compile) -> Result<i32> {
         let status = std::process::Command::new(&c.rustc).args(&args).status().with_context(|| format!("could not run {}", c.rustc.display()))?;
         return Ok(status.code().unwrap_or(1));
     }
-    let first = first_key(&book, c, &root).context("an input could not be read")?;
+    let first = first_key(&book, &info, c, &root).context("an input could not be read")?;
     let firsts = [first.clone(), wire_key(&first, &PathBuf::from(&root.plain))];
     // A folder that keeps its incremental state (a warm build folder, the
     // gate lane) compiles a crate for real until it has state for it: a hit
     // writes none, and the next edit would then compile that crate in full.
     let wants_state = std::env::var_os("XT_KEEP_INCREMENTAL").is_some() && c.incremental && !has_state(c);
     if let Some((key, stored)) = (!wants_state).then(|| find(&book, &dir, c, &root, &firsts)).flatten() {
-        if restore(&book, &dir, &key, &stored, c, &root).is_ok() {
+        if restore(&book, &dir, &cloner, &key, &stored, c, &root).is_ok() {
+            book.flush();
             book.count("hits", stored.compile_ms);
             log(&dir, &format!("hit  {} {}", c.crate_name, key));
             return Ok(0);
@@ -910,13 +1060,14 @@ fn cached(c: &Compile) -> Result<i32> {
     let began = Instant::now();
     let (code, stdout, stderr) = run_and_keep(&c.rustc, &args)?;
     let ms = began.elapsed().as_millis() as u64;
-    book.count("misses", ms);
     if code == 0 {
-        match store(&book, &dir, c, &root, &first, (&stdout, &stderr), since, ms) {
+        match store(&book, &dir, &cloner, c, &root, &first, (&stdout, &stderr), since, ms) {
             Ok(()) => log(&dir, &format!("miss {} {} ms", c.crate_name, ms)),
             Err(e) => log(&dir, &format!("miss {} {} ms, not kept: {e:#}", c.crate_name, ms)),
         }
     }
+    book.flush();
+    book.count("misses", ms);
     Ok(code)
 }
 
@@ -998,7 +1149,7 @@ pub fn report(repo: &crate::repo::Repo) -> Report {
             }
         }
     }
-    r.own_crates.sort_by(|a, b| b.2.cmp(&a.2));
+    r.own_crates.sort_by_key(|e| std::cmp::Reverse(e.2));
     if dir.join("book.db").is_file() {
         if let Ok(book) = Book::open(&dir) {
             let since = crate::repo::ymd(crate::repo::now_unix().saturating_sub(7 * 86_400));
@@ -1070,16 +1221,25 @@ pub fn evict(repo: &crate::repo::Repo, days: u64) -> (usize, u64) {
     let limit = std::time::Duration::from_secs(days * 86_400);
     for e in list.flatten() {
         let path = e.path();
-        // Half-written by a compile that died.
+        // Half-written by a compile that died: check the directory's own mtime,
+        // because an in-progress store writes `meta.json` last.
         let stale_tmp = path.to_string_lossy().contains(".tmp");
-        let last = fs::metadata(path.join("used"))
-            .or_else(|_| fs::metadata(path.join("meta.json")))
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| SystemTime::now().duration_since(t).ok());
+        let last = if stale_tmp {
+            fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| SystemTime::now().duration_since(t).ok())
+        } else {
+            fs::metadata(path.join("used"))
+                .or_else(|_| fs::metadata(path.join("meta.json")))
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| SystemTime::now().duration_since(t).ok())
+        };
         let old = match last {
-            Some(age) => age > limit || (stale_tmp && age > std::time::Duration::from_secs(3600)),
-            None => stale_tmp,
+            Some(age) if stale_tmp => age > std::time::Duration::from_secs(3600),
+            Some(age) => age > limit,
+            None => false,
         };
         if old {
             let bytes = crate::fsclone::measure(&path).1;
@@ -1270,20 +1430,24 @@ pub fn orphans(repo: &crate::repo::Repo) -> Trimmed {
             // Written back with the time it had, which says when it was last used.
             if let Ok(text) = serde_json::to_vec(&stored) {
                 let when = fs::metadata(&meta).and_then(|m| m.modified()).ok();
-                if fs::write(&meta, text).is_ok() {
+                if crate::repo::atomic_write(&meta, &text).is_ok() {
                     if let (Some(when), Ok(f)) = (when, fs::OpenOptions::new().write(true).open(&meta)) {
                         let _ = f.set_modified(when);
                     }
                 }
             }
         }
-        let Some(owner) = stored.owner.filter(|o| !o.is_empty()) else { continue };
+        let Some(owner) = stored.owner.as_deref().filter(|o| !o.is_empty()) else {
+            if let Some(v) = version_of(&stored) {
+                versions.entry(v).or_default().push((k.last, k.path));
+            }
+            continue;
+        };
         // The gate lane is taken down after each plug and made again at the
         // same path, and build slots' folders stay: Crosstalk's own folders
         // count as there.
-        let own_folder = crate::procs::within(&crate::procs::fold(Path::new(&owner)), &crate::procs::fold(&repo.cfg.xt_dir));
-        if own_folder || Path::new(&owner).join(".git").exists() {
-            stored.owner = Some(owner);
+        let own_folder = crate::procs::within(&crate::procs::fold(Path::new(owner)), &crate::procs::fold(&repo.cfg.xt_dir));
+        if own_folder || Path::new(owner).join(".git").exists() {
             if let Some(v) = version_of(&stored) {
                 versions.entry(v).or_default().push((k.last, k.path));
             }
@@ -1297,7 +1461,7 @@ pub fn orphans(repo: &crate::repo::Repo) -> Trimmed {
     let now = SystemTime::now();
     for (_, mut list) in versions {
         // Newest first.
-        list.sort_by(|a, b| b.0.cmp(&a.0));
+        list.sort_by_key(|e| std::cmp::Reverse(e.0));
         for (last, path) in list.into_iter().skip(VERSIONS) {
             let idle = now.duration_since(last).map(|d| d > IN_USE).unwrap_or(false);
             if idle {
@@ -1379,7 +1543,7 @@ pub fn install(repo: &crate::repo::Repo, on: bool) -> Result<Vec<String>> {
                  # `xt init --rust-cache off` removes this file.\n[build]\nrustc-wrapper = '{}'\n",
                 me.display()
             );
-            fs::write(&file, text)?;
+            crate::repo::atomic_write(&file, text)?;
             said.push(format!("wrote {}", file.display()));
         } else if existing.is_some() {
             fs::remove_file(&file)?;
@@ -1446,10 +1610,17 @@ mod tests {
 
     #[test]
     fn a_dependency_list_gives_files_and_variables() {
-        let d = "C:\\w\\target\\deps\\b-1.d: b\\src\\lib.rs C:\\w\\target\\out/gen.rs\n\nb\\src\\lib.rs:\nC:\\w\\target\\out/gen.rs:\n\n# env-dep:CARGO_MANIFEST_DIR=C:\\\\w\\\\b\n# env-dep:UNSET\n";
+        let d = "C:\\w\\target\\deps\\b-1.d: b\\src\\lib.rs C:\\w\\target\\out/gen.rs\n\nb\\src\\lib.rs:\nC:\\w\\target\\out/gen.rs:\n\n# env-dep:CARGO_MANIFEST_DIR=C:\\\\w\\\\net\\\\b\n# env-dep:MULTI=line1\\nline2\n# env-dep:UNSET\n";
         let (files, env) = read_depinfo(d);
         assert_eq!(files, ["C:\\w\\target\\out/gen.rs", "b\\src\\lib.rs"]);
-        assert_eq!(env, [("CARGO_MANIFEST_DIR".to_string(), Some("C:\\w\\b".to_string())), ("UNSET".to_string(), None)]);
+        assert_eq!(
+            env,
+            [
+                ("CARGO_MANIFEST_DIR".to_string(), Some("C:\\w\\net\\b".to_string())),
+                ("MULTI".to_string(), Some("line1\nline2".to_string())),
+                ("UNSET".to_string(), None),
+            ]
+        );
     }
 
     #[test]

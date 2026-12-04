@@ -267,7 +267,7 @@ fn keep_record(repo: &Repo, index: usize, held: Option<Held>) {
         let _ = fs::create_dir_all(dir);
     }
     if let Ok(text) = serde_json::to_vec(&held) {
-        let _ = fs::write(record, text);
+        let _ = crate::repo::atomic_write(record, text);
     }
 }
 
@@ -322,7 +322,7 @@ pub fn run(
     if let Some(parent) = last_file(repo, wire).parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let _ = fs::write(last_file(repo, wire), index.to_string());
+    let _ = crate::repo::atomic_write(last_file(repo, wire), index.to_string());
     // The same place inside the folder as the command was started from in the wire.
     let cwd = std::env::current_dir()?;
     let inside = crate::wire::locate(repo, &cwd).map(|(_, rel)| rel).unwrap_or_default();

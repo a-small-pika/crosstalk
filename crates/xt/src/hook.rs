@@ -62,7 +62,7 @@ pub fn worktree_create() -> Result<()> {
     }
     // Asked for by a session in the main folder; it says what the wire is
     // for itself, once it is in it (the session note asks it to).
-    let purpose = wire::Purpose { description: None, author: Some(author_of(&repo, &input, "main")) };
+    let purpose = wire::Purpose { description: None, author: Some(author_of(&repo, &input, "main")), no_build_output: false };
     let made = wire::create(&repo, name, None, false, false, purpose)?;
     let stats = made.record.stats.clone().unwrap_or_default();
     eprintln!(
@@ -140,56 +140,424 @@ fn target_dir_in(command: &str) -> Option<String> {
     command.match_indices("--target-dir").find_map(|(at, _)| value_after(at + "--target-dir".len()))
 }
 
-/// `PreToolUse` for shell commands: refuse one that points Cargo's build
-/// folder outside the wire. Every wire builds into its own `target`; a shared
-/// one makes agents wait on each other's builds and mixes their output.
-fn guard_shell(input: &serde_json::Value) -> Result<()> {
-    let command = input["tool_input"]["command"].as_str().unwrap_or("");
-    if !command.contains("CARGO_TARGET_DIR") && !command.contains("--target-dir") {
-        return Ok(());
-    }
-    let Some(value) = target_dir_in(command) else { return Ok(()) };
-    let cwd = input_cwd(input);
-    let Ok(repo) = Repo::open(&cwd) else { return Ok(()) };
-    let Some((root, _)) = wire::locate(&repo, &cwd) else { return Ok(()) };
-    let Some(target) = path_in_text(&value, &cwd).or_else(|| Some(cwd.join(&value))) else { return Ok(()) };
-    if wire::locate(&repo, &target).is_some_and(|(r, _)| r == root) {
-        return Ok(());
-    }
-    let reason = format!(
-        "Crosstalk: in a wire, Cargo builds into the wire's own `target` folder ({}). This command points it at {}, \
-         outside the wire, where other agents' builds would wait on it and mix with it. Run it without \
-         CARGO_TARGET_DIR or --target-dir.",
-        root.join("target").display(),
-        target.display()
-    );
+/// Refuse the tool call, saying why, as Claude Code's `PreToolUse` takes it.
+fn deny(reason: &str) {
     println!(
         "{}",
         serde_json::json!({ "hookSpecificOutput": {
             "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason
         } })
     );
+}
+
+/// The simple commands of a shell command line, each as its words with
+/// quotes taken off: `a && b | c; d` is four, and `$(e)` or `{ f }` one
+/// more each. Quoted text is one word, so a commit message that mentions
+/// `git stash` is not a command. Good enough to recognise a command by its
+/// first words; not a shell parser.
+fn simple_commands(command: &str) -> Vec<Vec<String>> {
+    let (mut out, mut words, mut word) = (Vec::new(), Vec::new(), String::new());
+    let mut quote: Option<char> = None;
+    for c in command.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => word.push(c),
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '{' | '}') => {
+                if !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+                if c != ' ' && c != '\t' && !words.is_empty() {
+                    out.push(std::mem::take(&mut words));
+                }
+            }
+            None => word.push(c),
+        }
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    if !words.is_empty() {
+        out.push(words);
+    }
+    out
+}
+
+/// The words after a program's options: `git -C x stash pop` gives
+/// `["stash", "pop"]` for `git`. Variables set in front (`A=1 git ...`) are
+/// passed over. `None` when the command is not that program.
+fn after_program<'a>(words: &'a [String], program: &str) -> Option<&'a [String]> {
+    let mut i = 0;
+    while i < words.len() && words[i].contains('=') && !words[i].starts_with('-') {
+        i += 1;
+    }
+    let first = words.get(i)?;
+    let stem = Path::new(first).file_stem()?.to_string_lossy().to_lowercase();
+    if stem != program {
+        return None;
+    }
+    i += 1;
+    // Git's own options before the subcommand, some with a value.
+    while i < words.len() && words[i].starts_with('-') {
+        let takes_value = matches!(words[i].as_str(), "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace");
+        i += if takes_value { 2 } else { 1 };
+    }
+    words.get(i..)
+}
+
+/// Whether the command line uses `git stash` in a way that saves, applies or
+/// drops a stash (listing and showing them is harmless).
+fn uses_git_stash(command: &str) -> bool {
+    simple_commands(command).iter().any(|words| {
+        let Some(rest) = after_program(words, "git") else { return false };
+        rest.first().is_some_and(|w| w == "stash")
+            && !rest.get(1).is_some_and(|sub| matches!(sub.as_str(), "list" | "show"))
+    })
+}
+
+/// The housekeeping command the line runs that belongs to the repository's
+/// owner, such as `xt gc`, as it would be named to the agent.
+fn owner_command_in(command: &str) -> Option<String> {
+    simple_commands(command).iter().find_map(|words| {
+        let rest = after_program(words, "xt")?;
+        let sub = rest.first()?.as_str();
+        let second = rest.get(1).map(String::as_str).unwrap_or("");
+        // Its own options only: not those of the command after `--`.
+        let has = |flag: &str| rest.iter().take_while(|w| *w != "--").any(|w| w == flag);
+        let owners = match sub {
+            "init" | "gc" | "golden" | "unlock" | "check" => true,
+            "volume" => second != "status",
+            "agents" => second == "install",
+            "wire" => second == "migrate",
+            "build" | "cache" => has("--trim"),
+            _ => false,
+        };
+        owners.then(|| match sub {
+            "agents" | "wire" => format!("xt {sub} {second}"),
+            "build" | "cache" => format!("xt {sub} --trim"),
+            _ => format!("xt {sub}"),
+        })
+    })
+}
+
+/// The wire a command line would delete by hand (`rm -rf <wire>`,
+/// `Remove-Item -Recurse <wire>`, `rmdir /s <wire>`, `git worktree remove
+/// <wire>`), or the folder holding wires: its name and path.
+fn removes_a_wire(repo: &Repo, command: &str, cwd: &Path) -> Option<(String, PathBuf)> {
+    let records = repo.records();
+    let wires: Vec<(String, String, PathBuf)> =
+        records.iter().map(|r| (r.name.clone(), crate::procs::fold(&r.path), r.path.clone())).collect();
+    for words in simple_commands(command) {
+        let lower: Vec<String> = words.iter().map(|w| w.to_lowercase()).collect();
+        let stem = Path::new(&lower[0]).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let deletes = match stem.as_str() {
+            "rm" => lower.iter().skip(1).any(|w| {
+                w == "--recursive" || (w.starts_with('-') && !w.starts_with("--") && (w.contains('r') || w.contains('R')))
+            }) || lower.iter().any(|w| w == "-recurse"),
+            "remove-item" | "ri" | "del" | "rd" | "rmdir" => true,
+            _ => after_program(&words, "git").is_some_and(|rest| {
+                rest.first().is_some_and(|w| w == "worktree") && rest.get(1).is_some_and(|w| w == "remove")
+            }),
+        };
+        if !deletes {
+            continue;
+        }
+        // Each word as a path from the shell's folder, or as Git Bash writes
+        // one (`/x/repo/w/name`).
+        for word in words.iter().skip(1).filter(|w| !w.starts_with('-')) {
+            for path in [Some(cwd.join(word)), path_in_text(word, cwd)].into_iter().flatten().filter(|p| p.exists()) {
+                // `.` and `..` resolved: `rm -rf ../beta` names wire `beta`.
+                let folded = crate::procs::fold(&std::path::absolute(&path).unwrap_or(path));
+                // The wire itself, or a folder holding it; never a folder inside one.
+                if let Some((name, _, at)) =
+                    wires.iter().find(|(_, w, _)| *w == folded || crate::procs::within(w, &folded))
+                {
+                    return Some((name.clone(), at.clone()));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// What is missing when the command line makes a wire without saying what
+/// it is for, or plugs a wire that was never described: every wire says,
+/// in 8 to 32 words, so that others can tell what it holds.
+fn undescribed(repo: &Repo, command: &str, cwd: &Path) -> Option<String> {
+    for words in simple_commands(command) {
+        let Some(rest) = after_program(&words, "xt") else { continue };
+        let own: Vec<&str> = rest.iter().map(String::as_str).take_while(|w| *w != "--").collect();
+        if own.iter().any(|w| matches!(*w, "--help" | "-h")) {
+            continue;
+        }
+        let given = |flags: &[&str]| own.iter().any(|w| flags.iter().any(|f| w == f || w.starts_with(&format!("{f}="))));
+        match own.as_slice() {
+            ["wire", "new", name, ..] if !given(&["--description", "--about"]) => {
+                return Some(format!(
+                    "Crosstalk: say what the new wire is for and what done looks like, in 8 to 32 words: \
+                     `xt wire new {name} --description \"<description>\"`."
+                ));
+            }
+            ["plug", ..] => {
+                let (root, _) = wire::locate(repo, cwd)?;
+                let rec = repo.records().into_iter().find(|r| r.path == root)?;
+                if !rec.described {
+                    return Some(format!(
+                        "Crosstalk: wire `{}` has no description yet. Say what it was for and what was done, in 8 to 32 \
+                         words, with `xt wire describe \"<description>\"`, then plug again.",
+                        rec.name
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The processes a command line stops: by id (`taskkill /pid 12`,
+/// `Stop-Process -Id 12`) and by program name (`taskkill /im cargo.exe`,
+/// `Stop-Process -Name cargo`, `pkill cargo`), names in lower case. Git
+/// Bash's own `kill` takes its own process ids, so only PowerShell's is read.
+fn stops_in(command: &str, powershell: bool) -> (Vec<u32>, Vec<String>) {
+    let (mut ids, mut names) = (Vec::new(), Vec::new());
+    for words in simple_commands(command) {
+        let lower: Vec<String> = words.iter().map(|w| w.to_lowercase()).collect();
+        let Some(first) = lower.iter().position(|w| !w.contains('=')) else { continue };
+        let program = Path::new(&lower[first]).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let args = &lower[first + 1..];
+        let after = |flags: &[&str]| -> Vec<String> {
+            args.windows(2)
+                .filter(|w| flags.contains(&w[0].as_str()))
+                .flat_map(|w| w[1].split(',').map(str::to_string).collect::<Vec<_>>())
+                .filter(|v| !v.is_empty())
+                .collect()
+        };
+        let numbers = |list: &[String]| -> Vec<u32> { list.iter().flat_map(|a| a.split(',')).filter_map(|a| a.parse().ok()).collect() };
+        match program.as_str() {
+            "taskkill" => {
+                ids.extend(numbers(&after(&["/pid", "//pid", "-pid"])));
+                names.extend(after(&["/im", "//im", "-im"]));
+            }
+            "stop-process" | "spps" => {
+                ids.extend(numbers(args));
+                names.extend(after(&["-name", "-processname"]));
+            }
+            "kill" if powershell => {
+                ids.extend(numbers(args));
+                names.extend(after(&["-name", "-processname"]));
+            }
+            "pkill" | "killall" => names.extend(args.iter().filter(|a| !a.starts_with('-')).cloned()),
+            _ => {}
+        }
+    }
+    (ids, names)
+}
+
+/// Of the processes named, those that belong to another agent session that
+/// is still running: their id, program and session. A process whose session
+/// has ended, or whose starter has (an orphan), is not.
+fn others_processes(repo: &Repo, mine: Option<&str>, ids: &[u32], names: &[String]) -> Vec<(u32, String, String)> {
+    if ids.is_empty() && names.is_empty() {
+        return Vec::new();
+    }
+    let procs = crate::procs::list();
+    let bare = |n: &str| n.to_lowercase().trim_end_matches(".exe").to_string();
+    let wanted = |p: &crate::procs::Proc| ids.contains(&p.pid) || names.iter().any(|n| bare(n) == bare(&p.name));
+    let mut out = Vec::new();
+    for p in procs.iter().filter(|p| wanted(p)) {
+        let Some(session) = crate::procs::session_of(p.pid) else { continue };
+        if mine == Some(session.as_str())
+            || crate::procs::is_orphan(p, &procs)
+            || crate::ident::session_running(&repo.state, &session, &procs) == Some(false)
+        {
+            continue;
+        }
+        out.push((p.pid, p.name.clone(), session));
+    }
+    out
+}
+
+/// `PreToolUse` for shell commands. Refuses, each with what to do instead:
+/// `git stash` (stashes are shared by every worktree); deleting a wire by
+/// hand; the owner's housekeeping commands, unless `XT_OWNER=1`; and a
+/// command that points Cargo's build folder outside the wire (every wire
+/// builds into its own `target`; a shared one makes agents wait on each
+/// other's builds and mixes their output).
+fn guard_shell(input: &serde_json::Value) -> Result<()> {
+    let command = input["tool_input"]["command"].as_str().unwrap_or("");
+    // Looked at as text first: most commands are none of these, and opening
+    // the repository costs more than reading the line.
+    let stash = command.contains("stash") && uses_git_stash(command);
+    let powershell = input["tool_name"].as_str() == Some("PowerShell");
+    let by_owner = std::env::var_os("XT_OWNER").is_some() || command.contains("XT_OWNER=1");
+    let owner = (command.contains("xt") && !by_owner).then(|| owner_command_in(command)).flatten();
+    let removal = ["rm", "Remove-Item", "rmdir", "rd ", "del ", "ri ", "worktree"].iter().any(|w| command.contains(w));
+    let target = command.contains("CARGO_TARGET_DIR") || command.contains("--target-dir");
+    let lower = command.to_lowercase();
+    let stops = !by_owner
+        && (["taskkill", "stop-process", "spps", "pkill", "killall"].iter().any(|w| lower.contains(w))
+            || (powershell && lower.contains("kill")));
+    let wire_rules = !by_owner && command.contains("xt") && (command.contains("plug") || command.contains("new"));
+    if !stash && owner.is_none() && !removal && !target && !stops && !wire_rules {
+        return Ok(());
+    }
+    let cwd = input_cwd(input);
+    let Ok(repo) = Repo::open(&cwd) else { return Ok(()) };
+    if !repo.initialised {
+        return Ok(());
+    }
+    if stash {
+        deny(
+            "Crosstalk: `git stash` is refused here. Stashes are shared by every worktree of this repository, so \
+             another agent's `git stash pop` can take yours. Save uncommitted work with `xt checkpoint` (a commit \
+             off your branch), bring it back with `xt checkpoint --restore`, or commit it.",
+        );
+        return Ok(());
+    }
+    if let Some(name) = owner {
+        deny(&format!(
+            "Crosstalk: `{name}` is set-up or housekeeping that belongs to the repository's owner, and is refused for \
+             agents. Builds and plugs give back room on their own when the volume is short. Only if the owner asked \
+             you to run it in this conversation, run it again as `{}{name} ...`.",
+            if powershell { "$env:XT_OWNER=1; " } else { "XT_OWNER=1 " }
+        ));
+        return Ok(());
+    }
+    if wire_rules {
+        if let Some(missing) = undescribed(&repo, command, &cwd) {
+            deny(&missing);
+            return Ok(());
+        }
+    }
+    if stops {
+        let (ids, names) = stops_in(command, powershell);
+        let mine = input["session_id"].as_str();
+        if let Some((pid, name, session)) = others_processes(&repo, mine, &ids, &names).into_iter().next() {
+            deny(&format!(
+                "Crosstalk: this would stop process {pid} ({name}), which belongs to another agent session ({session}) \
+                 that is still running, and would break that agent's work. Leave it running, and stop only your own \
+                 processes, by their id. If it holds something you need (a lock, a port, a file), wait for it or ask \
+                 the owner; only if the owner asked you to stop it, run the command again as `{}...`.",
+                if powershell { "$env:XT_OWNER=1; " } else { "XT_OWNER=1 " }
+            ));
+            return Ok(());
+        }
+    }
+    if removal {
+        if let Some((name, path)) = removes_a_wire(&repo, command, &cwd) {
+            deny(&format!(
+                "Crosstalk: this command would delete wire `{name}` ({}) by hand. Remove a wire with \
+                 `xt wire drop {name}` (`--dry-run` first): it checks for uncommitted work and processes still in \
+                 it, keeps unlanded commits on their branch, and never follows a link into the shared base.",
+                path.display()
+            ));
+            return Ok(());
+        }
+    }
+    if !target {
+        return Ok(());
+    }
+    let Some(value) = target_dir_in(command) else { return Ok(()) };
+    let Some((root, _)) = wire::locate(&repo, &cwd) else { return Ok(()) };
+    let Some(target) = path_in_text(&value, &cwd).or_else(|| Some(cwd.join(&value))) else { return Ok(()) };
+    if wire::locate(&repo, &target).is_some_and(|(r, _)| r == root) {
+        return Ok(());
+    }
+    deny(&format!(
+        "Crosstalk: in a wire, Cargo builds into the wire's own `target` folder ({}). This command points it at {}, \
+         outside the wire, where other agents' builds would wait on it and mix with it. Run it without \
+         CARGO_TARGET_DIR or --target-dir.",
+        root.join("target").display(),
+        target.display()
+    ));
     Ok(())
+}
+
+/// `PreToolUse` for file-editing tools in a session that works in a wire:
+/// refuse an edit aimed at the main folder, which follows trunk. Such an
+/// edit is not in the wire, does not land with `xt plug`, and can block the
+/// next landing. A session working in the main folder (a coordinator) is
+/// left alone, and so is everyone with `XT_ALLOW_MAIN` set.
+fn guard_main(repo: &Repo, input: &serde_json::Value, file: &Path) -> bool {
+    if std::env::var_os("XT_ALLOW_MAIN").is_some() {
+        return false;
+    }
+    let cwd = input_cwd(input);
+    let Some((root, _)) = wire::locate(repo, &cwd) else { return false };
+    let (main, at) = (crate::procs::fold(&repo.main), crate::procs::fold(file));
+    if !crate::procs::within(&at, &main) || crate::procs::within(&at, &crate::procs::fold(&repo.cfg.xt_dir)) {
+        return false;
+    }
+    let rel = at[main.len()..].trim_start_matches('\\');
+    if rel.is_empty() || rel == ".git" || rel.starts_with(".git\\") {
+        return false;
+    }
+    // Inside another worktree that happens to sit in the main folder (as
+    // Claude Code's `.claude/worktrees/...` do): not the main checkout.
+    let mut dir = file.parent();
+    while let Some(d) = dir {
+        if crate::procs::fold(d) == main {
+            break;
+        }
+        if d.join(".git").exists() {
+            return false;
+        }
+        dir = d.parent();
+    }
+    // The path relative to the main folder, with its own letter case.
+    let text = file.to_string_lossy().replace('/', "\\");
+    let rel = text.get(text.len().saturating_sub(rel.len())..).unwrap_or(rel);
+    deny(&format!(
+        "Crosstalk: this session works in a wire ({}), but this edit is aimed at the main folder ({}), which follows \
+         trunk: it would not be in your wire, would not land with `xt plug`, and can block the next landing. Make \
+         the edit in your wire instead: {}.",
+        root.display(),
+        file.display(),
+        root.join(rel).display()
+    ));
+    true
 }
 
 /// `PostToolUse` for shell commands: when a command was refused a write,
 /// say whether that was a read-only link to the shared base, and the
 /// `xt own` that fixes it. The operating system's own message never says.
-fn explain_refusal(input: &serde_json::Value) -> Result<()> {
-    let said = input["tool_response"].to_string();
+fn explain_refusal(input: &serde_json::Value) -> Option<String> {
+    // What the command printed: `tool_response` when it succeeded, `error`
+    // when it failed (`PostToolUseFailure`), as most refused writes do.
+    fn strings(value: &serde_json::Value, out: &mut String) {
+        match value {
+            serde_json::Value::String(s) => {
+                out.push_str(s);
+                out.push('\n');
+            }
+            serde_json::Value::Array(a) => a.iter().for_each(|v| strings(v, out)),
+            serde_json::Value::Object(o) => o.values().for_each(|v| strings(v, out)),
+            _ => {}
+        }
+    }
+    let mut said = String::new();
+    strings(&input["tool_response"], &mut said);
+    strings(&input["error"], &mut said);
     let lower = said.to_lowercase();
     let refused = ["access is denied", "permission denied", "os error 5)", "eacces", "eperm", "read-only file system"];
     if !refused.iter().any(|r| lower.contains(r)) {
-        return Ok(());
+        return None;
     }
     let cwd = input_cwd(input);
-    let Ok(repo) = Repo::open(&cwd) else { return Ok(()) };
-    let Some((root, _)) = wire::locate(&repo, &cwd) else { return Ok(()) };
+    let repo = Repo::open(&cwd).ok()?;
     let command = input["tool_input"]["command"].as_str().unwrap_or("");
+    // Python and others print a path with its backslashes doubled.
+    let text = format!("{command}\n{}", said.replace("\\\\", "\\"));
+    let tokens = || text.split(|c: char| c.is_whitespace() || matches!(c, '"' | '`' | '\'' | '(' | ')' | ',' | '[' | ']'));
+    // The wire the command ran in, else the first wire a path in the command
+    // or its output is in (a script run from elsewhere writing into a wire).
+    let root = wire::locate(&repo, &cwd)
+        .map(|(root, _)| root)
+        .or_else(|| tokens().find_map(|t| path_in_text(t, &cwd).and_then(|p| wire::locate(&repo, &p)).map(|(r, _)| r)))?;
     // The paths named in the command and its output that are read-only here.
     let mut fixes: Vec<String> = Vec::new();
-    let text = format!("{command}\n{}", said.replace("\\\\", "\\").replace("\\n", "\n"));
-    for token in text.split(|c: char| c.is_whitespace() || matches!(c, '"' | '`' | '\'' | '(' | ')' | ',' | '[' | ']')) {
+    for token in tokens() {
         let Some(path) = path_in_text(token, &cwd) else { continue };
         let Some((r, rel)) = wire::locate(&repo, &path) else { continue };
         if r != root || rel.as_os_str().is_empty() {
@@ -230,13 +598,41 @@ fn explain_refusal(input: &serde_json::Value) -> Result<()> {
         (true, true) if repo.cfg.hard => "Crosstalk: if the refused write was to a file Git tracks, it is a protected link to the \
              shared base: run `xt own <path>` (`--deep` for a folder), then run the command again."
             .to_string(),
-        (true, true) => return Ok(()),
+        (true, true) => return None,
     };
-    println!(
-        "{}",
-        serde_json::json!({ "hookSpecificOutput": { "hookEventName": "PostToolUse", "additionalContext": note } })
-    );
-    Ok(())
+    Some(note)
+}
+
+/// After Cargo built or tested in a wire outside `xt build`: once per
+/// session, say that heavy builds go through it, so that agents on this
+/// machine take turns instead of all building at once.
+fn build_hint(input: &serde_json::Value) -> Option<String> {
+    let command = input["tool_input"]["command"].as_str().filter(|c| c.contains("cargo"))?;
+    let heavy = simple_commands(command).iter().any(|words| {
+        after_program(words, "cargo")
+            .and_then(|rest| rest.iter().find(|w| !w.starts_with('+')))
+            .is_some_and(|sub| matches!(sub.as_str(), "build" | "b" | "test" | "t" | "bench" | "clippy" | "nextest" | "run" | "r"))
+    });
+    if !heavy {
+        return None;
+    }
+    let cwd = input_cwd(input);
+    let repo = Repo::open(&cwd).ok().filter(|r| r.initialised)?;
+    wire::locate(&repo, &cwd)?;
+    let session = input["session_id"].as_str().map(crate::ident::safe).unwrap_or_default();
+    let told = repo.state.join("sessions").join("told");
+    let mark = told.join(format!("xt-build-{session}"));
+    if session.is_empty() || mark.exists() {
+        return None;
+    }
+    crate::ident::prune(&told);
+    let _ = std::fs::create_dir_all(&told);
+    let _ = std::fs::write(&mark, "");
+    Some(
+        "Crosstalk: run heavy builds and test suites as `xt build -- <command>` (here: `xt build -- cargo ...`). It \
+         takes one of the machine's build slots, so agents on this machine take turns instead of all building at once."
+            .into(),
+    )
 }
 
 /// `PreToolUse` for file-editing tools: if the file sits in a linked folder,
@@ -244,11 +640,14 @@ fn explain_refusal(input: &serde_json::Value) -> Result<()> {
 /// Never blocks the tool. For shell commands, see [`guard_shell`].
 pub fn pre_tool_use() -> Result<()> {
     let Ok(input) = read_input() else { return Ok(()) };
-    if input["tool_name"].as_str() == Some("Bash") {
+    if is_shell(&input) {
         return guard_shell(&input);
     }
     let Some(file) = tool_file(&input) else { return Ok(()) };
     let Ok(repo) = Repo::open(&input_cwd(&input)) else { return Ok(()) };
+    if !repo.initialised {
+        return Ok(());
+    }
     if let Some((root, rel)) = wire::locate(&repo, &file) {
         match wire::own(&root, &rel, false) {
             Ok(o) if !o.folders.is_empty() => {
@@ -257,6 +656,8 @@ pub fn pre_tool_use() -> Result<()> {
             Ok(_) => {}
             Err(e) => eprintln!("crosstalk: could not make {} editable: {e:#}", file.display()),
         }
+    } else {
+        guard_main(&repo, &input, &file);
     }
     Ok(())
 }
@@ -265,8 +666,16 @@ pub fn pre_tool_use() -> Result<()> {
 /// work, at most every 30 seconds. Never blocks the tool.
 pub fn post_tool_use() -> Result<()> {
     let Ok(input) = read_input() else { return Ok(()) };
-    if input["tool_name"].as_str() == Some("Bash") {
-        return explain_refusal(&input);
+    if is_shell(&input) {
+        let notes: Vec<String> = [explain_refusal(&input), build_hint(&input)].into_iter().flatten().collect();
+        if !notes.is_empty() {
+            let event = input["hook_event_name"].as_str().unwrap_or("PostToolUse");
+            println!(
+                "{}",
+                serde_json::json!({ "hookSpecificOutput": { "hookEventName": event, "additionalContext": notes.join(" ") } })
+            );
+        }
+        return Ok(());
     }
     let cwd = input_cwd(&input);
     let Ok(repo) = Repo::open(&cwd) else { return Ok(()) };
@@ -280,53 +689,32 @@ pub fn post_tool_use() -> Result<()> {
 }
 
 /// What an agent needs to know, given where it is.
-pub fn context_for(cwd: &Path) -> Option<String> {
+pub fn context_for(cwd: &Path, model_known: bool) -> Option<String> {
     let repo = Repo::open(cwd).ok()?;
     let mut text = if let Some((root, _)) = wire::locate(&repo, cwd) {
         let rec = repo.records().into_iter().find(|r| r.path == root)?;
         let mut text = format!(
-            "Crosstalk: you are in wire `{}` (branch `{}`), an isolated Git worktree shared with no other agent. \
-             Commit here as usual. When the work is done and committed, run `xt plug`: it merges your wire onto \
-             trunk, runs the project's checks on the result and lands it only if they pass. If it reports a \
-             conflict, run `xt sync`, resolve, commit and plug again. If it says the wires' volume filled up, \
-             no check failed: plug again once there is room. A wire is for one piece of work: once it \
-             has landed it is removed when this session ends, unless you commit or edit in it again first, so \
-             start the next piece in a new worktree (`xt plug --keep-wire` keeps the wire). Cargo builds into \
-             this wire's own `target`: never set CARGO_TARGET_DIR or --target-dir to a folder outside it. \
-             Run heavy builds and test suites as \
-             `xt build -- <command>` so agents do not all build at once (`xt build --exclusive -- <command>` \
-             for a timing that needs the machine to itself: every other build waits, so keep it short), and \
-             anything only one agent may use at a time as `xt lock <name> -- <command>`. Do not use \
-             `git stash`: `xt checkpoint` saves uncommitted work, and `xt checkpoint --restore` brings the \
-             latest one back. Start shells, watchers and other long-running commands from this wire's \
-             folder, never from another wire's: a process working in a wire keeps it from being removed. \
-             If the shell refuses an `xt` command, the `crosstalk` MCP tool of the same name does the same.",
+            "Crosstalk: you are in wire `{}` (branch `{}`), a Git worktree of your own; start every shell and \
+             long-running command from its folder. Commit here; when done, `xt plug` merges onto trunk, runs the \
+             checks and lands only if they pass (after a conflict: `xt sync`, resolve, commit, plug again; a full \
+             volume is not a failed check). A landing proves only what its checks test: add one with \
+             `--check \"<command>\"`, attach what you verified by hand with `--evidence <file>`. Once landed, the \
+             wire is removed: start the next piece in a new one. Heavy builds and tests: `xt build -- <command>`. \
+             Uncommitted work: `xt checkpoint`, not `git stash`. If the shell refuses an `xt` command, the \
+             `crosstalk` MCP tool of the same name does the same.",
             rec.name, rec.branch
-        );
-        text.push_str(
-            " A landing proves only what its checks test: when your change needs one the repository does not run \
-             (a soak test, a benchmark), add it with `xt plug --check \"<command>\"` or, for every plug of this \
-             wire, `xt wire checks --add \"<command>\"`; keep what you verified by hand with the landing with \
-             `xt plug --evidence <file>`. Output you keep outside the wire: record its folder with \
-             `xt scratch add <folder>`.",
         );
         if !rec.checks.is_empty() {
             text.push_str(&format!(" This wire's plug also runs: {}.", rec.checks.join("; ")));
         }
         if repo.warm_builds_on() {
             text.push_str(
-                " `xt build -- cargo ...` builds in a warm folder of its build slot with this wire's files, uncommitted \
-                 ones included, so a rebuild after an edit is incremental even in a new wire. The build output stays \
-                 in that folder: run what you built through `xt build` as well (`xt build -- cargo test ...`); files \
-                 the command changes outside `target` are copied back here.",
+                " `xt build -- cargo ...` runs in a warm build folder with this wire's files, so rebuilds are \
+                 incremental; run what you built through `xt build` too.",
             );
         }
         if repo.rust_cache_on() {
-            text.push_str(
-                " Cargo here compiles through a cache shared by every wire: a crate another wire compiled from the \
-                 same sources comes from it at once, so build and test as usual, as often as you like, and do not \
-                 set RUSTC_WRAPPER.",
-            );
+            text.push_str(" Cargo compiles through a cache shared by every wire: build as usual; do not set RUSTC_WRAPPER.");
         }
         if !rec.described {
             text.push_str(
@@ -336,12 +724,11 @@ pub fn context_for(cwd: &Path) -> Option<String> {
         }
         if !rec.linked.is_empty() {
             text.push_str(&format!(
-                " These folders are read-only links to a shared base: {}. Reading a file by path and building \
-                 work normally. File-search tools (Glob, Grep, `ls`) do NOT see inside them: use \
-                 `xt search <words>`, or `git ls-files <folder>` and `git grep <pattern> -- <folder>`. Before editing or writing \
-                 anything there, by any tool, run `xt own <path>` (add `--deep` for a whole folder), then read \
-                 the file again. An edit refused as a `shared-checkout path`, `Permission denied` or \
-                 `Access is denied` all mean exactly this.",
+                " These folders are read-only links to a shared base: {}. Reading and building work normally, but \
+                 Glob, Grep and `ls` do NOT see inside them: use `xt search <words>` or `git grep <pattern> -- \
+                 <folder>`. Before writing there by any tool, run `xt own <path>` (`--deep` for a folder) and read \
+                 the file again; a `shared-checkout path`, `Permission denied` or `Access is denied` refusal means \
+                 this.",
                 rec.linked.join(", ")
             ));
         }
@@ -349,13 +736,12 @@ pub fn context_for(cwd: &Path) -> Option<String> {
             let real = if repo.cfg.real.is_empty() {
                 String::new()
             } else {
-                format!(" (except in {}, which are ordinary writable folders)", repo.cfg.real.join(", "))
+                format!(" (except in {})", repo.cfg.real.join(", "))
             };
             text.push_str(&format!(
-                " Most other files{real} are protected links to the shared base: they read and search normally, \
-                 and the Edit and Write tools make a file editable automatically. A shell command that writes \
-                 such a file in place (formatters, code generators, `sed -i`) fails with `Permission denied` or \
-                 `Access is denied` until you run `xt own <path>` (`--deep` for a folder)."
+                " Most other files{real} are protected links to the shared base: Edit and Write make one editable \
+                 by themselves; a shell command that writes one in place (a formatter, `sed -i`) needs \
+                 `xt own <path>` first."
             ));
         }
         text
@@ -368,8 +754,7 @@ pub fn context_for(cwd: &Path) -> Option<String> {
         if !list.is_empty() {
             let topics: Vec<String> = list.iter().take(5).map(|n| n.topic.clone()).collect();
             text.push_str(&format!(
-                " Shared notes from other agents exist on: {}. Read one with `xt note show <topic>`; leave \
-                 findings worth keeping with `xt note add <topic> \"<text>\"`.",
+                " Shared notes exist on: {} (`xt note show <topic>`; add yours with `xt note add`).",
                 topics.join(", ")
             ));
         }
@@ -417,9 +802,8 @@ pub fn context_for(cwd: &Path) -> Option<String> {
                 parts.push(format!("{rest} other open task(s): `xt task list` shows them."));
             }
             text.push_str(&format!(
-                " {} If your work matches a task, take it with `xt task claim <id>`, record progress with \
-                 `xt task update <id> --progress <0-100> --note \"<what changed>\"`, and close it with \
-                 `xt task done <id>`. A plug moves your wire's tasks to `landed`, and closes one already at 100%.",
+                " {} Take a task that matches your work with `xt task claim <id>`; `xt task update <id> --progress \
+                 <0-100>` and `xt task done <id>` follow it.",
                 parts.join(" ")
             ));
         } else if let Some(t) = all.iter().find(|t| t.status == "landed") {
@@ -430,18 +814,21 @@ pub fn context_for(cwd: &Path) -> Option<String> {
             ));
         }
     }
+    // Asked for only while it is not known: what xt writes is signed with it.
+    let here = wire::locate(&repo, cwd)
+        .and_then(|(root, _)| repo.records().into_iter().find(|r| r.path == root))
+        .map(|r| r.name)
+        .unwrap_or_else(|| "main".into());
+    if !model_known && crate::ident::Author::here(Some(&repo), &here).model.starts_with(crate::ident::NOT_GIVEN) {
+        text.push_str(
+            " What you write through xt is signed with your model and this session: say your model once with \
+             `xt whoami --model <model id>` (through the MCP tools, pass `model`).",
+        );
+    }
     text.push_str(
-        " Everything you write through xt (wires, notes, task changes) is signed with your wire, your model, this \
-         conversation's session id and its transcript path, so others can trace it. Claude Code gives xt the session \
-         id and transcript; give your model's identifier once per session with `xt whoami --model <model id>` \
-         (`xt whoami` shows what is recorded); in a wire it is kept for the wire, so later commands there need \
-         nothing. Through the MCP tools, pass `model`, `session` and `transcript`.",
-    );
-    text.push_str(
-        " To find code, declared names or notes anywhere, including inside linked folders and other agents' \
-         wires, use `xt search <words>` (`--what symbols` for declared names only, `--what files` for paths; \
-         text with punctuation is looked for exactly as typed). It is quicker than grep. If its result ends with a \
-         `Not searched` line, some large files are not in the index and `Nothing found` does not prove absence.",
+        " Find code, declared names and notes anywhere, linked folders and other wires included, with \
+         `xt search <words>`; a `Not searched` line means some large files were left out. `xt agents guide` has \
+         the details.",
     );
     Some(text)
 }
@@ -468,7 +855,10 @@ pub fn session_start() -> Result<()> {
             }
             if let Some(m) = model_of(&input) {
                 who.push_str(&format!("export XT_MODEL={}\n", quote(&m)));
-                // Kept for the session, for the MCP server and other tools.
+            }
+            // Kept for the session and for Claude Code's process, for the MCP
+            // server and for commands that do not get the variables.
+            if input["session_id"].as_str().is_some() {
                 let _ = author_of(&repo, &input, "main").save(&repo);
             }
             let lines = crate::cache::shell_lines(&crate::cache::for_session(&repo)) + crate::cache::UNSET_TARGET_DIR + &who;
@@ -480,7 +870,7 @@ pub fn session_start() -> Result<()> {
             }
         }
     }
-    if let Some(text) = context_for(&cwd) {
+    if let Some(text) = context_for(&cwd, model_of(&input).is_some()) {
         println!(
             "{}",
             serde_json::json!({
@@ -503,14 +893,37 @@ pub fn hooks_json(exe: &str) -> serde_json::Value {
         "SessionStart": [{ "hooks": [hook("session-start")] }],
         "PreToolUse": [
             { "matcher": edits, "hooks": [hook("pre-tool-use")] },
-            // Keeps Cargo's build folder inside the wire.
-            { "matcher": "Bash", "hooks": [hook("pre-tool-use")] }
+            // Refuses `git stash`, deleting a wire by hand, owner commands
+            // and a build folder outside the wire.
+            { "matcher": SHELLS, "hooks": [hook("pre-tool-use")] }
         ],
         "PostToolUse": [
             { "matcher": edits, "hooks": [background] },
             // Explains a write refused by a read-only link.
-            { "matcher": "Bash", "hooks": [hook("post-tool-use")] }
+            { "matcher": SHELLS, "hooks": [hook("post-tool-use")] }
         ],
+        // The same for a command that failed, as most refused writes do.
+        "PostToolUseFailure": [{ "matcher": SHELLS, "hooks": [hook("post-tool-use")] }],
+    })
+}
+
+/// Claude Code's tools that run shell commands.
+const SHELLS: &str = "Bash|PowerShell";
+
+fn is_shell(input: &serde_json::Value) -> bool {
+    input["tool_name"].as_str().is_some_and(|t| SHELLS.split('|').any(|s| s == t))
+}
+
+/// Whether a hook entry in Claude Code's settings runs `xt hook ...`, from
+/// wherever xt was when it was written.
+pub fn is_xt_hook_entry(entry: &serde_json::Value) -> bool {
+    entry["hooks"].as_array().is_some_and(|hooks| {
+        hooks.iter().filter_map(|h| h["command"].as_str()).any(|c| {
+            let Some(rest) = c.strip_prefix('"') else { return false };
+            let Some((exe, tail)) = rest.split_once('"') else { return false };
+            tail.starts_with(" hook ")
+                && Path::new(exe).file_stem().is_some_and(|s| s.to_string_lossy().eq_ignore_ascii_case("xt"))
+        })
     })
 }
 
@@ -531,19 +944,62 @@ pub fn settings_snippet() -> Result<String> {
 /// earlier copy is found and replaced.
 pub const AGENTS_HEADING: &str = "## Working in this repository (Crosstalk)";
 
-/// Instructions for agents that read AGENTS.md or CLAUDE.md. Keep this in
-/// step with the commands: a test checks that each one named here exists.
+/// Instructions for agents that read AGENTS.md or CLAUDE.md: loaded into
+/// every session, so only what every session needs. The details are in
+/// [`agents_guide`], printed on demand; the hooks enforce the rules they can
+/// and explain them when they refuse. Keep this in step with the commands: a
+/// test checks that each one named here exists.
 pub fn agents_md() -> &'static str {
     r#"## Working in this repository (Crosstalk)
 
-This repository uses Crosstalk (`xt`). Each agent works in its own wire: an isolated Git
-worktree on its own branch that shares disk space with the others. Finished work reaches
-trunk only through `xt plug`.
+This repository uses Crosstalk (`xt`). Each agent works in its own wire: a Git worktree on
+its own branch that shares disk space with the others. Work reaches trunk only through
+`xt plug`.
+
+- Start work in a wire, never in the main folder: in Claude Code, the EnterWorktree tool
+  or `claude -w`; elsewhere `xt wire new <name> --description "<what it is for and what
+  done looks like>"`. In a wire made for you, say what it is for with
+  `xt wire describe "<description>"`. Build on another wire with `--from <wire>`. Run
+  every shell and long command from your wire's folder.
+- Commit in the wire as usual. `xt checkpoint` saves uncommitted work; `git stash` is
+  shared by every worktree, so do not use it.
+- Land with `xt plug`: it merges onto trunk, runs the checks and lands only if they pass.
+  A landing proves only what its checks test: test what you changed first, add checks
+  with `--check`, and attach what you verified by hand with `--evidence`. After a
+  conflict: `xt sync`, resolve, commit, plug again.
+- Share the machine: heavy builds and test suites as `xt build -- <command>` (quick
+  commands directly); timings as `xt build --exclusive -- <command>`; things only one
+  agent may use at a time as `xt lock <name> -- <command>`.
+- If a write is refused inside a wire, run `xt own <path>` (`--deep` for a folder).
+- Find code, declared names and notes anywhere, linked folders and other wires included,
+  with `xt search <words>`. Leave findings with `xt note add <topic> "<text>"` (an entry
+  naming files is marked `Possibly stale` once trunk changes them); track work with
+  `xt task`.
+- If `xt whoami` shows no model, say yours once: `xt whoami --model <model-id>`.
+- A wire is for one piece of work; it is removed after it lands. Remove one by hand with
+  `xt wire drop <name>`, never by deleting its folder.
+- `xt status` shows where you are and how every wire stands. `xt agents guide` has the
+  details: plug's exit codes, builds, read-only links, removal, the MCP tools.
+"#
+}
+
+/// The details for agents, printed by `xt agents guide`: what the short
+/// section in AGENTS.md leaves out. Keep this in step with the commands: a
+/// test checks that each one named here exists.
+pub fn agents_guide() -> &'static str {
+    r#"# Crosstalk: the details for agents
+
+The section in AGENTS.md says how to work in this repository. This is the rest, for when
+it matters. Each agent works in its own wire: an isolated Git worktree on its own branch
+that shares disk space with the others. Finished work reaches trunk only through
+`xt plug`.
 
 ### Work in a wire
 
 - Never work in the main folder. In Claude Code, use the EnterWorktree tool or start
   with `claude -w`. Elsewhere, run `xt wire new <name>` and work in the folder it prints.
+  In a session that works in a wire, Claude Code's hook refuses an edit aimed at the
+  main folder and names the same file in the wire.
 - To build on another wire's work before it has landed, start from it:
   `xt wire new <name> --from <other-wire>`. A branch or commit works too.
 - `xt status` says where you are, how every wire stands and which are in use.
@@ -551,8 +1007,8 @@ trunk only through `xt plug`.
   never from another wire's. A process working in a wire keeps it from being removed,
   and nobody can tell whose it is.
 - Commit in your wire as usual. Do not use `git stash`: stashes are shared between all
-  worktrees. `xt checkpoint` saves uncommitted work as a commit off your branch, and
-  `xt checkpoint --restore` brings the latest one back.
+  worktrees (Claude Code's hook refuses it). `xt checkpoint` saves uncommitted work as a
+  commit off your branch, and `xt checkpoint --restore` brings the latest one back.
 
 ### Say what your wire is for, and who you are
 
@@ -560,18 +1016,21 @@ trunk only through `xt plug`.
   looks like: `xt wire new <name> --description "<description>"`, or, for a wire made
   for you (as Claude Code's worktrees are), `xt wire describe "<description>"` from
   inside it. A wire without one is recorded as not described, and `xt status` and the
-  notes page say so.
+  notes page say so; Claude Code's hook refuses `xt wire new` without one, and `xt plug`
+  from a wire that has none.
 - Everything you write through xt (wires, notes, task changes, plugs) is signed with
   your wire, your model's identifier, your conversation's session id and the path of its
   transcript, so that whoever reads it can find the conversation. Say them once per
   session with
-  `xt whoami --model <model-id> --session <session-id> --transcript <transcript-path>`,
-  give the same options to any command, or set `XT_MODEL`, `XT_SESSION` and
-  `XT_TRANSCRIPT`. Claude Code's hook sets the session id and transcript for you; give
-  the model yourself. In a wire, what `xt whoami` was told is also kept for the wire,
-  so a later command there that is given no session at all (as from a tool that starts
-  every command afresh) is signed with it: say it once per wire, not on every command.
-  Whatever is missing is recorded as `not given`, and the command says so.
+  `xt whoami --model <model-id> --session <session-id> --transcript <transcript-path>`
+  (give what you know: a model alone is fine), give the same options to any command,
+  or set `XT_MODEL`, `XT_SESSION` and `XT_TRANSCRIPT`. Claude Code gives xt the session
+  id and transcript; give the model yourself. What `xt whoami` is told is kept for the
+  program that runs your commands (Claude Code's own process, say), in the main folder
+  as in a wire, and in a wire for the wire too, so later commands that are given nothing
+  (as from a tool that starts every command afresh) are signed with it: say it once,
+  not on every command. Whatever is missing is recorded as `not given`, and the command
+  says so: in full once, then in one line.
 - Through the MCP tools, pass `model`, `session` and `transcript` to the first tool
   that writes (`wire_new`, `wire_describe`, `note_add`, `task_add`, `task_update`): the
   server keeps them for the rest of the connection.
@@ -683,11 +1142,12 @@ trunk only through `xt plug`.
   `xt task list` shows the open tasks of every agent; `xt task show <id>` shows one
   with its log.
 - A plug moves the tasks its wire is working on to `landed`, and so the tasks of wires
-  whose commits it holds (lanes merged into the wire that plugs). One already at 100%
-  is closed. Close a landed one with
+  whose commits it brings to trunk (lanes merged into the wire that plugs, kept or
+  removed since). One already at 100% is closed. Close a landed one with
   `xt task done <id>` when that finished it, or `xt task claim <id>` to carry on. A task
   marked `[its wire landed ...]`, `[its wire is gone]` or `[... no commit for ...]` is
-  probably finished or abandoned: close it, or claim it.
+  probably finished or abandoned: close it, or claim it. One marked
+  `[its wire was removed ...; its commits are on ...]` lands with that wire.
 - To work to a written plan, file its pieces as tasks in one go:
   `xt task import <plan.md>` takes the rows of its tables and its open checklist items
   (`--dry-run` lists them first).
@@ -695,7 +1155,8 @@ trunk only through `xt plug`.
 ### Finish
 
 - Remove a wire with `xt wire drop <name>` (several names at once if you like), never
-  with `rm -rf` or `git worktree remove`. `--dry-run` shows what would be removed, and
+  with `rm -rf` or `git worktree remove` (Claude Code's hook refuses those on a wire's
+  folder). `--dry-run` shows what would be removed, and
   exits with 4 when the removal would be refused. It refuses while the wire is in use or
   holds uncommitted work, and it keeps the branch if its commits are neither on trunk
   nor on another branch. `--group` also removes every wire started from it (a lane
@@ -707,6 +1168,10 @@ trunk only through `xt plug`.
   command, how it uses the wire, when it started, whether what started it has ended,
   and the agent session it belongs to. `xt status` shows the same. Never stop a process
   of another session.
+- `OPEN IN A WINDOW` instead of `IN USE` means only a file browser or editor window
+  (Explorer, VS Code and the like) holds a folder of the wire open to show or watch it:
+  nobody's work, and safe to close, but the wire cannot be removed until it lets go.
+  Ask the person whose window it is; xt never stops it.
 - Files Git ignores go with the wire and are not saved, except those the repository's
   keep list names, which are moved out first. Add more for one removal with
   `xt wire drop <name> --keep "<pattern>"`, such as `--keep "**/report*.txt"`. The
@@ -717,13 +1182,18 @@ trunk only through `xt plug`.
   and refuses a drive's root and anything holding the repository.
 - When the dry run names processes that were started by something that has ended and
   only work in the wire or only read (`tail -f`, `grep`, a `sleep` loop),
-  `xt wire drop <name> --stop-orphans` stops those first. Never stop a process whose
-  starter is still running: it is another agent's work.
-- Set-up and housekeeping (`xt init`, `xt agents`, `xt volume`, `xt gc`, `xt golden`,
-  `xt unlock`, `xt check`, `xt wire migrate`, `xt build --trim`, `xt cache --trim`)
-  belong to the repository's owner: do not run them unless asked. Builds and plugs give
-  back room on their own when the volume is short. `xt status` shows how the last
-  trunk check (`xt check`) went.
+  `xt wire drop <name> --stop-orphans` stops those first. It leaves alone a process of
+  another agent session that is still running, a terminal, and a desktop window. Never
+  stop a process whose starter is still running: it is another agent's work. Claude
+  Code's hook refuses `taskkill`, `Stop-Process` and `pkill` aimed at a process of
+  another session that is still running.
+- Set-up and housekeeping (`xt init`, `xt agents install`, `xt volume` other than
+  `status`, `xt gc`, `xt golden`, `xt unlock`, `xt check`, `xt wire migrate`,
+  `xt build --trim`, `xt cache --trim`) belong to the repository's owner: do not run them
+  unless asked. Claude Code's hook refuses them; when the owner did ask, run the command
+  as `XT_OWNER=1 xt ...` (in PowerShell, `$env:XT_OWNER=1; xt ...`). Builds
+  and plugs give back room on their own when the volume is short. `xt status` shows how
+  the last trunk check (`xt check`) went.
 - Many commands take `--json`. If a `crosstalk` MCP server is connected, its tools do
   the same things from outside a sandboxed shell. If your session's permission rules
   refuse an `xt` command in the shell, use the tool of the same name (`sync`, `plug`,
@@ -731,4 +1201,92 @@ trunk only through `xt plug`.
   `keep`, `allow_large_keep`, `scratch` and `group` too, and `plug` takes `checks`,
   `retries` and `evidence`.
 "#
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn words(line: &[&str]) -> Vec<String> {
+        line.iter().map(|w| w.to_string()).collect()
+    }
+
+    #[test]
+    fn a_command_line_is_cut_into_its_simple_commands() {
+        let cut = simple_commands("cd a && git status | head -3; echo \"x; y\" $(git stash)\nls");
+        assert_eq!(cut, vec![
+            words(&["cd", "a"]),
+            words(&["git", "status"]),
+            words(&["head", "-3"]),
+            words(&["echo", "x; y", "$"]),
+            words(&["git", "stash"]),
+            words(&["ls"]),
+        ]);
+        assert_eq!(after_program(&words(&["A=1", "git", "-C", "w", "-c", "k=v", "stash", "pop"]), "git"), Some(&words(&["stash", "pop"])[..]));
+        assert_eq!(after_program(&words(&["C:/Tools/xt.exe", "gc"]), "xt"), Some(&words(&["gc"])[..]));
+        assert_eq!(after_program(&words(&["xtask", "gc"]), "xt"), None);
+    }
+
+    #[test]
+    fn git_stash_is_recognised_but_not_its_mention() {
+        for yes in ["git stash", "git stash push -m wip", "git -C ../w stash pop", "cd w && git stash", "x=$(git stash create)"] {
+            assert!(uses_git_stash(yes), "{yes}");
+        }
+        for no in ["git stash list", "git stash show -p", "echo git stash", "git commit -m \"no git stash; git stash here\"", "git status"] {
+            assert!(!uses_git_stash(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn owner_commands_are_named_and_others_pass() {
+        let cases = [
+            ("xt gc --landed", Some("xt gc")),
+            ("cd /x && ./target/release/xt.exe init --link docs", Some("xt init")),
+            ("& \"C:\\Tools\\xt.exe\" golden save", Some("xt golden")),
+            ("xt volume grow --size-gb 200", Some("xt volume")),
+            ("xt agents install", Some("xt agents install")),
+            ("xt wire migrate", Some("xt wire migrate")),
+            ("xt build --trim", Some("xt build --trim")),
+            ("xt cache --trim", Some("xt cache --trim")),
+            ("xt check", Some("xt check")),
+            ("xt volume status", None),
+            ("xt agents guide", None),
+            ("xt wire new a --description \"run xt gc\"", None),
+            ("xt build -- cargo sweep --trim", None),
+            ("xt plug", None),
+            ("xt checkpoint", None),
+            ("cargo xtask gc", None),
+        ];
+        for (line, want) in cases {
+            assert_eq!(owner_command_in(line).as_deref(), want, "{line}");
+        }
+    }
+
+    #[test]
+    fn the_processes_a_command_stops_are_read() {
+        let cases: [(&str, bool, Vec<u32>, Vec<&str>); 7] = [
+            ("taskkill /F /PID 12 /PID 34", false, vec![12, 34], vec![]),
+            ("taskkill /IM cargo.exe /F", false, vec![], vec!["cargo.exe"]),
+            ("Stop-Process -Id 12,34 -Force", true, vec![12, 34], vec![]),
+            ("Stop-Process -Name cargo", true, vec![], vec!["cargo"]),
+            ("kill 56", true, vec![56], vec![]),
+            ("kill 56", false, vec![], vec![]),
+            ("pkill -9 rustc", false, vec![], vec!["rustc"]),
+        ];
+        for (line, powershell, ids, names) in cases {
+            let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+            assert_eq!(stops_in(line, powershell), (ids, names), "{line}");
+        }
+    }
+
+    #[test]
+    fn hook_entries_of_a_moved_xt_are_recognised() {
+        let ours = serde_json::json!({ "hooks": [{ "type": "command", "command": "\"C:/old/place/xt.exe\" hook session-start" }] });
+        let theirs = serde_json::json!({ "hooks": [{ "type": "command", "command": "\"C:/bin/lint.exe\" hook x" }] });
+        let plain = serde_json::json!({ "hooks": [{ "type": "command", "command": "xt hook session-start" }] });
+        assert!(is_xt_hook_entry(&ours));
+        assert!(!is_xt_hook_entry(&theirs));
+        assert!(!is_xt_hook_entry(&plain), "only the quoted form xt writes");
+        assert!(is_xt_hook_entry(&hooks_json("D:/new/xt.exe")["SessionStart"][0]));
+    }
 }

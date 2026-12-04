@@ -24,15 +24,34 @@ pub struct Proc {
 }
 
 /// True when whatever started `proc` has ended: its parent is not among
-/// `all`, or is a newer process that was given the same number.
+/// `all`, or is a newer process that was given the same number, or is a
+/// shell or launcher (`bash -c "tail -f log"`) that is itself left over in
+/// the same way. A live program above the shells (an agent, a terminal, a
+/// file browser) means it is not.
 pub fn is_orphan(proc: &Proc, all: &[Proc]) -> bool {
-    if proc.parent == 0 {
-        return false;
+    let mut at = proc;
+    for _ in 0..16 {
+        if at.parent == 0 {
+            return false;
+        }
+        let Some(parent) = all.iter().find(|p| p.pid == at.parent && p.pid != at.pid) else { return true };
+        if matches!((parent.started, at.started), (Some(p), Some(c)) if p > c + 1) {
+            return true;
+        }
+        if !passes_on(&parent.name) {
+            return false;
+        }
+        at = parent;
     }
-    match all.iter().find(|p| p.pid == proc.parent && p.pid != proc.pid) {
-        None => true,
-        Some(parent) => matches!((parent.started, proc.started), (Some(p), Some(c)) if p > c + 1),
-    }
+    false
+}
+
+/// Whether `proc`'s own parent is still running (as opposed to a shell
+/// further up having been left over).
+pub fn parent_running(proc: &Proc, all: &[Proc]) -> bool {
+    all.iter()
+        .find(|p| p.pid == proc.parent && p.pid != proc.pid)
+        .is_some_and(|parent| !matches!((parent.started, proc.started), (Some(p), Some(c)) if p > c + 1))
 }
 
 /// A path in the one spelling paths are compared in: long names, backslashes,
@@ -87,11 +106,92 @@ pub fn list() -> Vec<Proc> {
     imp::list()
 }
 
+/// The program this `xt` was run by, past the shells in between: the agent
+/// (Claude Code, an editor, a terminal) whose command it is. An agent that
+/// runs every command in a new shell is the same process each time, so what
+/// it said about itself once can be kept for it.
+#[derive(Clone, Debug)]
+pub struct Agent {
+    pub pid: u32,
+    /// Its program's file name, such as `claude.exe`.
+    pub name: String,
+    /// When it started, so that a later process given the same number is
+    /// not taken for it.
+    pub started: u64,
+}
+
+impl Agent {
+    /// A name for it that no other process has had.
+    pub fn key(&self) -> String {
+        let stem: String = self
+            .name
+            .to_lowercase()
+            .trim_end_matches(".exe")
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .take(40)
+            .collect();
+        format!("{stem}-{}-{}", self.pid, self.started)
+    }
+
+    /// `claude.exe (pid 8312)`.
+    pub fn describe(&self) -> String {
+        format!("{} (pid {})", self.name, self.pid)
+    }
+}
+
+/// Programs that only pass a command on: shells, consoles and launchers.
+/// The agent is the first program above `xt` that is not one of these.
+const PASSERS_ON: [&str; 27] = [
+    "bash", "sh", "dash", "zsh", "fish", "ksh", "nu", "busybox", "cmd", "powershell", "pwsh", "conhost", "openconsole",
+    "wsl", "wslhost", "env", "timeout", "winpty", "winpty-agent", "xt", "git", "sudo", "nohup", "time", "stdbuf",
+    "script", "start",
+];
+
+fn passes_on(name: &str) -> bool {
+    let name = name.to_lowercase();
+    PASSERS_ON.contains(&name.strip_suffix(".exe").unwrap_or(&name))
+}
+
+/// The agent this process was run by, found once per process. `None` when a
+/// process on the way has ended, or where processes cannot be read.
+pub fn agent() -> Option<Agent> {
+    static AGENT: std::sync::OnceLock<Option<Agent>> = std::sync::OnceLock::new();
+    AGENT
+        .get_or_init(|| {
+            let _t = crate::trace::span("agent process");
+            let chain = imp::ancestors();
+            // (pid, name, started), this process first.
+            for pair in chain.windows(2) {
+                let (child, parent) = (&pair[0], &pair[1]);
+                // A newer process given the number of one that has ended.
+                if parent.2 > child.2 + 1 {
+                    return None;
+                }
+                if !passes_on(&parent.1) {
+                    return Some(Agent { pid: parent.0, name: parent.1.clone(), started: parent.2 });
+                }
+            }
+            None
+        })
+        .clone()
+}
+
 /// The agent session a process belongs to: its `XT_SESSION` variable, which
-/// Claude Code's session-start hook sets and every process started from
-/// that session, through xt or not, inherits.
+/// Claude Code's session-start hook sets, else the `CLAUDE_CODE_SESSION_ID`
+/// Claude Code gives every command it runs. Processes started from that
+/// session, through xt or not, inherit both.
 pub fn session_of(pid: u32) -> Option<String> {
-    imp::variable_of(pid, "XT_SESSION").map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    ["XT_SESSION", "CLAUDE_CODE_SESSION_ID"]
+        .iter()
+        .find_map(|name| imp::variable_of(pid, name).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+}
+
+/// This process's own session, as [`session_of`] reads it for others.
+pub fn my_session() -> Option<String> {
+    ["XT_SESSION", "CLAUDE_CODE_SESSION_ID"]
+        .iter()
+        .find_map(|name| std::env::var(name).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
 }
 
 /// The machine's CPU time, and this run's, at one moment: two of these say
@@ -154,7 +254,7 @@ pub fn contamination(before: &LoadSample, after: &LoadSample) -> Option<Contamin
             None => used.push((program.clone(), delta)),
         }
     }
-    used.sort_by(|a, b| b.1.cmp(&a.1));
+    used.sort_by_key(|e| std::cmp::Reverse(e.1));
     let top = used
         .into_iter()
         .map(|(p, d)| (p, d as f64 / total as f64))
@@ -208,8 +308,8 @@ pub fn names_path(command: &str, root: &str) -> bool {
 /// has finished. Such a process holding a wire open is safe to stop once
 /// whatever started it has ended.
 pub fn only_reads(proc: &Proc) -> bool {
-    const READERS: [&str; 14] =
-        ["tail", "head", "cat", "less", "more", "grep", "egrep", "fgrep", "rg", "sleep", "watch", "timeout", "ping", "tee"];
+    const READERS: [&str; 13] =
+        ["tail", "head", "cat", "less", "more", "grep", "egrep", "fgrep", "rg", "sleep", "watch", "timeout", "ping"];
     let name = proc.name.to_lowercase();
     let stem = name.strip_suffix(".exe").unwrap_or(&name);
     if READERS.contains(&stem) {
@@ -218,6 +318,54 @@ pub fn only_reads(proc: &Proc) -> bool {
     // PowerShell's own `tail -f`.
     let command = proc.command.as_deref().unwrap_or("").to_lowercase();
     matches!(stem, "powershell" | "pwsh") && command.contains("get-content") && command.contains("-wait")
+}
+
+/// What kind of desktop program `proc` is, when it is one that a person keeps
+/// open on a folder and that holds folders open only to watch or show them:
+/// a file browser, an editor or IDE, or Windows' search indexer. Such a
+/// program is never an agent's work, and is never stopped by xt.
+pub fn desktop_kind(proc: &Proc) -> Option<&'static str> {
+    const BROWSERS: [&str; 8] =
+        ["explorer", "dopus", "totalcmd", "totalcmd64", "onecommander", "xyplorer", "files", "freecommander"];
+    const EDITORS: [&str; 22] = [
+        "code",
+        "code - insiders",
+        "codium",
+        "cursor",
+        "windsurf",
+        "antigravity",
+        "devenv",
+        "rider64",
+        "idea64",
+        "clion64",
+        "rustrover64",
+        "pycharm64",
+        "webstorm64",
+        "goland64",
+        "fleet",
+        "sublime_text",
+        "notepad++",
+        "zed",
+        "atom",
+        "notepad",
+        "vim",
+        "gvim",
+    ];
+    const GIT_CLIENTS: [&str; 6] = ["githubdesktop", "fork", "sourcetree", "gitkraken", "tgitcache", "tortoisegitproc"];
+    const INDEXERS: [&str; 2] = ["searchprotocolhost", "searchindexer"];
+    let name = proc.name.to_lowercase();
+    let stem = name.strip_suffix(".exe").unwrap_or(&name);
+    if BROWSERS.contains(&stem) {
+        Some("a file browser")
+    } else if EDITORS.contains(&stem) {
+        Some("an editor")
+    } else if GIT_CLIENTS.contains(&stem) {
+        Some("a Git window")
+    } else if INDEXERS.contains(&stem) {
+        Some("Windows' search indexer")
+    } else {
+        None
+    }
 }
 
 /// Start `cmd` so that it carries on after this process, and after the shell
@@ -494,14 +642,9 @@ mod imp {
         (ok != 0 && got == std::mem::size_of::<T>()).then(|| value.assume_init())
     }
 
-    /// The working folder of an open process, as that process spells it.
-    unsafe fn cwd_of(process: HANDLE) -> Option<String> {
-        parameter_of(process, CWD_IN_PARAMETERS).map(|text| fold(&PathBuf::from(text)))
-    }
-
-    /// One text among an open process's start-up parameters.
-    unsafe fn parameter_of(process: HANDLE, at: usize) -> Option<String> {
-        let parameters = parameters_at(process)?;
+    /// One text among an open process's start-up parameters, given the already-read
+    /// `RTL_USER_PROCESS_PARAMETERS` address.
+    unsafe fn parameter_from(process: HANDLE, parameters: usize, at: usize) -> Option<String> {
         // A counted string: its length in bytes, then (after padding) where
         // the characters are.
         let bytes: u16 = read(process, parameters + at)?;
@@ -520,6 +663,52 @@ mod imp {
             &mut got,
         );
         (ok != 0 && got == units * 2).then(|| String::from_utf16_lossy(&text))
+    }
+
+    /// This process and the ones that started it, up to the first that has
+    /// ended: (pid, program, started).
+    pub fn ancestors() -> Vec<(u32, String, u64)> {
+        let mut parents: Vec<(u32, u32, String)> = Vec::new();
+        unsafe {
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snapshot == INVALID_HANDLE_VALUE {
+                return Vec::new();
+            }
+            let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+            entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            let mut more = Process32FirstW(snapshot, &mut entry);
+            while more != 0 {
+                let end = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+                parents.push((
+                    entry.th32ProcessID,
+                    entry.th32ParentProcessID,
+                    String::from_utf16_lossy(&entry.szExeFile[..end]),
+                ));
+                more = Process32NextW(snapshot, &mut entry);
+            }
+            CloseHandle(snapshot);
+        }
+        let started = |pid: u32| unsafe {
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if process.is_null() {
+                return None;
+            }
+            let when = started_of(process);
+            CloseHandle(process);
+            when
+        };
+        let mut out = Vec::new();
+        let mut at = std::process::id();
+        for _ in 0..32 {
+            let Some((pid, parent, name)) = parents.iter().find(|p| p.0 == at) else { break };
+            let Some(when) = started(*pid) else { break };
+            out.push((*pid, name.clone(), when));
+            if *parent == 0 || *parent == *pid {
+                break;
+            }
+            at = *parent;
+        }
+        out
     }
 
     pub fn list() -> Vec<Proc> {
@@ -545,9 +734,11 @@ mod imp {
                 };
                 let process = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, proc.pid);
                 if !process.is_null() {
-                    proc.cwd = cwd_of(process);
+                    if let Some(params) = parameters_at(process) {
+                        proc.cwd = parameter_from(process, params, CWD_IN_PARAMETERS).map(|text| fold(&PathBuf::from(text)));
+                        proc.command = parameter_from(process, params, COMMAND_IN_PARAMETERS);
+                    }
                     proc.exe = exe_of(process);
-                    proc.command = parameter_of(process, COMMAND_IN_PARAMETERS);
                     proc.started = started_of(process);
                     CloseHandle(process);
                 } else {
@@ -615,13 +806,12 @@ mod imp {
     }
 
     /// The name of a file handle in this process, when it is a file on a disk.
-    unsafe fn disk_file_name(handle: HANDLE) -> Option<String> {
+    unsafe fn disk_file_name(handle: HANDLE, buffer: &mut [u16]) -> Option<String> {
         use windows_sys::Win32::Storage::FileSystem::{GetFileType, GetFinalPathNameByHandleW, FILE_TYPE_DISK};
         // Answered from the device alone, so it cannot wait on a pipe.
         if GetFileType(handle) != FILE_TYPE_DISK {
             return None;
         }
-        let mut buffer = vec![0u16; 1024];
         let len = GetFinalPathNameByHandleW(handle, buffer.as_mut_ptr(), buffer.len() as u32, 0) as usize;
         if len == 0 || len >= buffer.len() {
             return None;
@@ -638,12 +828,11 @@ mod imp {
         pid: u32,
     }
 
-    /// Look at `wanted` on a helper thread, and report the ones under `roots`.
-    /// The thread says how far it has got; if it stops moving, it is waiting
-    /// on a handle that will not answer, and is left behind while a new
-    /// helper carries on after that handle.
-    fn names_under(wanted: Vec<Wanted>, roots: &[String]) -> Vec<(u32, String)> {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+    /// Look at `wanted` on a helper thread, and report the ones under `roots`,
+    /// together with any process handles still referenced by abandoned threads
+    /// so the caller can safely close all other handles.
+    fn names_under(wanted: Vec<Wanted>, roots: &[String]) -> (Vec<(u32, String)>, Vec<usize>) {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex};
         use std::time::{Duration, Instant};
         use windows_sys::Win32::Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS};
@@ -652,15 +841,21 @@ mod imp {
         let found: Arc<Mutex<Vec<(u32, String)>>> = Arc::default();
         let mut start = 0usize;
         let mut abandoned = 0;
+        let mut leaked_procs: Vec<usize> = Vec::new();
         let began = Instant::now();
         while start < wanted.len() && abandoned < 4 && began.elapsed() < Duration::from_secs(10) {
             let next = Arc::new(AtomicUsize::new(start));
             let finished = Arc::new(AtomicUsize::new(0));
+            let cancel = Arc::new(AtomicBool::new(false));
             {
-                let (wanted, roots, found, next, finished) =
-                    (wanted.clone(), roots.clone(), found.clone(), next.clone(), finished.clone());
+                let (wanted, roots, found, next, finished, cancel) =
+                    (wanted.clone(), roots.clone(), found.clone(), next.clone(), finished.clone(), cancel.clone());
                 std::thread::spawn(move || {
+                    let mut buffer = vec![0u16; 1024];
                     for i in next.load(Ordering::SeqCst)..wanted.len() {
+                        if cancel.load(Ordering::Acquire) {
+                            break;
+                        }
                         next.store(i, Ordering::SeqCst);
                         let w = wanted[i];
                         let mut copy: HANDLE = std::ptr::null_mut();
@@ -679,7 +874,7 @@ mod imp {
                         if ok == 0 || copy.is_null() {
                             continue;
                         }
-                        let name = unsafe { disk_file_name(copy) };
+                        let name = unsafe { disk_file_name(copy, &mut buffer) };
                         unsafe { CloseHandle(copy) };
                         if let Some(name) = name {
                             if roots.iter().any(|r| super::within(&fold(&PathBuf::from(&name)), r)) {
@@ -703,7 +898,12 @@ mod imp {
                     seen = now_at;
                     since = Instant::now();
                 } else if since.elapsed() > Duration::from_millis(250) {
-                    // Stuck on one handle: leave the helper and go on after it.
+                    // Stuck on one handle: tell the helper to stop if it
+                    // unblocks later, keep its process handle open, and move on.
+                    cancel.store(true, Ordering::Release);
+                    if let Some(stuck) = wanted.get(now_at) {
+                        leaked_procs.push(stuck.process);
+                    }
                     abandoned += 1;
                     start = now_at + 1;
                     break;
@@ -713,10 +913,11 @@ mod imp {
         let mut out = found.lock().unwrap_or_else(|p| p.into_inner()).clone();
         out.sort();
         out.dedup();
-        out
+        (out, leaked_procs)
     }
 
     pub fn open_under(roots: &[String]) -> Vec<(u32, String)> {
+        use std::collections::HashMap;
         use windows_sys::Win32::System::Threading::PROCESS_DUP_HANDLE;
         let say = |what: &str| {
             if crate::trace::on() {
@@ -740,34 +941,34 @@ mod imp {
             return Vec::new();
         };
         drop(probe);
-        let mut processes: Vec<(usize, HANDLE)> = Vec::new();
+        let mut processes: HashMap<usize, HANDLE> = HashMap::new();
         let mut wanted = Vec::new();
         for row in table.iter().filter(|r| r.kind == file_kind && r.pid != me && r.pid > 4) {
-            let process = match processes.iter().find(|(pid, _)| *pid == row.pid) {
-                Some((_, h)) => *h,
-                None => {
-                    // Null for processes of other users and protected ones.
-                    let h = unsafe { OpenProcess(PROCESS_DUP_HANDLE, 0, row.pid as u32) };
-                    processes.push((row.pid, h));
-                    h
-                }
-            };
+            let process = *processes.entry(row.pid).or_insert_with(|| {
+                // Null for processes of other users and protected ones.
+                unsafe { OpenProcess(PROCESS_DUP_HANDLE, 0, row.pid as u32) }
+            });
             if !process.is_null() {
                 wanted.push(Wanted { process: process as usize, handle: row.handle, pid: row.pid as u32 });
             }
         }
         let asked = wanted.len();
-        let found = names_under(wanted, roots);
+        let (found, leaked) = names_under(wanted, roots);
         if crate::trace::on() {
             eprintln!(
                 "xt-trace: handle table {} rows, file kind {file_kind}, {asked} file handles of {} processes asked, {} under the wires",
                 table.len(),
-                processes.iter().filter(|(_, h)| !h.is_null()).count(),
+                processes.values().filter(|h| !h.is_null()).count(),
                 found.len()
             );
         }
-        // A helper left waiting may still use its process handle: those few
-        // stay open until this process ends.
+        // Close every process handle except the rare one an abandoned thread
+        // may still be blocked inside DuplicateHandle on.
+        for h in processes.into_values() {
+            if !h.is_null() && !leaked.contains(&(h as usize)) {
+                unsafe { CloseHandle(h) };
+            }
+        }
         found
     }
 
@@ -844,6 +1045,31 @@ mod imp {
 
     pub fn list() -> Vec<Proc> {
         Vec::new()
+    }
+
+    /// This process and the ones that started it, from `/proc` where there
+    /// is one: (pid, program, start time in the system's clock ticks).
+    pub fn ancestors() -> Vec<(u32, String, u64)> {
+        let mut out = Vec::new();
+        let mut at = std::process::id();
+        for _ in 0..32 {
+            let Ok(stat) = std::fs::read_to_string(format!("/proc/{at}/stat")) else { break };
+            // `pid (name) state ppid ...`; the name may hold spaces and brackets.
+            let (Some(open), Some(close)) = (stat.find('('), stat.rfind(')')) else { break };
+            let name = stat[open + 1..close].to_string();
+            let rest: Vec<&str> = stat[close + 1..].split_whitespace().collect();
+            let (Some(parent), Some(started)) =
+                (rest.get(1).and_then(|p| p.parse::<u32>().ok()), rest.get(19).and_then(|s| s.parse::<u64>().ok()))
+            else {
+                break;
+            };
+            out.push((at, name, started));
+            if parent == 0 || parent == at {
+                break;
+            }
+            at = parent;
+        }
+        out
     }
 
     pub fn open_under(_roots: &[String]) -> Vec<(u32, String)> {

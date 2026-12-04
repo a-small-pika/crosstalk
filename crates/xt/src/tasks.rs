@@ -278,12 +278,35 @@ pub fn note_standing(repo: &Repo, tasks: &mut [Task]) {
     for t in tasks.iter_mut().filter(|t| busy(t)) {
         let last_landing = landings.iter().rev().find(|r| r.wire == t.owner && r.state == "landed");
         let Some(wire) = wires.iter().find(|w| w.name == t.owner && w.path.is_dir()) else {
-            t.standing = Some(match last_landing {
-                Some(l) => format!(
+            // Removed with work trunk lacked: where that work is now.
+            let gone = repo.dropped(&t.owner);
+            let landed_since = gone.as_ref().is_some_and(|g| {
+                !trunk.is_empty() && crate::git::git_ok(&repo.main, ["merge-base", "--is-ancestor", &g.tip, &trunk])
+            });
+            t.standing = Some(match (last_landing, gone) {
+                (_, Some(g)) if landed_since => format!(
+                    "its wire was removed {} ago and its commits are on trunk now",
+                    crate::checks::ago(now.saturating_sub(g.dropped_unix))
+                ),
+                (landed, Some(g)) => match (&g.also_on, landed) {
+                    (Some(other), _) => format!(
+                        "its wire was removed {} ago; its commits are on {other}, not yet on trunk",
+                        crate::checks::ago(now.saturating_sub(g.dropped_unix))
+                    ),
+                    (None, Some(l)) => format!(
+                        "its wire landed {} ago and is gone; commits it made after that are on its branch, not on trunk",
+                        crate::checks::ago(now.saturating_sub(l.when_unix))
+                    ),
+                    (None, None) => format!(
+                        "its wire was removed {} ago; its commits are on its branch, not on trunk",
+                        crate::checks::ago(now.saturating_sub(g.dropped_unix))
+                    ),
+                },
+                (Some(l), None) => format!(
                     "its wire landed {} ago and is gone",
                     crate::checks::ago(now.saturating_sub(l.when_unix))
                 ),
-                None => "its wire is gone".to_string(),
+                (None, None) => "its wire is gone".to_string(),
             });
             continue;
         };
@@ -316,47 +339,78 @@ pub fn note_standing(repo: &Repo, tasks: &mut [Task]) {
     }
 }
 
+/// The commits where the work of the wire called `owner` ends, newest
+/// first: its branch while the wire exists, and what was remembered when a
+/// wire of that name was removed with work trunk lacked (unless a newer wire
+/// has the name now). The second part says whether the tip is a removed
+/// wire's.
+fn tips_of(repo: &Repo, records: &[crate::repo::WireRecord], owner: &str) -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    let live = records.iter().find(|r| r.name == owner);
+    let branch = match live {
+        Some(w) => format!("refs/heads/{}", w.branch.trim_start_matches("refs/heads/")),
+        None => format!("refs/heads/wire/{owner}"),
+    };
+    if let Some(tip) = crate::git::ref_commit(&repo.main, &branch) {
+        out.push((tip, false));
+    }
+    if let Some(gone) = repo.dropped(owner) {
+        if live.is_none_or(|w| w.created_unix <= gone.dropped_unix) && !out.iter().any(|(t, _)| *t == gone.tip) {
+            out.push((gone.tip, true));
+        }
+    }
+    out
+}
+
 /// Move each task the wire `name` is working on to `landed`, with a line
-/// naming the commit; so too the tasks of wires whose every commit the
-/// landing holds, such as lanes merged into an integration wire that plugs
-/// once. Whether that finished the task is for its owner or a coordinator to
-/// say (`done`, or `doing` again): a wire may land part of a task. A task its
-/// owner had already put at 100% is closed (`done`) at once. Never fails a
-/// plug.
-pub fn note_landing(repo: &Repo, name: &str, commit: &str) {
+/// naming the commit; so too the tasks of other wires whose work this
+/// landing brought to trunk, such as lanes merged into an integration wire
+/// that plugs once, whether the lanes still exist or were removed after the
+/// merge. `before` is trunk before the landing: work already on it was
+/// brought by an earlier landing, not this one. Whether that finished the
+/// task is for its owner or a coordinator to say (`done`, or `doing` again):
+/// a wire may land part of a task. A task its owner had already put at 100%
+/// is closed (`done`) at once. Never fails a plug.
+pub fn note_landing(repo: &Repo, name: &str, commit: &str, before: &str) {
     let Ok(all) = list(repo) else { return };
     let short = &commit[..commit.len().min(10)];
     let author = Author::here(Some(repo), name);
     let busy = |t: &&Task| t.status == "doing" || t.status == "blocked";
-    // Other wires with work in progress whose commits this landing holds.
+    let is_ancestor = |a: &str, b: &str| crate::git::git_ok(&repo.main, ["merge-base", "--is-ancestor", a, b]);
+    // Other wires with work in progress that this landing brought.
     let records = repo.records();
-    let mut owners = vec![name.to_string()];
+    let mut owners: Vec<(String, bool)> = vec![(name.to_string(), false)];
     for t in all.iter().filter(busy) {
-        if owners.contains(&t.owner) || t.owner.is_empty() || t.owner == "main" {
+        if owners.iter().any(|(o, _)| *o == t.owner) || t.owner.is_empty() || t.owner == "main" {
             continue;
         }
-        let Some(wire) = records.iter().find(|r| r.name == t.owner) else { continue };
-        let branch = format!("refs/heads/{}", wire.branch.trim_start_matches("refs/heads/"));
-        let Some(tip) = crate::git::ref_commit(&repo.main, &branch) else { continue };
-        let has_own_commits = crate::git::git(&repo.main, ["log", "-1", "--format=%ct", &tip])
-            .ok()
-            .and_then(|t| t.trim().parse::<u64>().ok())
-            .is_some_and(|when| when >= wire.created_unix);
-        if has_own_commits && crate::git::git_ok(&repo.main, ["merge-base", "--is-ancestor", &tip, commit]) {
-            owners.push(t.owner.clone());
+        let brought = tips_of(repo, &records, &t.owner)
+            .into_iter()
+            .find(|(tip, _)| is_ancestor(tip, commit) && (before.is_empty() || !is_ancestor(tip, before)));
+        if let Some((_, removed)) = brought {
+            owners.push((t.owner.clone(), removed));
         }
     }
-    for t in all.iter().filter(busy).filter(|t| owners.contains(&t.owner)) {
-        let via = match t.owner == name {
-            true => String::new(),
-            false => format!(" with wire {name}, which holds its wire's commits"),
+    for t in all.iter().filter(busy) {
+        let Some((_, removed)) = owners.iter().find(|(o, _)| *o == t.owner) else { continue };
+        let what = match (t.owner == name, removed) {
+            (true, _) => format!("wire landed on trunk as {short}"),
+            (false, false) => format!("wire landed on trunk as {short} with wire {name}, which holds its wire's commits"),
+            (false, true) => format!(
+                "its wire's commits landed on trunk as {short} with wire {name}, which holds them (wire {} was removed earlier)",
+                t.owner
+            ),
         };
         let (status, line) = match t.progress >= 100 {
-            true => ("done", format!("wire landed on trunk as {short}{via}; closed, as it was at 100%")),
-            false => ("landed", format!("wire landed on trunk as {short}{via}")),
+            true => ("done", format!("{what}; closed, as it was at 100%")),
+            false => ("landed", what),
         };
         let change = Change { status: Some(status), progress: None, note: Some(&line), owner: None };
         let _ = update(repo, &t.id, &change, &author);
+    }
+    // A removed wire whose work has landed needs remembering no longer.
+    for (owner, _) in owners.iter().filter(|(_, removed)| *removed) {
+        repo.forget_dropped(owner);
     }
 }
 
@@ -431,16 +485,58 @@ pub fn plan_titles(text: &str) -> Vec<String> {
 /// already has. Returns the titles filed (or, with `dry_run`, that would be).
 pub fn import(repo: &Repo, plan: &std::path::Path, author: &Author, dry_run: bool) -> Result<Vec<String>> {
     let text = std::fs::read_to_string(plan).with_context(|| format!("reading {}", plan.display()))?;
-    let existing: std::collections::HashSet<String> = list(repo)?.iter().map(|t| t.title.to_lowercase()).collect();
-    let titles: Vec<String> = plan_titles(&text).into_iter().filter(|t| !existing.contains(&t.to_lowercase())).collect();
+    let candidates = plan_titles(&text);
     if dry_run {
-        return Ok(titles);
+        let existing: std::collections::HashSet<String> = list(repo)?.iter().map(|t| t.title.to_lowercase()).collect();
+        return Ok(candidates.into_iter().filter(|t| !existing.contains(&t.to_lowercase())).collect());
     }
     let from = format!("from {}", plan.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
-    for title in &titles {
-        add(repo, title, Some(&from), author)?;
-    }
-    Ok(titles)
+    let now = now_unix();
+    let today = stamp(now);
+    let who = said_by(&today, author);
+    let filed = std::cell::RefCell::new(Vec::new());
+    notes::transact_many(repo, &format!("task: import ({})", author.wire), &|snap| {
+        let mut existing: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut max_id = 0u32;
+        for name in snap.names() {
+            if let Some(num) = name.strip_prefix("task-t").and_then(|s| s.strip_suffix(".md")).and_then(|s| s.parse::<u32>().ok()) {
+                max_id = max_id.max(num);
+                if let Some(body) = snap.read(name)? {
+                    let t = parse(&format!("t{num}"), &body);
+                    existing.insert(t.title.to_lowercase());
+                }
+            }
+        }
+        let mut updates = Vec::new();
+        let mut titles = Vec::new();
+        for title in &candidates {
+            let title = one_line(title);
+            if title.is_empty() || !existing.insert(title.to_lowercase()) {
+                continue;
+            }
+            max_id += 1;
+            let id = format!("t{max_id}");
+            let task = Task {
+                id: id.clone(),
+                title: title.clone(),
+                status: "todo".into(),
+                owner: String::new(),
+                progress: 0,
+                created: today.clone(),
+                updated: today.clone(),
+                created_unix: now,
+                updated_unix: now,
+                author: Some(author.clone()),
+                log: vec![format!("{who}: created"), format!("{who}: {from}")],
+                standing: None,
+            };
+            updates.push((file_of(&id), to_markdown(&task)));
+            titles.push(title);
+        }
+        *filed.borrow_mut() = titles;
+        Ok(updates)
+    })?;
+    Ok(filed.into_inner())
 }
 
 /// One line per task. Finished tasks are left out unless `all` is set.

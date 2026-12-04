@@ -39,19 +39,20 @@ fn tools() -> Value {
                 "name": { "type": "string", "description": "Letters, digits, . _ - and /" },
                 "description": { "type": "string", "description": "What the wire is for and what done looks like, in 8 to 32 words" },
                 "from": { "type": "string", "description": "What to start from instead of trunk: another wire's name (to stack on its unlanded work), a branch or a commit" },
-                "full": { "type": "boolean", "description": "Make every folder a real, writable copy instead of linking any to the shared base. Slower" }
+                "full": { "type": "boolean", "description": "Make every folder a real, writable copy instead of linking any to the shared base. Slower" },
+                "no_build_output": { "type": "boolean", "description": "Leave out the saved build output, for work that builds nothing, such as documentation: quicker, and takes no room" }
             })) }
         },
         {
             "name": "plug",
             "description": "Merge a wire onto trunk, run the project's checks on the merged result, and land it only if they pass. Commit first: uncommitted work is not plugged. Returns landed (with the commit, exactly which checks were run on the merged result, which were left out because the merge changes nothing they cover, and whether the main folder followed) or nothing to plug. After a landing the wire is removed, or, while a session or other process uses it, removed as soon as nothing does, unless it gets new work first (and unless the repository keeps landed wires, or keep_wire is true). Start the next piece of work in a new wire with wire_new. A landing proves only what those checks test; with none configured it proves only that the merge was clean. A conflict (with the files; call sync, resolve, commit, plug again) and a failed or timed-out check (with the last lines of the log) come back as error results; trunk is unchanged in both. A result saying the wires' volume filled up is not a failed check: the work is not at fault, so plug again once there is room. Trunk is a fixed branch, whatever the main folder has checked out.",
-            "inputSchema": { "type": "object", "properties": {
+            "inputSchema": { "type": "object", "properties": signed(json!({
                 "wire": wire.clone(),
                 "keep_wire": { "type": "boolean", "description": "Keep the wire after it lands, to carry on in it" },
                 "checks": { "type": "array", "items": { "type": "string" }, "description": "Commands to run for this plug only, beside the repository's checks and the wire's own (wire_checks), such as a soak test only this work needs; recorded with the landing" },
                 "retries": { "type": "integer", "minimum": 0, "description": "Run a failed check up to this many times more, to tell a flaky check from a failing one. A check that failed once still fails the plug" },
                 "evidence": { "type": "array", "items": { "type": "string" }, "description": "Files to keep with the landing as evidence of what was verified outside the checks: a long run's log, timings, picture diffs (200 MB each at most)" }
-            } }
+            })) }
         },
         {
             "name": "sync",
@@ -294,6 +295,10 @@ fn ask_who(a: &crate::ident::Author) -> String {
     }
 }
 
+/// Whether this MCP connection has already received the full session-rules
+/// boilerplate on an earlier `status` call.
+static SENT_RULES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn call(name: &str, args: &Value, cwd: &Path) -> Result<String> {
     let cwd = cwd.to_path_buf();
     let repo = Repo::open(&cwd)?;
@@ -302,8 +307,11 @@ fn call(name: &str, args: &Value, cwd: &Path) -> Result<String> {
             let all = args["all"].as_bool().unwrap_or(false);
             let mut text = crate::status::render(&crate::status::gather(&repo, &cwd)?, all);
             text.push_str(&crate::slots::describe(&repo));
-            if let Some(ctx) = hook::context_for(&cwd) {
-                text.push_str(&ctx);
+            text.push_str(&crate::slots::describe_locks(&repo));
+            if !SENT_RULES.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                if let Some(ctx) = hook::context_for(&cwd, args["model"].as_str().is_some_and(|m| !m.trim().is_empty())) {
+                    text.push_str(&ctx);
+                }
             }
             Ok(text)
         }
@@ -313,7 +321,8 @@ fn call(name: &str, args: &Value, cwd: &Path) -> Result<String> {
             let by = author(&repo, &cwd, &json!({ "model": args["model"], "session": args["session"], "transcript": args["transcript"] }));
             let description = args["description"].as_str().filter(|d| !d.trim().is_empty()).map(String::from);
             let asked = description.is_none();
-            let purpose = wire::Purpose { description, author: Some(by.clone()) };
+            let no_build_output = args["no_build_output"].as_bool().unwrap_or(false);
+            let purpose = wire::Purpose { description, author: Some(by.clone()), no_build_output };
             let made = wire::create(&repo, wire_name, args["from"].as_str(), false, full, purpose)?;
             let s = made.record.stats.clone().unwrap_or_default();
             let mut text = format!(
@@ -345,11 +354,16 @@ fn call(name: &str, args: &Value, cwd: &Path) -> Result<String> {
         }
         "plug" => {
             let (root, wire_name) = target(&repo, &cwd, args)?;
+            let _ = author(&repo, &cwd, args);
+            let base = match args["wire"].as_str().map(str::trim).filter(|w| !w.is_empty()) {
+                Some(_) => root.as_path(),
+                None => cwd.as_path(),
+            };
             let options = plug::PlugOptions {
                 keep_wire: args["keep_wire"].as_bool().unwrap_or(false),
                 checks: strings(&args["checks"]),
                 retries: args["retries"].as_u64().unwrap_or(0).min(10) as u32,
-                evidence: strings(&args["evidence"]).iter().map(|p| resolve(&cwd, p)).collect(),
+                evidence: strings(&args["evidence"]).iter().map(|p| resolve(base, p)).collect(),
             };
             let outcome = plug::plug(&repo, &root, &wire_name, &options)?;
             let text = plug::describe(&outcome);
@@ -559,8 +573,12 @@ fn call(name: &str, args: &Value, cwd: &Path) -> Result<String> {
             })
         }
         "scratch_add" => {
-            let (_, wire_name) = target(&repo, &cwd, args)?;
-            let path = resolve(&cwd, args["path"].as_str().context("`path` is required")?);
+            let (root, wire_name) = target(&repo, &cwd, args)?;
+            let base = match args["wire"].as_str().map(str::trim).filter(|w| !w.is_empty()) {
+                Some(_) => root.as_path(),
+                None => cwd.as_path(),
+            };
+            let path = resolve(base, args["path"].as_str().context("`path` is required")?);
             let rec = wire::set_scratch(&repo, &wire_name, Some(&path), None)?;
             Ok(format!(
                 "Wire {} keeps output in {} folder(s) outside it; removing the wire asks whether to keep or delete them.",
@@ -582,8 +600,9 @@ fn call(name: &str, args: &Value, cwd: &Path) -> Result<String> {
         "wire_describe" => {
             let text = args["description"].as_str().context("`description` is required")?;
             let (_, wire_name) = target(&repo, &cwd, args)?;
+            let by = author(&repo, &cwd, args);
             let rec = wire::describe(&repo, &wire_name, text)?;
-            Ok(format!("Wire {}: {}", rec.name, rec.description))
+            Ok(format!("Wire {}: {}{}", rec.name, rec.description, ask_who(&by)))
         }
         other => anyhow::bail!("unknown tool `{other}`"),
     }

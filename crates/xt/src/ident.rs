@@ -6,12 +6,15 @@
 //!
 //! What a command is told (`--model`, `--session`, `--transcript`) comes
 //! first, then the `XT_MODEL`, `XT_SESSION` and `XT_TRANSCRIPT` variables
-//! (Claude Code's session-start hook sets the last two), then what
-//! `xt whoami` saved for the session. A command in a wire that is given no
-//! session at all takes what `xt whoami` last saved in that wire, so an agent
-//! whose tool starts every command afresh, with no hooks to set the
-//! variables, says who it is once. Whatever is still missing is recorded as
-//! "not given", and the command says how to give it.
+//! (Claude Code's session-start hook sets the last two), then the session id
+//! Claude Code gives every command it runs (`CLAUDE_CODE_SESSION_ID`), then
+//! what `xt whoami` saved for the session. A command given no session at all
+//! takes what was last saved for the agent process that ran it (the program
+//! above the shells: Claude Code's own process, say), else what `xt whoami`
+//! last saved in its wire, so an agent whose tool starts every command afresh,
+//! with no hooks to set the variables, says who it is once. Whatever is still
+//! missing is recorded as "not given", and the command says how to give it:
+//! in full the first time for an agent, in one line after that.
 
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
@@ -89,7 +92,61 @@ pub fn forget_wire(repo: &Repo, wire: &str) {
     let _ = std::fs::remove_file(wire_file(repo, wire));
 }
 
-fn safe(session: &str) -> String {
+/// Where `xt whoami` keeps what it was told by the agent process that ran it.
+fn agent_file(repo: &Repo, agent: &crate::procs::Agent) -> std::path::PathBuf {
+    repo.state.join("sessions").join("by-agent").join(format!("{}.json", agent.key()))
+}
+
+/// Whether the agent program of session `session` is still running, from
+/// what its commands saved for it: `Some(true)` when one of its programs
+/// runs, `Some(false)` when every program it was seen in has ended, `None`
+/// when it was never seen (then nobody can say).
+pub fn session_running(state: &std::path::Path, session: &str, procs: &[crate::procs::Proc]) -> Option<bool> {
+    let dir = state.join("sessions").join("by-agent");
+    let mut seen = false;
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        let Some(author) = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<Author>(&b).ok()) else { continue };
+        if author.session != session {
+            continue;
+        }
+        // The file is named `<program>-<pid>-<started>.json`.
+        let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let mut parts = stem.rsplitn(3, '-');
+        let (Some(started), Some(pid)) =
+            (parts.next().and_then(|s| s.parse::<u64>().ok()), parts.next().and_then(|p| p.parse::<u32>().ok()))
+        else {
+            continue;
+        };
+        seen = true;
+        if procs.iter().any(|p| p.pid == pid && p.started.is_some_and(|s| s.abs_diff(started) <= 1)) {
+            return Some(true);
+        }
+    }
+    seen.then_some(false)
+}
+
+/// What was last saved for the agent process that ran this command.
+fn saved_by_agent(repo: Option<&Repo>) -> Option<Author> {
+    let (repo, agent) = (repo?, crate::procs::agent()?);
+    serde_json::from_slice(&std::fs::read(agent_file(repo, &agent)).ok()?).ok()
+}
+
+/// The session id Claude Code gives the commands it runs, and the path of
+/// that session's transcript, found among Claude Code's projects.
+fn claude_code_session() -> Option<(String, Option<String>)> {
+    let session = var("CLAUDE_CODE_SESSION_ID")?;
+    let config = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(|h| std::path::Path::new(&h).join(".claude")));
+    let file = format!("{}.jsonl", safe(&session));
+    let transcript = config.and_then(|c| std::fs::read_dir(c.join("projects")).ok()).and_then(|dirs| {
+        dirs.flatten().map(|d| d.path().join(&file)).find(|p| p.is_file()).map(|p| p.display().to_string())
+    });
+    Some((session, transcript))
+}
+
+pub(crate) fn safe(session: &str) -> String {
     session.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).take(80).collect()
 }
 
@@ -103,10 +160,21 @@ impl Author {
     /// saved for the session.
     pub fn with(repo: Option<&Repo>, wire: &str, given: &Given) -> Author {
         let mut session = clean(given.session.clone()).or_else(|| var("XT_SESSION"));
+        let mut found_transcript = None;
+        if session.is_none() {
+            if let Some((s, t)) = claude_code_session() {
+                session = Some(s);
+                found_transcript = t;
+            }
+        }
         let kept = match session.as_deref() {
             Some(s) => saved(repo, s),
-            // No session given at all: whoever last said who they are in this wire.
-            None => saved_in_wire(repo, wire).inspect(|k| session = clean(Some(k.session.clone()))),
+            // No session given at all: what the agent process that ran this
+            // said last, else whoever last said who they are in this wire.
+            None => saved_by_agent(repo)
+                .filter(|k| !k.model.starts_with(NOT_GIVEN) || k.session != NOT_GIVEN)
+                .or_else(|| saved_in_wire(repo, wire))
+                .inspect(|k| session = clean(Some(k.session.clone()))),
         };
         let model = clean(given.model.clone())
             .or_else(|| var("XT_MODEL"))
@@ -114,7 +182,8 @@ impl Author {
             .or_else(|| clean(given.fallback_model.clone()).map(|f| format!("{NOT_GIVEN} ({f})")));
         let transcript = clean(given.transcript.clone())
             .or_else(|| var("XT_TRANSCRIPT"))
-            .or_else(|| kept.as_ref().map(|k| k.transcript.clone()).and_then(|t| clean(Some(t))));
+            .or_else(|| kept.as_ref().map(|k| k.transcript.clone()).and_then(|t| clean(Some(t))))
+            .or(found_transcript);
         Author {
             wire: wire.to_string(),
             model: model.unwrap_or_else(|| NOT_GIVEN.to_string()),
@@ -175,42 +244,112 @@ impl Author {
         out
     }
 
-    /// Say, once per command, how to give what is missing.
-    pub fn remind(&self) {
+    /// Say, once per command, how to give what is missing: in full the first
+    /// time for the agent that ran it (or, where that agent cannot be told,
+    /// once an hour in its place), in one line after that.
+    pub fn remind(&self, repo: Option<&Repo>) {
         let missing = self.missing();
         if missing.is_empty() || REMINDED.swap(true, std::sync::atomic::Ordering::Relaxed) {
             return;
         }
+        if repo.is_some_and(|r| told_before(r, &self.wire)) {
+            eprintln!(
+                "crosstalk: recorded with {} not given (`xt whoami` gives them once).",
+                missing.join(", ")
+            );
+            return;
+        }
         eprintln!(
-            "crosstalk: recorded as written by {}, with no {} given. Say who you are, so that readers can find the \
-             conversation: `xt whoami --model <model id> --session <conversation id> --transcript <transcript path>` \
-             once per session, or the same options on this command, or XT_MODEL, XT_SESSION and XT_TRANSCRIPT.",
+            "crosstalk: recorded as written by {}, with no {} given. Say who you are once, so that readers can find \
+             the conversation: `xt whoami --model <model id> --session <conversation id> --transcript <transcript path>`, \
+             giving what you know; it is kept for the program that runs your commands (and in a wire, for the wire), \
+             so later commands need nothing. Or give the same options to a command, or set XT_MODEL, XT_SESSION and \
+             XT_TRANSCRIPT. Later commands say this in one line.",
             self.line(),
             missing.join(", ")
         );
     }
 
-    /// Keep this author's model and transcript for its session, so that
-    /// later commands of the session need only the session id; in a wire,
-    /// keep all three for the wire too, so that later commands there need
-    /// nothing.
-    pub fn save(&self, repo: &Repo) -> anyhow::Result<std::path::PathBuf> {
-        if self.session == NOT_GIVEN {
-            anyhow::bail!("no session id: give --session <conversation id>, or set XT_SESSION");
+    /// Keep this author for its session, so that later commands of the
+    /// session need only the session id; for the agent process that ran
+    /// this, so that its later commands need nothing (a model alone is worth
+    /// keeping there); and in a wire, for the wire too. Says where it was kept.
+    pub fn save(&self, repo: &Repo) -> anyhow::Result<Vec<String>> {
+        let mut me = self.clone();
+        // A stand-in such as "not given (Claude Code)" is not worth keeping.
+        if me.model.starts_with(NOT_GIVEN) {
+            me.model = NOT_GIVEN.to_string();
         }
-        let dir = repo.state.join("sessions");
-        std::fs::create_dir_all(&dir)?;
-        let file = dir.join(format!("{}.json", safe(&self.session)));
-        std::fs::write(&file, serde_json::to_vec_pretty(self)?)?;
-        if self.wire != "main" && !self.wire.is_empty() {
-            let by_wire = wire_file(repo, &self.wire);
-            if let Some(dir) = by_wire.parent() {
+        let agent = crate::procs::agent();
+        let in_wire = me.wire != "main" && !me.wire.is_empty();
+        if me.session == NOT_GIVEN && agent.is_none() && !in_wire {
+            anyhow::bail!(
+                "no session id, and the program running this command could not be told: give --session <conversation id>, \
+                 or set XT_SESSION"
+            );
+        }
+        let body = serde_json::to_vec_pretty(&me)?;
+        let write = |file: std::path::PathBuf| -> anyhow::Result<()> {
+            if let Some(dir) = file.parent() {
                 std::fs::create_dir_all(dir)?;
             }
-            std::fs::write(&by_wire, serde_json::to_vec_pretty(self)?)?;
+            crate::repo::atomic_write(&file, &body)?;
+            Ok(())
+        };
+        let mut kept = Vec::new();
+        if me.session != NOT_GIVEN {
+            write(repo.state.join("sessions").join(format!("{}.json", safe(&me.session))))?;
+            kept.push(format!("session {}", me.session));
         }
-        Ok(file)
+        if let Some(agent) = &agent {
+            prune(&repo.state.join("sessions").join("by-agent"));
+            write(agent_file(repo, agent))?;
+            kept.push(format!("the program running your commands, {}", agent.describe()));
+        }
+        if in_wire {
+            write(wire_file(repo, &me.wire))?;
+            kept.push(format!("wire {}", me.wire));
+        }
+        Ok(kept)
     }
+}
+
+/// Files older than a week in `dir`: kept for agents that have long ended.
+pub(crate) fn prune(dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age.as_secs() > 7 * 86_400);
+        if old {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Whether the full reminder was shown already to the agent that ran this
+/// command: for as long as that agent runs, or, where it cannot be told, in
+/// the last hour from this wire. Notes that it has been, if not.
+fn told_before(repo: &Repo, wire: &str) -> bool {
+    let dir = repo.state.join("sessions").join("reminded");
+    let (file, lasts) = match crate::procs::agent() {
+        Some(agent) => (dir.join(agent.key()), 7 * 86_400),
+        None => (dir.join(format!("wire-{}", safe(wire))), 3_600),
+    };
+    let recent = std::fs::metadata(&file)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age.as_secs() < lasts);
+    if !recent {
+        prune(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(&file, b"");
+    }
+    recent
 }
 
 #[cfg(test)]
@@ -229,7 +368,8 @@ mod tests {
         assert_eq!(a.bracket(), r"[model claude-opus-5-5 · session 2f1c-77 · transcript C:\Users\me\.claude\projects\x\2f1c-77.jsonl]");
         let given = Given { fallback_model: Some("claude-code 2.1".into()), ..Given::default() };
         let b = Author::with(None, "main", &given);
-        if std::env::var_os("XT_MODEL").is_none() && std::env::var_os("XT_SESSION").is_none() {
+        let told = ["XT_MODEL", "XT_SESSION", "CLAUDE_CODE_SESSION_ID"].iter().any(|v| std::env::var_os(v).is_some());
+        if !told {
             assert_eq!(b.model, "not given (claude-code 2.1)");
             assert_eq!(b.missing(), ["model", "session", "transcript"]);
         }

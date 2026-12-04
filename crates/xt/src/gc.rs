@@ -94,7 +94,7 @@ pub fn old_goldens(repo: &Repo) -> Vec<std::path::PathBuf> {
         .filter(|p| !p.to_string_lossy().contains(".tmp"))
         .map(|p| (saved(&p), p))
         .collect();
-    all.sort_by(|a, b| b.0.cmp(&a.0));
+    all.sort_by_key(|e| std::cmp::Reverse(e.0));
     let by_hand = |path: &Path| path.extension().is_some_and(|e| e == "wire");
     let (hand, lane): (Vec<_>, Vec<_>) = all.into_iter().partition(|(_, path)| by_hand(path));
     let keep = repo.cfg.keep_goldens();

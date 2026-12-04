@@ -58,6 +58,8 @@ struct Cli {
     cmd: Cmd,
 }
 
+// Parsed once per run: the size of its largest variant does not matter.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Cmd {
     /// Set Crosstalk up in this repository.
@@ -455,6 +457,11 @@ enum WireCmd {
         /// Clone every folder; link none.
         #[arg(long)]
         full: bool,
+        /// Leave out the saved build output, for work that builds nothing,
+        /// such as documentation: quicker, and takes no room. Cargo makes
+        /// what a build needs again.
+        #[arg(long)]
+        no_build_output: bool,
     },
     /// List every worktree of the repository.
     List,
@@ -741,6 +748,9 @@ enum AgentsCmd {
     Print,
     /// Print the AGENTS.md section.
     Instructions,
+    /// Print the details for agents that the short AGENTS.md section leaves
+    /// out: plug's exit codes, builds, read-only links, removal, MCP tools.
+    Guide,
 }
 
 #[derive(Subcommand)]
@@ -804,7 +814,7 @@ fn run() -> Result<i32> {
     let author_here = |repo: &Repo| {
         let place = here(repo, &cwd).map(|(_, n)| n).unwrap_or_else(|_| "main".into());
         let a = ident::Author::here(Some(repo), &place);
-        a.remind();
+        a.remind(Some(repo));
         a
     };
     match cli.cmd {
@@ -965,7 +975,7 @@ fn run() -> Result<i32> {
             }
             let default_cache = first && cache_dir.is_none();
             let mut checks: Vec<checks::Check> = check.iter().map(|c| checks::Check::always(c)).collect();
-            for pair in check_when.chunks_exact(2) {
+            for pair in check_when.as_chunks::<2>().0 {
                 checks.push(checks::Check::limited(&pair[0], &pair[1])?);
             }
             init(&cwd, wires_root, xt_dir, link, link_all, link_auto, hardlink, real, checks, own, keep, build_slots, trunk_branch, default_cache)?;
@@ -1282,12 +1292,13 @@ fn run() -> Result<i32> {
         Cmd::Wire { cmd } => {
             let repo = Repo::open(&cwd)?;
             match cmd {
-                WireCmd::New { name, description, from, verify, full } => {
+                WireCmd::New { name, description, from, verify, full, no_build_output } => {
                     // Landed wires that were waiting for their session to end.
                     for gone in landed::sweep(&repo) {
                         eprintln!("crosstalk: removed landed wire {gone}, which nothing uses any more");
                     }
-                    let purpose = wire::Purpose { description: description.clone(), author: Some(author_here(&repo)) };
+                    let purpose =
+                        wire::Purpose { description: description.clone(), author: Some(author_here(&repo)), no_build_output };
                     let made = wire::create(&repo, &name, from.as_deref(), verify, full, purpose)?;
                     if description.is_none() {
                         eprintln!(
@@ -1560,10 +1571,10 @@ fn run() -> Result<i32> {
             let repo = Repo::discover(&cwd)?;
             let place = here(&repo, &cwd).map(|(_, n)| n).unwrap_or_else(|_| "main".into());
             let me = ident::Author::here(Some(&repo), &place);
-            let told = cli.model.is_some() || cli.transcript.is_some();
+            let told = cli.model.is_some() || cli.session.is_some() || cli.transcript.is_some();
             if told && repo.initialised {
                 let kept = me.save(&repo)?;
-                println!("Kept for session {}: {}", me.session, kept.display());
+                println!("Kept for {}.", kept.join(", for "));
             }
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&me)?);
@@ -1573,7 +1584,8 @@ fn run() -> Result<i32> {
             let missing = me.missing();
             if !missing.is_empty() {
                 println!(
-                    "Not given: {}. `xt whoami --model <model id> --session <conversation id> --transcript <path>` keeps them for the session.",
+                    "Not given: {}. `xt whoami --model <model id> --session <conversation id> --transcript <path>` keeps \
+                     what you give for the program that runs your commands; give what you know.",
                     missing.join(", ")
                 );
             }
@@ -1847,13 +1859,11 @@ fn run() -> Result<i32> {
                 job.exclusive = exclusive;
                 slots::remember(&repo, &job, began.elapsed().as_secs(), code);
             }
-            // Still holding the slot: trim what this build left behind and,
-            // if the volume is short, give back room. Builds stay as fast.
+            // Trim only what this build left behind while still holding its
+            // slot, then release the slot immediately before any periodic or
+            // low-disk housekeeping so waiting agents do not stall behind it.
             let index = held.iter().map(|s| s.index).min();
-            let (mut freed, room) = housekeep::after_build(&repo, index);
-            if let Some(room) = &room {
-                eprintln!("crosstalk: {}", room.describe());
-            }
+            let mut freed = housekeep::after_slot(&repo, index);
             if !warm {
                 if let Some((root, _)) = &wire_here {
                     let mine = housekeep::trim_target(&root.join("target"), None);
@@ -1862,10 +1872,15 @@ fn run() -> Result<i32> {
                     freed.bytes += mine.bytes;
                 }
             }
+            drop(held);
+            let (global_freed, room) = housekeep::after_build_global(&repo, index);
+            freed.add(global_freed);
+            if let Some(room) = &room {
+                eprintln!("crosstalk: {}", room.describe());
+            }
             if !freed.is_empty() && std::env::var_os("XT_TRACE").is_some() {
                 eprintln!("crosstalk: build data: {}", freed.describe());
             }
-            drop(held);
             tie.finished();
             return Ok(code);
         }
@@ -1963,6 +1978,7 @@ fn run() -> Result<i32> {
             }
             AgentsCmd::Print => println!("{}", hook::settings_snippet()?),
             AgentsCmd::Instructions => print!("{}", hook::agents_md()),
+            AgentsCmd::Guide => print!("{}", hook::agents_guide()),
         },
         Cmd::Adopt { path } => {
             let repo = Repo::open(&cwd)?;
@@ -2133,7 +2149,7 @@ fn init(
                 text.push('\n');
             }
             text.push_str(&format!("/{rel}/\n"));
-            std::fs::write(&exclude, text)?;
+            crate::repo::atomic_write(&exclude, text)?;
             println!("Added /{rel}/ to .git/info/exclude");
         }
     }
@@ -2219,7 +2235,7 @@ fn du(repo: &Repo, only: Option<&str>, json: bool) -> Result<()> {
     rows.sort_by(|a, b| b.owned.cmp(&a.owned).then(b.bytes.cmp(&a.bytes)));
     // Crosstalk's own folders, when every wire is measured.
     let xt = &repo.cfg.xt_dir;
-    let own: Vec<(&str, std::path::PathBuf)> = match only {
+    let mut own: Vec<(&str, std::path::PathBuf)> = match only {
         Some(_) => Vec::new(),
         None => vec![
             ("saved build output", xt.join("gold")),
@@ -2231,23 +2247,56 @@ fn du(repo: &Repo, only: Option<&str>, json: bool) -> Result<()> {
             ("gate lane", xt.join("gate")),
         ],
     };
+    if let (None, Some(dir)) = (only, &repo.cfg.cache_dir) {
+        own.push(("tool caches (Cargo, npm, ...)", dir.clone()));
+    }
+    // Folders outside the wires that hold their output (`xt scratch add`).
+    let mut scratch: Vec<std::path::PathBuf> = match only {
+        Some(_) => Vec::new(),
+        None => repo.records().into_iter().flat_map(|r| r.scratch).filter(|p| p.exists()).collect(),
+    };
+    // Two wires may name one folder.
+    let mut seen = std::collections::HashSet::new();
+    scratch.retain(|p| seen.insert(procs::fold(p)));
     use rayon::prelude::*;
     let others: Vec<(&str, fsclone::Footprint)> =
-        own.into_par_iter().filter(|(_, p)| p.exists()).map(|(what, p)| (what, fsclone::footprint(&p))).collect();
+        own.clone().into_par_iter().filter(|(_, p)| p.exists()).map(|(what, p)| (what, fsclone::footprint(&p))).collect();
+    let scratch_print: Vec<fsclone::Footprint> = scratch.par_iter().map(|p| fsclone::footprint(p)).collect();
     status::save_measured(
         repo,
         &rows.iter().filter(|r| r.kind != "unregistered").map(|r| (r.name.clone(), r.owned)).collect::<Vec<_>>(),
         &others.iter().map(|(what, f)| (what.to_string(), f.owned)).collect::<Vec<_>>(),
+        &scratch.iter().zip(&scratch_print).map(|(p, f)| (p.clone(), f.logical)).collect::<Vec<_>>(),
     );
     let space = volume::space(repo);
+    // How the volume's used space divides, when everything was measured and
+    // the volume is not the system's own disk (whose other folders are far
+    // too many to measure).
+    let account = match (only, &space) {
+        (None, Some(s)) if !is_system_volume(&s.root) => {
+            Some(account_volume(s, &rows, &own, &others, &scratch, &scratch_print))
+        }
+        _ => None,
+    };
     if json {
         let folders: Vec<serde_json::Value> = others
             .iter()
             .map(|(what, f)| serde_json::json!({ "what": what, "files": f.files, "bytes": f.logical, "owned": f.owned }))
             .collect();
+        let scratch_json: Vec<serde_json::Value> = scratch
+            .iter()
+            .zip(&scratch_print)
+            .map(|(p, f)| serde_json::json!({ "path": p, "files": f.files, "bytes": f.logical, "owned": f.owned }))
+            .collect();
         println!(
             "{}",
-            serde_json::to_string_pretty(&serde_json::json!({ "wires": rows, "crosstalk": folders, "volume": space }))?
+            serde_json::to_string_pretty(&serde_json::json!({
+                "wires": rows,
+                "crosstalk": folders,
+                "scratch": scratch_json,
+                "volume": space,
+                "accounting": account,
+            }))?
         );
         return Ok(());
     }
@@ -2261,6 +2310,9 @@ fn du(repo: &Repo, only: Option<&str>, json: bool) -> Result<()> {
     for (what, f) in &others {
         println!("{:>10}  {:>10}  {:>8}  {what}", human(f.owned), human(f.logical), f.files);
     }
+    for (p, f) in scratch.iter().zip(&scratch_print) {
+        println!("{:>10}  {:>10}  {:>8}  scratch {}", human(f.owned), human(f.logical), f.files, p.display());
+    }
     match (repo.tier(), measured) {
         (Tier::Plain, _) => println!("Storage is PLAIN: each wire occupies what it holds."),
         (Tier::Shared, true) => println!(
@@ -2270,6 +2322,9 @@ fn du(repo: &Repo, only: Option<&str>, json: bool) -> Result<()> {
             println!("This volume does not say which blocks are shared, so `owns` counts every file a wire holds itself.")
         }
     }
+    if let Some(a) = &account {
+        print!("{}", describe_account(a));
+    }
     if let Some(s) = &space {
         println!("Volume {}: {} free of {}.", s.root.display(), human(s.free), human(s.total));
         for line in volume::advice(s) {
@@ -2277,6 +2332,150 @@ fn du(repo: &Repo, only: Option<&str>, json: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether `root` is the disk Windows (or the system) runs from.
+fn is_system_volume(root: &Path) -> bool {
+    let system = match std::env::var_os("SystemDrive") {
+        Some(d) => PathBuf::from(format!("{}\\", d.to_string_lossy())),
+        None => PathBuf::from("/"),
+    };
+    procs::fold(root) == procs::fold(&system)
+}
+
+/// Where a volume's used space goes, so that the parts add up to it.
+#[derive(serde::Serialize)]
+struct Account {
+    root: PathBuf,
+    used: u64,
+    /// What the wires, Crosstalk's folders and scratch folders on this
+    /// volume own alone.
+    owned: u64,
+    /// Blocks several files share (clones of one another, or one file with
+    /// several names), counted once: nobody owns them.
+    shared: u64,
+    /// Other folders on the volume: (path, files, file sizes, owned).
+    others: Vec<(PathBuf, u64, u64, u64)>,
+    /// What is left: the volume's own records (its metadata), files deleted
+    /// while a program still holds them open, room the volume has not given
+    /// back yet, and what could not be read.
+    rest: u64,
+}
+
+fn account_volume(
+    s: &volume::Space,
+    rows: &[wire::Usage],
+    own: &[(&str, PathBuf)],
+    measured: &[(&str, fsclone::Footprint)],
+    scratch: &[PathBuf],
+    scratch_print: &[fsclone::Footprint],
+) -> Account {
+    let root = procs::fold(&s.root);
+    let on_volume = |p: &Path| procs::within(&procs::fold(p), &root);
+    let mut listed: Vec<String> = Vec::new();
+    let mut shared = fsclone::Shared::default();
+    let mut owned = 0u64;
+    for r in rows.iter().filter(|r| on_volume(&r.path)) {
+        listed.push(procs::fold(&r.path));
+        owned += r.owned;
+        shared.add(&r.shared);
+    }
+    for (what, f) in measured {
+        let Some((_, path)) = own.iter().find(|(w, _)| w == what) else { continue };
+        if on_volume(path) {
+            listed.push(procs::fold(path));
+            owned += f.owned;
+            shared.add(&f.shared);
+        }
+    }
+    for (path, f) in scratch.iter().zip(scratch_print) {
+        if on_volume(path) {
+            listed.push(procs::fold(path));
+            owned += f.owned;
+            shared.add(&f.shared);
+        }
+    }
+    use rayon::prelude::*;
+    let prints: Vec<(PathBuf, fsclone::Footprint)> = beside(&s.root, &listed)
+        .into_par_iter()
+        .map(|p| {
+            let f = fsclone::footprint(&p);
+            (p, f)
+        })
+        .collect();
+    let mut others = Vec::new();
+    let mut other_owned = 0u64;
+    for (path, f) in prints {
+        other_owned += f.owned;
+        shared.add(&f.shared);
+        if f.files > 0 {
+            others.push((path, f.files, f.logical, f.owned));
+        }
+    }
+    others.sort_by(|a, b| b.3.cmp(&a.3).then(b.2.cmp(&a.2)));
+    let used = s.total.saturating_sub(s.free);
+    let shared = shared.bytes();
+    // The volume's metadata is not counted apart: ReFS refuses its size to
+    // anyone but an administrator, and NTFS reports reserved room, not records.
+    let rest = used.saturating_sub(owned + shared + other_owned);
+    Account { root: s.root.clone(), used, owned, shared, others, rest }
+}
+
+/// Everything under `root` beside the `listed` folders (folded), never inside
+/// them: each top-level entry that holds none of them, and inside each that
+/// does, the same again.
+fn beside(root: &Path, listed: &[String]) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let folded = procs::fold(&path);
+            if listed.iter().any(|l| procs::within(&folded, l)) {
+                continue;
+            }
+            if listed.iter().any(|l| procs::within(l, &folded)) {
+                if entry.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink()) && !links::is_link(&path) {
+                    stack.push(path);
+                }
+                continue;
+            }
+            found.push(path);
+        }
+    }
+    found.sort();
+    found
+}
+
+fn describe_account(a: &Account) -> String {
+    let mut out = format!("Where the {} used on {} goes:\n", human(a.used), a.root.display());
+    out.push_str(&format!("{:>10}  owned by the wires and folders above that are on this volume\n", human(a.owned)));
+    out.push_str(&format!(
+        "{:>10}  shared by several of them, or with a base (clones, hard links): owned by none, so removing one frees none of it\n",
+        human(a.shared)
+    ));
+    let other: u64 = a.others.iter().map(|o| o.3).sum();
+    out.push_str(&format!("{:>10}  in {} other folder(s) on this volume, not Crosstalk's to manage:\n", human(other), a.others.len()));
+    for (path, files, bytes, owned) in a.others.iter().take(8) {
+        out.push_str(&format!("{:>10}  {:>10}  {:>8}    {}\n", human(*owned), human(*bytes), files, path.display()));
+    }
+    if a.others.len() > 8 {
+        let rest: u64 = a.others[8..].iter().map(|o| o.3).sum();
+        out.push_str(&format!("{:>10}                        and {} more\n", human(rest), a.others.len() - 8));
+    }
+    out.push_str(&format!(
+        "{:>10}  the volume's own records, and what could not be read (such as System Volume Information)\n",
+        human(a.rest)
+    ));
+    out.push_str(&format!("{:>10}  in all\n", human(a.used)));
+    if a.others.iter().any(|o| o.3 > 0) {
+        out.push_str(
+            "A folder above that holds a wire's output can be recorded as its scratch (`xt scratch add <folder>` from the wire): \
+             it is then counted with the wire and named when the wire is removed.\n",
+        );
+    }
+    out
 }
 
 #[cfg(test)]
@@ -2304,11 +2503,28 @@ mod tests {
         out
     }
 
+    #[test]
+    fn the_folders_beside_the_listed_ones_are_found_without_entering_them() {
+        let root = std::env::temp_dir().join(format!("xt-beside-{}", std::process::id()));
+        for dir in ["app/w/one", "app/w/.cargo", "app/xt/base", "app/xt/staging", "builds/out", "cache/cargo"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(root.join("loose.txt"), "x").unwrap();
+        let listed: Vec<String> =
+            ["app/w/one", "app/xt/base", "cache"].iter().map(|p| procs::fold(&root.join(p))).collect();
+        let found: Vec<String> = beside(&root, &listed)
+            .iter()
+            .map(|p| p.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/"))
+            .collect();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(found, ["app/w/.cargo", "app/xt/staging", "builds", "loose.txt"]);
+    }
+
     /// Every `xt ...` command an agent is told about must be one that exists,
     /// with the options it is shown with.
     #[test]
     fn every_command_in_the_agent_instructions_exists() {
-        let told = format!("{}\n{}", hook::agents_md(), mcp::INSTRUCTIONS);
+        let told = format!("{}\n{}\n{}", hook::agents_md(), hook::agents_guide(), mcp::INSTRUCTIONS);
         let mut checked = 0;
         for snippet in told.split('`').skip(1).step_by(2) {
             let snippet = snippet.split_whitespace().collect::<Vec<_>>().join(" ");

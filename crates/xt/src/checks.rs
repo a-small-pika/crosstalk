@@ -198,7 +198,7 @@ pub fn history(repo: &Repo) -> Vec<History> {
                 }
             };
             h.plugs += 1;
-            let failed = (!c.passed && record.state != "volume_full") || c.failures > 0;
+            let failed = record.state != "volume_full" && (!c.passed || c.failures > 0);
             if failed {
                 h.failed += 1;
                 if !h.failed_wires.contains(&record.wire) {
@@ -288,7 +288,7 @@ pub fn remember(repo: &Repo, record: &Record) {
     let Ok(line) = serde_json::to_string(record) else { return };
     lines.push(line);
     let from = lines.len().saturating_sub(KEPT);
-    let _ = fs::write(file(repo), lines[from..].join("\n") + "\n");
+    let _ = crate::repo::atomic_write(file(repo), (lines[from..].join("\n") + "\n").as_bytes());
 }
 
 /// The plugs on record, oldest first.

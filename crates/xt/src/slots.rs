@@ -86,9 +86,14 @@ pub fn remember(repo: &Repo, job: &Job, seconds: u64, code: i32) {
     let file = history_file(repo);
     // Kept short: the newest runs are the ones that say anything.
     if fs::metadata(&file).is_ok_and(|m| m.len() > 512 << 10) {
-        if let Ok(text) = fs::read_to_string(&file) {
-            let lines: Vec<&str> = text.lines().collect();
-            let _ = fs::write(&file, lines[lines.len() / 2..].join("\n") + "\n");
+        if let Ok(Some(_guard)) = try_named(repo, "builds-history") {
+            if fs::metadata(&file).is_ok_and(|m| m.len() > 512 << 10) {
+                if let Ok(text) = fs::read_to_string(&file) {
+                    let lines: Vec<&str> = text.lines().collect();
+                    let kept = lines[lines.len() / 2..].join("\n") + "\n";
+                    let _ = crate::repo::atomic_write(&file, kept.as_bytes());
+                }
+            }
         }
     }
     let Ok(line) = serde_json::to_string(&past) else { return };
@@ -170,7 +175,7 @@ fn take_ticket(repo: &Repo, job: &Job) -> Result<Ticket> {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let name = format!("{nanos:024}-{}", job.pid);
     let note = dir.join(format!("{name}.json"));
-    fs::write(&note, serde_json::to_vec(job)?)?;
+    crate::repo::atomic_write(&note, serde_json::to_vec(job)?)?;
     // Locked before it appears in the line, so nobody takes it for a dead one.
     let hidden = dir.join(format!(".{name}.tmp"));
     let lock = open(hidden.clone())?;
@@ -328,7 +333,7 @@ fn try_slot(repo: &Repo, i: usize, job: &Job) -> Result<Option<Slot>> {
     let note = slots_dir(repo).join(format!("{i}.json"));
     let mut started = job.clone();
     started.since = now_unix();
-    let _ = fs::write(&note, serde_json::to_vec(&started)?);
+    let _ = crate::repo::atomic_write(&note, &serde_json::to_vec(&started)?);
     Ok(Some(Slot { _lock: file, note, index: i }))
 }
 
@@ -357,7 +362,15 @@ pub fn acquire_all(repo: &Repo, who: &str, what: &str) -> Result<Vec<Slot>> {
     loop {
         let line = waiting(repo);
         let Some(place) = line.iter().position(|(name, _)| *name == ticket.name) else {
-            // The ticket vanished (someone cleared the folder): take a new one.
+            if ticket.lock_path.exists() {
+                // Transient error reading the line: keep our ticket and retry.
+                std::thread::sleep(Duration::from_millis(250));
+                continue;
+            }
+            // The ticket vanished (someone cleared the folder): release held
+            // slots before re-queuing at the back, to avoid deadlocking with
+            // another exclusive waiter at the head of the line.
+            held.iter_mut().for_each(|s| *s = None);
             ticket = take_ticket(repo, &job)?;
             continue;
         };
@@ -421,6 +434,10 @@ pub fn acquire_slot_preferring(repo: &Repo, who: &str, what: &str, prefer: Optio
         let line = waiting(repo);
         let place = match line.iter().position(|(name, _)| *name == ticket.name) {
             Some(place) => place,
+            None if ticket.lock_path.exists() => {
+                std::thread::sleep(Duration::from_millis(250));
+                continue;
+            }
             // The ticket vanished (someone cleared the folder): take a new one.
             None => {
                 ticket = take_ticket(repo, &job)?;
@@ -479,7 +496,7 @@ impl Named {
             let mut job = job.clone();
             job.what = what.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(90).collect();
             if let Ok(text) = serde_json::to_vec(&job) {
-                let _ = fs::write(path, text);
+                let _ = crate::repo::atomic_write(path, &text);
             }
         }
     }

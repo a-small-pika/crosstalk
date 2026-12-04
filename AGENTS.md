@@ -43,7 +43,9 @@ Built:
   `scratch add|list|remove` (folders outside a wire that hold its output),
   `own`, `adopt` (warns about other tools' worktree folders), `status` (lanes under
   the wire they came from, owned bytes as `xt du` last measured, `status::Measured`),
-  `du` (owned bytes per wire from ReFS reference counts, `fsclone::footprint`),
+  `du` (owned bytes per wire from ReFS reference counts, `fsclone::footprint`; on a
+  volume of its own, where all the used space goes, with shared blocks counted once
+  by `fsclone::Shared` and other folders found by `beside`),
   `doctor`, `gc`.
 - **Merging:** `xt plug` (the queue, checks with a time limit, checks limited to
   paths with `--check-when`, a record of what each plug ran in `checks.rs`, trunk at
@@ -75,11 +77,16 @@ Built:
   `xt search` and `xt index` (SQLite index of words, declared names, paths and
   compressed text across trunk, every wire and the notes). Every wire, note entry,
   task change and plug is signed with the wire, model, session id and transcript
-  path (`ident.rs`, `xt whoami`, `--model`/`--session`/`--transcript`, `XT_*`; the
-  MCP server keeps what a connection said once).
-- **Agents:** `xt agents install|print|instructions`, Claude Code hooks (`xt hook`;
-  for Bash, one refuses a `CARGO_TARGET_DIR` outside the wire and one explains a write
-  refused by a read-only link), the MCP server (`xt mcp`), and an Antigravity plugin
+  path (`ident.rs`, `xt whoami`, `--model`/`--session`/`--transcript`, `XT_*`,
+  Claude Code's `CLAUDE_CODE_SESSION_ID`; what `xt whoami` is told is kept for the
+  program running the commands, found by `procs::agent`; the MCP server keeps what a
+  connection said once).
+- **Agents:** `xt agents install|print|instructions|guide`, Claude Code hooks (`xt hook`;
+  for Bash and PowerShell, one refuses what breaks other wires (`git stash`, deleting a
+  wire by hand, owner commands, stopping another live session's process, undescribed
+  wires, a `CARGO_TARGET_DIR` outside the wire) and one explains a write refused by a
+  read-only link; for edits, one refuses an edit of the main folder from a wire), the
+  MCP server (`xt mcp`), and an Antigravity plugin
   that starts it (`xt agents install --antigravity`, in `.agents/plugins/crosstalk`).
 - **Caches:** `xt init --cache-dir` points package caches and `TEMP` at a folder on the
   volume for every command xt runs and every Claude Code session, and `--incremental`
@@ -134,8 +141,9 @@ Three places tell agents how to use Crosstalk. When a command, option or MCP too
 changes, change all three in the same piece of work, and the guide (and the README,
 where it names it) with them:
 
-- `hook::agents_md` in `crates/xt/src/hook.rs`: the section written into a
-  repository's `AGENTS.md`.
+- `hook::agents_md` in `crates/xt/src/hook.rs`: the short section written into a
+  repository's `AGENTS.md`, and `hook::agents_guide` beside it: the details that
+  `xt agents guide` prints.
 - `hook::context_for` in the same file: the note given at session start and by the
   MCP `status` tool.
 - `tools` and `INSTRUCTIONS` in `crates/xt/src/mcp.rs`: the MCP tool list and

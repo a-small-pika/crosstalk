@@ -65,6 +65,8 @@ impl Lab {
             .env("CARGO_TERM_COLOR", "never")
             .env_remove("CARGO_INCREMENTAL")
             .env_remove("CI")
+            // Run from Claude Code, the tests would be signed with its session.
+            .env_remove("CLAUDE_CODE_SESSION_ID")
             .args(args)
             .output()
             .unwrap()
@@ -859,9 +861,12 @@ fn agents_install_keeps_the_written_instructions_current() {
     lab.ok(&lab.repo, &["init"]);
     let agents = lab.repo.join("AGENTS.md");
     let section = lab.ok(&lab.repo, &["agents", "instructions"]);
-    for word in ["xt plug", "xt sync", "xt own", "xt search", "xt task claim", "xt checkpoint", "xt wire drop", "xt lock"] {
+    for word in ["xt plug", "xt sync", "xt own", "xt search", "xt task", "xt checkpoint", "xt wire drop", "xt lock", "xt agents guide"] {
         assert!(section.contains(word), "the instructions do not mention {word}");
     }
+    // The details are a command away, not always loaded.
+    let guide = lab.ok(&lab.repo, &["agents", "guide"]);
+    assert!(guide.contains("xt task claim") && guide.contains("--stop-orphans"), "{guide}");
 
     // Not written unless asked for.
     lab.ok(&lab.repo, &["agents", "install"]);
@@ -931,6 +936,62 @@ fn status_and_dry_run_see_use_anywhere_inside_a_wire() {
     assert_eq!(lab.git(&wire, &["status", "--porcelain"]), "");
     lab.ok(&lab.repo, &["wire", "drop", "alpha"]);
     assert!(!wire.exists());
+}
+
+/// Not a test: a stand-in for a file browser or editor window, which holds
+/// the folder `XT_TEST_HOLD` names open, as Explorer and VS Code do, until it
+/// is stopped. Does nothing unless it was started for that.
+#[cfg(windows)]
+#[test]
+fn hold_a_folder_open_for_another_test() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let Ok(folder) = std::env::var("XT_TEST_HOLD") else { return };
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    let _held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(7)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(&folder)
+        .unwrap();
+    println!("holding");
+    std::thread::sleep(std::time::Duration::from_secs(120));
+}
+
+#[cfg(windows)]
+#[test]
+fn a_window_that_only_shows_a_folder_is_named_as_harmless() {
+    use std::io::BufRead;
+    let lab = Lab::new("window");
+    lab.ok(&lab.repo, &["init"]);
+    let wire = lab.wire("alpha");
+    // This test program, named as VS Code is, holding a folder of the wire.
+    let editor = lab.root.join("Code.exe");
+    fs::copy(std::env::current_exe().unwrap(), &editor).unwrap();
+    let mut window = Command::new(&editor)
+        .args(["hold_a_folder_open_for_another_test", "--exact", "--nocapture"])
+        .env("XT_TEST_HOLD", wire.join("src"))
+        .current_dir(&lab.root)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = std::io::BufReader::new(window.stdout.take().unwrap()).lines();
+    assert!(lines.any(|l| l.is_ok_and(|l| l.contains("holding"))), "the window holds the folder");
+
+    let line = status_line(&lab, "alpha");
+    assert!(line.contains("OPEN IN A WINDOW") && !line.contains("IN USE"), "{line}");
+    let status = lab.ok(&lab.repo, &["status"]);
+    assert!(status.contains("Code.exe (an editor): holds src/ open") && status.contains("closing it is safe"), "{status}");
+    assert!(!status.contains("which has ended") && !status.contains("--stop-orphans"), "{status}");
+    let json = lab.ok(&lab.repo, &["status", "--json"]);
+    assert!(json.contains("\"in_use_harmless\": true") && json.contains("\"harmless\": true"), "{json}");
+    let refused = lab.xt(&lab.repo, &["wire", "drop", "alpha"]);
+    assert!(!refused.status.success(), "the folder cannot go while it is held");
+    assert!(text(&refused).contains("held open by a file browser or editor window") && text(&refused).contains("safe to close"));
+
+    let _ = window.kill();
+    let _ = window.wait();
+    assert!(wait_for(10, || !status_line(&lab, "alpha").contains("OPEN")));
+    lab.ok(&lab.repo, &["wire", "drop", "alpha"]);
 }
 
 #[test]
@@ -1678,6 +1739,10 @@ fn the_gate_lane_rebuilds_only_what_changed_since_its_build_output_was_saved() {
     lab.ok(&two, &["golden", "save"]);
     let doctor = lab.ok(&lab.repo, &["doctor"]);
     assert!(doctor.contains("by a plug, from the gate lane") && doctor.contains("by hand, from"), "{doctor}");
+    // A wire for work that builds nothing goes without it.
+    lab.ok(&lab.repo, &["wire", "new", "light", "--no-build-output"]);
+    assert!(!lab.repo.join(".claude").join("worktrees").join("light").join("target").exists(), "no build output");
+    assert!(lab.wire("full-output").join("target").exists(), "saved build output is restored by default");
 
     // 2. Trunk still differs from the base in the same two files, so the
     //    next lane writes them again. Their content is what the output was
@@ -1862,10 +1927,55 @@ fn a_plugged_wire_ends_level_with_trunk_and_its_tasks_say_that_it_landed() {
     lab.commit_all(&alpha, "add three");
     assert!(!lab.ok(&lab.repo, &["task", "list"]).contains("[its wire"), "{}", lab.ok(&lab.repo, &["task", "list"]));
 
-    // The wire goes, the task stays "doing": the list says why to doubt it.
+    // The wire goes, the task stays "doing": the list says why to doubt it,
+    // and where the commit made after the landing is.
     lab.ok(&lab.repo, &["wire", "drop", "alpha"]);
     let listed = lab.ok(&lab.repo, &["task", "list"]);
-    assert!(listed.contains("[its wire landed") && listed.contains("ago and is gone]"), "{listed}");
+    assert!(listed.contains("[its wire landed") && listed.contains("ago and is gone; commits it made after that are on its branch"), "{listed}");
+}
+
+#[test]
+fn tasks_of_lanes_land_with_the_wire_they_were_merged_into_even_once_removed() {
+    let lab = Lab::new("lanetasks");
+    lab.ok(&lab.repo, &["init"]);
+    let (int, one, two, idle) = (lab.wire("int"), lab.wire("one"), lab.wire("two"), lab.wire("idle"));
+    for (wire, title) in [(&one, "Lane one"), (&two, "Lane two"), (&idle, "Idle lane")] {
+        lab.ok(wire, &["task", "add", title]);
+    }
+    for (wire, id) in [(&one, "t1"), (&two, "t2"), (&idle, "t3")] {
+        lab.ok(wire, &["task", "claim", id]);
+    }
+    append(&one.join("src").join("lib.txt"), "one\n").unwrap();
+    lab.commit_all(&one, "lane one");
+    append(&two.join("src").join("other.txt"), "two\n").unwrap();
+    lab.commit_all(&two, "lane two");
+    lab.ok(&lab.repo, &["task", "update", "t1", "--progress", "100"]);
+
+    // Lane one is merged and removed; lane two is merged and kept.
+    lab.ok(&int, &["sync", "--from", "one"]);
+    lab.ok(&int, &["sync", "--from", "two"]);
+    lab.ok(&lab.repo, &["wire", "drop", "one"]);
+    let listed = lab.ok(&lab.repo, &["task", "list"]);
+    assert!(listed.contains("its commits are on wire/int, not yet on trunk"), "{listed}");
+
+    // One plug of the integration wire lands both lanes' tasks; the lane
+    // with no commits of its own keeps its task as it was.
+    lab.ok(&int, &["plug", "--keep-wire"]);
+    let t1 = lab.ok(&lab.repo, &["task", "show", "t1"]);
+    assert!(t1.contains("status done") && t1.contains("(wire one was removed earlier)"), "{t1}");
+    let t2 = lab.ok(&lab.repo, &["task", "show", "t2"]);
+    assert!(t2.contains("status landed") && t2.contains("with wire int, which holds its wire's commits"), "{t2}");
+    assert!(lab.ok(&lab.repo, &["task", "show", "t3"]).contains("status doing"));
+    assert!(!lab.repo.join(".git").join("crosstalk").join("dropped").join("one.json").exists(), "nothing left to remember");
+
+    // Taken up again, lane two's task is not moved by someone else's landing
+    // of work that was already on trunk.
+    lab.ok(&two, &["task", "claim", "t2"]);
+    let three = lab.wire("three");
+    append(&three.join("README.md"), "three\n").unwrap();
+    lab.commit_all(&three, "three");
+    lab.ok(&three, &["plug", "--keep-wire"]);
+    assert!(lab.ok(&lab.repo, &["task", "show", "t2"]).contains("status doing"));
 }
 
 #[test]
@@ -2002,9 +2112,12 @@ fn processes_nobody_waits_for_are_named_and_can_be_stopped_with_the_wire() {
     let lab = Lab::new("orphans");
     lab.ok(&lab.repo, &["init"]);
     let wire = lab.wire("alpha");
-    // A watcher left behind: started by a shell that has ended since.
+    // A watcher left behind: started by a shell that has ended since, and of
+    // no session that still runs (run from Claude Code, it would inherit one).
     let started = Command::new("cmd")
         .args(["/C", "start", "/B", "ping", "-n", "60", "127.0.0.1"])
+        .env_remove("CLAUDE_CODE_SESSION_ID")
+        .env_remove("XT_SESSION")
         .current_dir(&wire)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -2288,7 +2401,119 @@ fn shell_hooks_keep_builds_in_the_wire_and_explain_a_refused_write() {
     assert!(said.contains("additionalContext") && said.contains("xt own --deep docs/guide"), "{said}");
     let mut fine = shell("ls");
     fine["tool_response"] = json!({ "stdout": "README.md", "stderr": "" });
-    assert!(hook(&lab, "post-tool-use", fine).is_empty());
+    assert!(hook(&lab, "post-tool-use", fine.clone()).is_empty());
+
+    // A command that failed comes as `PostToolUseFailure`, its output in
+    // `error`; Python doubles the backslashes of the path it names.
+    let python = wire.join("docs").join("guide").join("g1.md").display().to_string().replace('\\', "\\\\");
+    let mut failed = shell("python gen.py");
+    failed["hook_event_name"] = json!("PostToolUseFailure");
+    failed["error"] = json!(format!("Exit code 1\nPermissionError: [Errno 13] Permission denied: '{python}'"));
+    let said = hook(&lab, "post-tool-use", failed);
+    assert!(said.contains("\"PostToolUseFailure\"") && said.contains("xt own --deep docs/guide"), "{said}");
+
+    // Cargo outside `xt build`: said once per session, not for `xt build` itself.
+    let built = |command: &str, session: &str| {
+        let mut b = fine.clone();
+        b["tool_input"]["command"] = json!(command);
+        b["session_id"] = json!(session);
+        hook(&lab, "post-tool-use", b)
+    };
+    assert!(built("cargo test --release", "s1").contains("xt build -- cargo"));
+    assert!(built("cargo test --release", "s1").is_empty(), "once per session");
+    assert!(built("xt build -- cargo test --release", "s2").is_empty());
+    assert!(built("cargo fmt", "s2").is_empty());
+}
+
+#[test]
+fn hooks_refuse_what_harms_other_wires_and_say_what_to_do_instead() {
+    use serde_json::json;
+    let lab = Lab::new("guards");
+    lab.ok(&lab.repo, &["init"]);
+    let wire = lab.wire("alpha");
+    let other = lab.wire("beta");
+    fs::create_dir_all(wire.join("target")).unwrap();
+    let cwd = wire.to_str().unwrap();
+    let shell = |command: &str| json!({ "tool_name": "PowerShell", "cwd": cwd, "tool_input": { "command": command } });
+    let reason = |said: String| -> String {
+        let out: serde_json::Value = serde_json::from_str(said.trim()).unwrap_or_else(|_| panic!("not refused: {said}"));
+        assert_eq!(out["hookSpecificOutput"]["permissionDecision"], "deny", "{out}");
+        out["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap().to_string()
+    };
+
+    assert!(reason(hook(&lab, "pre-tool-use", shell("git stash push -m wip"))).contains("xt checkpoint"));
+    assert!(hook(&lab, "pre-tool-use", shell("git stash list")).is_empty());
+    assert!(hook(&lab, "pre-tool-use", shell("git commit -m \"drop the git stash advice\"")).is_empty());
+
+    assert!(reason(hook(&lab, "pre-tool-use", shell("xt gc --landed"))).contains("`$env:XT_OWNER=1; xt gc"));
+    assert!(hook(&lab, "pre-tool-use", shell("$env:XT_OWNER=1; xt gc --landed")).is_empty(), "the owner asked");
+    assert!(hook(&lab, "pre-tool-use", shell("xt status")).is_empty());
+
+    // Every wire says what it is for: when it is made, and before it lands.
+    assert!(reason(hook(&lab, "pre-tool-use", shell("xt wire new gamma"))).contains("xt wire new gamma --description"));
+    assert!(hook(&lab, "pre-tool-use", shell("xt wire new gamma --description \"eight words or more about it\"")).is_empty());
+    assert!(reason(hook(&lab, "pre-tool-use", shell("xt plug"))).contains("xt wire describe"));
+    lab.ok(&wire, &["wire", "describe", "Keep the hook tests honest about what each guard refuses and allows"]);
+    assert!(hook(&lab, "pre-tool-use", shell("xt plug")).is_empty(), "described now");
+
+    for removal in [
+        format!("rm -rf {}", other.display()),
+        format!("git worktree remove --force {}", other.display()),
+        "Remove-Item -Recurse -Force ../beta".to_string(),
+    ] {
+        assert!(reason(hook(&lab, "pre-tool-use", shell(&removal))).contains("xt wire drop beta"), "{removal}");
+    }
+    let holder = json!({ "tool_name": "Bash", "cwd": lab.repo, "tool_input": { "command": "rm -rf .claude/worktrees" } });
+    assert!(reason(hook(&lab, "pre-tool-use", holder)).contains("xt wire drop"), "a folder holding wires");
+    assert!(hook(&lab, "pre-tool-use", shell("rm -rf target")).is_empty(), "a folder inside the wire is not the wire");
+
+    // An edit aimed at the main folder from a session in a wire goes to the wire instead.
+    let edit = |cwd: &Path, file: PathBuf| json!({ "tool_name": "Edit", "cwd": cwd, "tool_input": { "file_path": file } });
+    let said = reason(hook(&lab, "pre-tool-use", edit(&wire, lab.repo.join("src").join("lib.txt"))));
+    assert!(said.contains(&wire.join("src").join("lib.txt").display().to_string()), "{said}");
+    assert!(hook(&lab, "pre-tool-use", edit(&wire, wire.join("src").join("lib.txt"))).is_empty());
+    assert!(hook(&lab, "pre-tool-use", edit(&wire, other.join("src").join("lib.txt"))).is_empty(), "another wire is not main");
+    assert!(hook(&lab, "pre-tool-use", edit(&lab.repo, lab.repo.join("README.md"))).is_empty(), "a session in main is left alone");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_process_of_another_live_session_is_not_stopped() {
+    use serde_json::json;
+    let lab = Lab::new("stops");
+    lab.ok(&lab.repo, &["init"]);
+    let wire = lab.wire("alpha");
+    // Started by this test, which still runs: not an orphan.
+    let mut other = Command::new("ping")
+        .args(["-n", "60", "127.0.0.1"])
+        .env("XT_SESSION", "other-session")
+        .env("CLAUDE_CODE_SESSION_ID", "other-session")
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = other.id();
+    let shell = |tool: &str, command: &str, session: &str| {
+        hook(&lab, "pre-tool-use", json!({ "tool_name": tool, "cwd": wire, "session_id": session, "tool_input": { "command": command } }))
+    };
+    let refused = [
+        shell("PowerShell", &format!("Stop-Process -Id {pid} -Force"), "mine"),
+        shell("Bash", &format!("taskkill //F //PID {pid}"), "mine"),
+        shell("PowerShell", &format!("taskkill /F /PID {pid}"), "mine"),
+        shell("PowerShell", "taskkill /IM PING.EXE /F", "mine"),
+    ];
+    let allowed = [
+        shell("PowerShell", &format!("Stop-Process -Id {pid}"), "other-session"),
+        shell("PowerShell", &format!("$env:XT_OWNER=1; Stop-Process -Id {pid}"), "mine"),
+        shell("PowerShell", "Stop-Process -Name notepad", "mine"),
+    ];
+    let _ = other.kill();
+    let _ = other.wait();
+    for said in refused {
+        assert!(said.contains("\"deny\"") && said.contains("other-session"), "{said}");
+    }
+    for said in allowed {
+        assert!(said.is_empty(), "{said}");
+    }
 }
 
 #[cfg(windows)]
@@ -2317,8 +2542,12 @@ fn a_tail_left_by_an_agent_that_ended_is_named_and_stopped() {
     let msys = format!("/{}", log.display().to_string().replacen(':', "", 1).replace('\\', "/"));
     // `start` takes its first quoted argument as a window title, and a path
     // with a space (C:\Program Files) is quoted: give it an empty title.
+    // Not of a session either: run from Claude Code, it would inherit that
+    // live session, and a process of a live session is never an orphan's.
     let started = Command::new("cmd")
         .args(["/C", "start", "", "/B", tail.to_str().unwrap(), "-f", &msys])
+        .env_remove("CLAUDE_CODE_SESSION_ID")
+        .env_remove("XT_SESSION")
         .current_dir(&lab.root)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -2339,11 +2568,42 @@ fn a_tail_left_by_an_agent_that_ended_is_named_and_stopped() {
 /// Run `xt` with extra environment variables; returns its output.
 fn xt_with(cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_xt"));
-    cmd.current_dir(cwd).args(args).env_remove("XT_MODEL").env_remove("XT_SESSION").env_remove("XT_TRANSCRIPT");
+    cmd.current_dir(cwd).args(args);
+    for k in ["XT_MODEL", "XT_SESSION", "XT_TRANSCRIPT", "CLAUDE_CODE_SESSION_ID"] {
+        cmd.env_remove(k);
+    }
     for (k, v) in env {
         cmd.env(k, v);
     }
     cmd.output().unwrap()
+}
+
+/// Run `xt` commands one after another as another agent would: from a
+/// process of their own (this test program, started again), not from the
+/// one running the test. Returns everything they printed.
+fn as_another_agent(cwd: &Path, commands: &[&[&str]]) -> String {
+    let lines: Vec<String> = commands.iter().map(|c| c.join("\u{1f}")).collect();
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["relay_commands_for_another_agent", "--exact", "--nocapture", "--test-threads=1"])
+        .env("XT_TEST_RELAY", lines.join("\n"))
+        .env("XT_TEST_RELAY_CWD", cwd)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    text(&out)
+}
+
+/// Not a test: the other agent of [`as_another_agent`]. Does nothing unless
+/// it was started for that.
+#[test]
+fn relay_commands_for_another_agent() {
+    let (Ok(commands), Ok(cwd)) = (std::env::var("XT_TEST_RELAY"), std::env::var("XT_TEST_RELAY_CWD")) else { return };
+    for line in commands.lines() {
+        let args: Vec<&str> = line.split('\u{1f}').collect();
+        let out = xt_with(Path::new(&cwd), &args, &[]);
+        println!("{}", text(&out));
+        assert!(out.status.success(), "xt {args:?}: {}", text(&out));
+    }
 }
 
 #[test]
@@ -2382,7 +2642,7 @@ fn wires_say_what_they_are_for_and_every_writer_says_who_it_is() {
     let note = lab.ok(&lab.repo, &["note", "show", "glossary"]);
     assert!(note.contains(" UTC by beta") && note.contains("*model m-2 · session s-2 · transcript T-2*"), "{note}");
     let kept = xt_with(&beta, &["whoami", "--model", "m-3", "--session", "s-3", "--transcript", "T-3"], &[]);
-    assert!(text(&kept).contains("Kept for session s-3"), "{}", text(&kept));
+    assert!(text(&kept).contains("Kept for session s-3") && text(&kept).contains("for wire beta"), "{}", text(&kept));
     let added = xt_with(&beta, &["task", "add", "Time the cold build"], &[("XT_SESSION", "s-3")]);
     assert!(added.status.success() && !text(&added).contains("not given"), "{}", text(&added));
     let shown = lab.ok(&lab.repo, &["task", "show", "t1"]);
@@ -2396,10 +2656,27 @@ fn wires_say_what_they_are_for_and_every_writer_says_who_it_is() {
     // A session that says who it is is not taken for the wire's last one.
     let other = xt_with(&beta, &["task", "update", "t1", "--progress", "15"], &[("XT_SESSION", "s-9")]);
     assert!(text(&other).contains("not given"), "{}", text(&other));
-    // The main folder is shared, so nothing is taken from a wire there.
-    let nobody = xt_with(&lab.repo, &["task", "update", "t1", "--progress", "20"], &[]);
-    assert!(text(&nobody).contains("not given"), "{}", text(&nobody));
+    // The agent that said who it is is known in the main folder too.
+    let same = xt_with(&lab.repo, &["task", "update", "t1", "--progress", "17"], &[]);
+    // (Its output lists the task's log, which has a line from s-9.)
+    assert!(same.status.success() && !String::from_utf8_lossy(&same.stderr).contains("not given"), "{}", text(&same));
+    assert!(lab.ok(&lab.repo, &["task", "show", "t1"]).contains("main [model m-3 · session s-3 · transcript T-3]: 17%"));
+    // The main folder is shared, so another agent there takes nothing from a
+    // wire. It is told in full once, then in one line.
+    let nobody = as_another_agent(
+        &lab.repo,
+        &[&["task", "update", "t1", "--progress", "20"], &["task", "update", "t1", "--progress", "21"]],
+    );
+    assert_eq!(nobody.matches("Say who you are once").count(), 1, "{nobody}");
+    assert!(nobody.contains("recorded with model, session, transcript not given (`xt whoami`"), "{nobody}");
     assert!(lab.ok(&lab.repo, &["task", "show", "t1"]).contains("main [model not given · session not given]: 20%"));
+    // A model alone is kept for the agent that gave it, wherever it works.
+    let alone = as_another_agent(
+        &lab.repo,
+        &[&["whoami", "--model", "m-4"], &["task", "update", "t1", "--progress", "22"]],
+    );
+    assert!(alone.contains("Kept for the program running your commands"), "{alone}");
+    assert!(lab.ok(&lab.repo, &["task", "show", "t1"]).contains("main [model m-4 · session not given]: 22%"));
 
     // The page has the wires, with what they are for and who made them.
     let page = fs::read_to_string(lab.ok(&lab.repo, &["web"]).trim()).unwrap();

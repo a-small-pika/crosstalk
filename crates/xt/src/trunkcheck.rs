@@ -56,7 +56,7 @@ fn remember(repo: &Repo, run: &Run) {
     let Ok(line) = serde_json::to_string(run) else { return };
     lines.push(line);
     let from = lines.len().saturating_sub(KEPT);
-    let _ = fs::write(file(repo), lines[from..].join("\n") + "\n");
+    let _ = crate::repo::atomic_write(file(repo), (lines[from..].join("\n") + "\n").as_bytes());
 }
 
 /// Where the trunk checks run.
@@ -89,7 +89,7 @@ pub fn prepare(repo: &Repo, at: &Path, commit: &str) -> Result<()> {
         let _ = fs::remove_dir_all(at);
     }
     // Every folder a real copy: nothing links into a base that may go.
-    crate::wire::materialize(repo, at, commit, None, true, false).context("making the trunk-check folder")?;
+    crate::wire::materialize(repo, at, commit, None, true, false, true).context("making the trunk-check folder")?;
     Ok(())
 }
 
@@ -116,12 +116,16 @@ pub fn run(repo: &Repo, if_due: bool) -> Result<std::result::Result<Run, String>
             .ok()
             .map(|out| out.split('\0').filter(|f| !f.is_empty()).map(String::from).collect())
     });
+    let prev_failed: Vec<String> = last
+        .as_ref()
+        .map(|l| l.checks.iter().filter(|c| !c.passed).map(|c| c.command.clone()).collect())
+        .unwrap_or_default();
     let (wanted, skipped): (Vec<Check>, Vec<Check>) = repo
         .cfg
         .trunk_checks
         .iter()
         .cloned()
-        .partition(|c| changed.as_ref().map(|files| c.applies(files)).unwrap_or(true));
+        .partition(|c| prev_failed.contains(&c.run) || changed.as_ref().map(|files| c.applies(files)).unwrap_or(true));
     let at = folder(repo);
     prepare(repo, &at, &trunk)?;
     let logs = repo.state.join("logs");
@@ -133,13 +137,18 @@ pub fn run(repo: &Repo, if_due: bool) -> Result<std::result::Result<Run, String>
         n => n,
     });
     let mut ran = Vec::new();
+    let _slot = if !wanted.is_empty() {
+        Some(slots::acquire_slot(repo, "trunk", &format!("trunk checks ({})", wanted.len()))?)
+    } else {
+        None
+    };
     for (i, check) in wanted.iter().enumerate() {
         let log = logs.join(format!("trunk-check-{id}-{i}.log"));
         let out = fs::File::create(&log)?;
         turn.say(&format!("check {} of {}: {}", i + 1, wanted.len(), check.run));
-        let _slot = slots::acquire_slot(repo, "trunk", &format!("trunk check: {}", check.run))?;
         let mut cmd = slots::shell(&check.run);
         crate::cache::apply(&mut cmd, &env);
+        cmd.env("XT_KEEP_INCREMENTAL", "1");
         let mut child = cmd
             .current_dir(&at)
             .stdin(Stdio::null())
@@ -163,9 +172,12 @@ pub fn run(repo: &Repo, if_due: bool) -> Result<std::result::Result<Run, String>
             }
             std::thread::sleep(Duration::from_millis(250));
         };
+        let seconds = began.elapsed().as_secs();
+        let slot_job = slots::Job::new("trunk", &format!("trunk check: {}", check.run));
+        slots::remember(repo, &slot_job, seconds, if passed { 0 } else { 1 });
         ran.push(CheckRun {
             command: check.run.clone(),
-            seconds: began.elapsed().as_secs(),
+            seconds,
             passed,
             log,
             runs: 1,
@@ -173,6 +185,7 @@ pub fn run(repo: &Repo, if_due: bool) -> Result<std::result::Result<Run, String>
             own: false,
         });
     }
+    crate::housekeep::trim_target(&at.join("target"), Some(crate::housekeep::DORMANT));
     let result = Run {
         when_unix: now_unix(),
         passed: ran.iter().all(|c| c.passed),
@@ -217,8 +230,16 @@ pub fn start_if_due(repo: &Repo) -> bool {
     if every == 0 || repo.cfg.trunk_checks.is_empty() {
         return false;
     }
-    let since = records(repo).pop().map(|r| r.when_unix).unwrap_or(0);
-    let landed = checks::records(repo).iter().filter(|r| r.state == "landed" && r.when_unix >= since).count();
+    let last = records(repo).pop();
+    let landings: Vec<checks::Record> =
+        checks::records(repo).into_iter().filter(|r| r.state == "landed").collect();
+    let landed = match &last {
+        None => landings.len(),
+        Some(l) => match landings.iter().rposition(|r| r.commit == l.commit) {
+            Some(pos) => landings.len() - pos - 1,
+            None => landings.iter().filter(|r| r.when_unix > l.when_unix).count(),
+        },
+    };
     if landed < every {
         return false;
     }

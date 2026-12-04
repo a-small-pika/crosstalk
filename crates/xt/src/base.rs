@@ -2,11 +2,11 @@
 //! that line endings, LFS and filters are right, together with the Git index
 //! that describes it. Every new wire is cloned from a base.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use crate::fsclone::{self, Cloner};
 use crate::git::git_env;
@@ -18,42 +18,6 @@ pub struct Base {
     pub index: PathBuf,
     /// True when this call had to build the base.
     pub built: bool,
-}
-
-struct Lock(PathBuf);
-
-impl Lock {
-    fn take(path: PathBuf) -> Result<Lock> {
-        let start = SystemTime::now();
-        loop {
-            match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(_) => return Ok(Lock(path)),
-                Err(_) => {
-                    // A lock older than 30 minutes belongs to a process that died.
-                    let stale = fs::metadata(&path)
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|t| t.elapsed().ok())
-                        .map(|age| age > Duration::from_secs(1800))
-                        .unwrap_or(false);
-                    if stale {
-                        let _ = fs::remove_file(&path);
-                        continue;
-                    }
-                    if start.elapsed().unwrap_or_default() > Duration::from_secs(900) {
-                        bail!("another xt process has held {} for 15 minutes", path.display());
-                    }
-                    std::thread::sleep(Duration::from_millis(200));
-                }
-            }
-        }
-    }
-}
-
-impl Drop for Lock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
 }
 
 fn base_root(repo: &Repo) -> PathBuf {
@@ -82,7 +46,7 @@ fn existing(repo: &Repo) -> Vec<(String, PathBuf, SystemTime)> {
             }
         }
     }
-    out.sort_by(|a, b| b.2.cmp(&a.2));
+    out.sort_by_key(|e| std::cmp::Reverse(e.2));
     out
 }
 
@@ -112,7 +76,7 @@ pub fn ensure(repo: &Repo, commit: &str) -> Result<Base> {
     fs::create_dir_all(base_root(repo))?;
     let staging_root = repo.cfg.xt_dir.join("staging");
     fs::create_dir_all(&staging_root)?;
-    let _lock = Lock::take(repo.cfg.xt_dir.join("base.lock"))?;
+    let _lock = crate::slots::acquire_quiet(repo, "base")?;
     if is_complete(&dir) {
         relock(&dir);
         return Ok(found(false));
@@ -120,15 +84,18 @@ pub fn ensure(repo: &Repo, commit: &str) -> Result<Base> {
 
     let staging = staging_root.join(format!("b-{short}-{}", std::process::id()));
     if staging.exists() {
+        unprotect(&staging.join("tree"));
         fs::remove_dir_all(&staging)?;
     }
     if let Err(e) = build(repo, commit, &staging, &dir) {
         // Leave no half-written base behind.
+        unprotect(&staging.join("tree"));
         let _ = fs::remove_dir_all(&staging);
         return Err(e);
     }
-    protect(&dir.join("tree"));
-    prune_locked(repo, commit, std::time::Duration::ZERO);
+    // Leave recently-built bases alone for a while, in case a concurrent
+    // unlocked `choose` or `ensure` is still cloning one.
+    prune_locked(repo, commit, std::time::Duration::from_secs(600));
     Ok(found(true))
 }
 
@@ -218,7 +185,7 @@ pub fn prune(repo: &Repo, keep: &str, min_age: std::time::Duration) -> Result<us
     if !base_root(repo).is_dir() {
         return Ok(0);
     }
-    let _lock = Lock::take(repo.cfg.xt_dir.join("base.lock"))?;
+    let _lock = crate::slots::acquire_quiet(repo, "base")?;
     Ok(prune_locked(repo, keep, min_age))
 }
 
@@ -252,7 +219,7 @@ fn build(repo: &Repo, commit: &str, staging: &Path, dir: &Path) -> Result<()> {
     }
     // A base derived from one written without Git LFS keeps its pointer
     // files for good, so each new base fills in what it can.
-    let pointers = crate::wire::lfs_pointers(&tree);
+    let pointers = crate::wire::lfs_pointers_in(repo, &tree, &index);
     if !pointers.is_empty() && crate::wire::lfs_installed() {
         for chunk in pointers.chunks(200) {
             let mut args = vec!["lfs", "checkout", "--"];
@@ -260,6 +227,9 @@ fn build(repo: &Repo, commit: &str, staging: &Path, dir: &Path) -> Result<()> {
             let _ = tree_git(repo, &tree, &index, &args);
         }
     }
+    // Protect before publishing so no concurrent wire can clone or link an
+    // unprotected base.
+    protect(&tree);
     fs::write(staging.join("ok"), commit)?;
     fs::rename(staging, dir).context("moving the finished base into place")?;
     Ok(())

@@ -161,7 +161,12 @@ fn seed_cargo(new_home: &Path) -> Result<()> {
     }
     // Several commands may start at once, from several repositories.
     let lock_path = new_home.join(".xt-seeding.lock");
-    let lock = fs::File::create(&lock_path).with_context(|| format!("cannot create {}", lock_path.display()))?;
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| format!("cannot open {}", lock_path.display()))?;
     lock.lock().context("waiting for another copy of Cargo's downloads")?;
     if new_home.join(SEEDED).is_file() {
         return Ok(());

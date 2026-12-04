@@ -56,7 +56,7 @@ fn compiler_identity(repo: &Repo, dir: &Path) -> Result<Vec<u8>> {
     if !rustc.status.success() {
         bail!("rustc -vV failed in {}", dir.display());
     }
-    let _ = fs::write(&cache, &rustc.stdout);
+    let _ = crate::repo::atomic_write(&cache, &rustc.stdout);
     Ok(rustc.stdout)
 }
 
