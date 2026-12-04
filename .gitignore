@@ -1,0 +1,11 @@
+target/
+__pycache__/
+*.log
+*.vhdx
+*.vhd
+
+# Rust leftovers: rustfmt backups, MSVC debug symbols, compiler crash reports, cargo-mutants output.
+**/*.rs.bk
+*.pdb
+rustc-ice-*.txt
+**/mutants.out*/

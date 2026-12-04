@@ -1,0 +1,783 @@
+//! The plug queue: merge a wire onto trunk in a scratch worktree, run the
+//! configured checks on that exact result, and move trunk only if they pass.
+//! One plug runs at a time; others wait on an operating-system lock.
+
+use anyhow::{bail, Context, Result};
+use serde::Serialize;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, Instant, SystemTime};
+
+use crate::cargo;
+use crate::checks::{self, Check, CheckRun, Record};
+use crate::git::{git, git_ok};
+use crate::repo::{now_unix, Repo, TRUNK_REF};
+use crate::slots;
+use crate::wire;
+
+#[derive(Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
+pub enum Outcome {
+    /// Trunk now contains the wire's work.
+    Landed {
+        commit: String,
+        main_followed: bool,
+        main_note: String,
+        checks_run: usize,
+        checks: Vec<CheckRun>,
+        /// Checks left out because the merge changes nothing they cover.
+        skipped: Vec<String>,
+        /// Changed files that no check limited to paths covers: only checks
+        /// that run on every change were run on them. Empty when the
+        /// repository has no limited checks.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        uncovered: Vec<String>,
+        /// Files kept with the landing as evidence (`--evidence`).
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        evidence: Vec<PathBuf>,
+        /// What was done about saved build output, in words.
+        build_output: String,
+        /// Whether the plugged wire was brought up to the commit that landed.
+        wire_followed: bool,
+        wire_note: String,
+        /// What became of the wire: removed, to be removed once nothing uses
+        /// it, or kept.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        wire_after: Option<crate::landed::After>,
+        /// A trunk check (`xt check`) was started in the background.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        trunk_check_started: bool,
+        ms: u64,
+    },
+    /// Trunk already had everything.
+    UpToDate,
+    /// The merge needs a human or agent decision. Run `xt sync` in the wire.
+    Conflict { files: Vec<String> },
+    /// A check failed; trunk was not touched.
+    Failed {
+        check: String,
+        log: PathBuf,
+        tail: String,
+        /// The check stopped because the wires' volume was full, and making
+        /// room did not get it through: the work itself may well be fine.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        volume_full: bool,
+    },
+}
+
+/// The branch the main folder has checked out, or `None` when it is on a
+/// bare commit. Read from its `HEAD` file; Git is asked only if that fails.
+fn main_branch(repo: &Repo) -> Option<String> {
+    match fs::read_to_string(repo.common.join("HEAD")) {
+        Ok(text) => text.trim().strip_prefix("ref:").map(|r| r.trim().trim_start_matches("refs/heads/").to_string()),
+        Err(_) => git(&repo.main, ["symbolic-ref", "--short", "-q", "HEAD"]).ok().filter(|b| !b.is_empty()),
+    }
+}
+
+/// The branch trunk stands for. A configuration from before this was
+/// recorded gets it now, from the branch the main folder is on.
+pub fn trunk_branch(repo: &Repo) -> Result<String> {
+    if !repo.cfg.trunk_branch.is_empty() {
+        return Ok(repo.cfg.trunk_branch.clone());
+    }
+    let branch = main_branch(repo).context(
+        "no trunk branch is recorded and the main folder is not on a branch. \
+         Run `xt init --trunk-branch <name>` with the branch plugs should land on.",
+    )?;
+    let mut cfg = repo.cfg.clone();
+    cfg.trunk_branch = branch.clone();
+    fs::write(repo.state.join("config.json"), serde_json::to_vec_pretty(&cfg)?).context("recording the trunk branch")?;
+    eprintln!("crosstalk: recorded `{branch}` as the trunk branch (`xt init --trunk-branch <name>` changes it)");
+    Ok(branch)
+}
+
+/// Where a plug starts from.
+struct Start {
+    branch: String,
+    /// What the trunk ref holds now; empty before the first plug.
+    trunk: String,
+    /// The commit the wire is merged onto: trunk, or the tip of the trunk
+    /// branch when commits were made on it directly.
+    onto: String,
+    /// How many such direct commits `onto` adds to trunk.
+    direct: u64,
+}
+
+/// Work out what the wire is merged onto. Nothing is moved here: commits
+/// made directly on the trunk branch are merged and checked with the wire,
+/// and reach trunk only if that passes. The main folder's own checkout plays
+/// no part, so a feature branch checked out there is never mistaken for
+/// trunk.
+fn start(repo: &Repo) -> Result<Start> {
+    let branch = trunk_branch(repo)?;
+    let tip = crate::git::ref_commit(&repo.main, &format!("refs/heads/{branch}"))
+        .with_context(|| format!("the trunk branch `{branch}` does not exist. `xt init --trunk-branch <name>` sets another."))?;
+    let Some(trunk) = crate::git::ref_commit(&repo.main, TRUNK_REF) else {
+        return Ok(Start { branch, trunk: String::new(), onto: tip, direct: 0 });
+    };
+    if trunk == tip || git_ok(&repo.main, ["merge-base", "--is-ancestor", &tip, &trunk]) {
+        // The branch is level with trunk, or behind it.
+        return Ok(Start { branch, onto: trunk.clone(), trunk, direct: 0 });
+    }
+    if git_ok(&repo.main, ["merge-base", "--is-ancestor", &trunk, &tip]) {
+        let direct = git(&repo.main, ["rev-list", "--count", &format!("{trunk}..{tip}")])
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(1);
+        return Ok(Start { branch, trunk, onto: tip, direct });
+    }
+    bail!(
+        "branch `{branch}` and trunk have diverged. With `{branch}` checked out, run `git merge {TRUNK_REF}`, \
+         then plug again."
+    )
+}
+
+/// Bring the trunk branch up to trunk, when that cannot overwrite anything.
+/// Returns whether the main folder's files now match trunk, and a note.
+fn follow_main(repo: &Repo, branch: &str, trunk: &str, behind: &str) -> (bool, String) {
+    let on = main_branch(repo);
+    if on.as_deref() != Some(branch) {
+        // The main folder has something else checked out: its files are not
+        // trunk's to change. The branch itself can still be moved.
+        let where_it_is = match &on {
+            Some(b) => format!("the main folder is on branch `{b}`, so its files were left alone"),
+            None => "the main folder is not on a branch, so its files were left alone".to_string(),
+        };
+        let full = format!("refs/heads/{branch}");
+        let Some(tip) = crate::git::ref_commit(&repo.main, &full) else {
+            return (false, format!("{where_it_is}; branch `{branch}` is missing"));
+        };
+        if tip == trunk {
+            return (false, format!("{where_it_is}; branch `{branch}` is level with trunk"));
+        }
+        let checked_out = crate::git::worktrees(&repo.main)
+            .unwrap_or_default()
+            .iter()
+            .any(|w| w.branch.as_deref().is_some_and(|b| b == branch || b == full));
+        if checked_out {
+            return (false, format!("{where_it_is}; branch `{branch}` is checked out in another worktree and was not moved"));
+        }
+        if !git_ok(&repo.main, ["merge-base", "--is-ancestor", &tip, trunk]) {
+            return (false, format!("{where_it_is}; branch `{branch}` has commits trunk lacks and was not moved"));
+        }
+        return match git(&repo.main, ["update-ref", "-m", "xt plug", &full, trunk, &tip]) {
+            Ok(_) => (false, format!("{where_it_is}; branch `{branch}` was moved to trunk")),
+            Err(_) => (false, format!("{where_it_is}; branch `{branch}` could not be moved")),
+        };
+    }
+    // On the trunk branch, the folder's commit is that branch's tip.
+    let Some(head) = crate::git::ref_commit(&repo.main, &format!("refs/heads/{branch}")) else {
+        return (false, "could not read the main folder".into());
+    };
+    if head == trunk {
+        return (true, "already level".into());
+    }
+    if head != behind && !git_ok(&repo.main, ["merge-base", "--is-ancestor", &head, trunk]) {
+        return (false, "the main folder has commits trunk lacks".into());
+    }
+    // Git overwrites ignored files without asking, so look first.
+    let added = git(&repo.main, ["diff", "--name-only", "--diff-filter=A", &head, trunk]).unwrap_or_default();
+    let blocked: Vec<&str> = added
+        .lines()
+        .filter(|f| !f.is_empty() && repo.main.join(f).exists())
+        .filter(|f| !git_ok(&repo.main, ["ls-files", "--error-unmatch", "--", f]))
+        .take(5)
+        .collect();
+    if !blocked.is_empty() {
+        return (false, format!("untracked files are in the way: {}", blocked.join(", ")));
+    }
+    // Git's own fast-forward: a local change to a file that has to change
+    // stops it with nothing written.
+    match wire::move_to(repo, &repo.main, trunk) {
+        Ok(()) => {
+            wire::after_merge(repo, &repo.main);
+            (true, "fast-forwarded".into())
+        }
+        Err(e) => (false, format!("left as it is: {}", e.to_string().lines().last().unwrap_or(""))),
+    }
+}
+
+/// Below this much room the gate is not started.
+const FLOOR: u64 = 2 << 30;
+
+fn tail_of(path: &Path, lines: usize) -> String {
+    let text = fs::read_to_string(path).unwrap_or_default();
+    let all: Vec<&str> = text.lines().collect();
+    all[all.len().saturating_sub(lines)..].join("\n")
+}
+
+/// Which checks a merge calls for, and what they leave uncovered.
+struct Coverage {
+    run: Vec<Check>,
+    skipped: Vec<String>,
+    uncovered: Vec<String>,
+}
+
+/// How a plug is asked to run, beyond the repository's settings.
+#[derive(Default, Clone)]
+pub struct PlugOptions {
+    pub keep_wire: bool,
+    /// Checks for this plug only, beside the repository's and the wire's.
+    pub checks: Vec<String>,
+    /// How many times to run a failed check again, to tell a flaky one.
+    pub retries: u32,
+    /// Files to keep with the landing.
+    pub evidence: Vec<PathBuf>,
+}
+
+/// What one plug is doing, for the steps that share it.
+struct Job<'a> {
+    repo: &'a Repo,
+    /// The wire's folder.
+    root: &'a Path,
+    /// The plug queue, which this plug holds.
+    queue: &'a slots::Named,
+    /// The wire's name.
+    name: &'a str,
+    /// The wire's commit.
+    head: &'a str,
+    from: &'a Start,
+    message: String,
+    /// Names this plug's logs.
+    id: String,
+    started: Instant,
+    /// Checks the wire asked for itself, run with the repository's.
+    own_checks: Vec<Check>,
+    /// How many times to run a failed check again, to tell a flaky one.
+    retries: u32,
+    /// Files to keep with the landing as evidence of what was verified.
+    evidence: Vec<PathBuf>,
+}
+
+impl Job<'_> {
+    /// The checks the merge `merged` calls for, the ones it does not, and
+    /// the changed files no limited check covers. The wire's own checks
+    /// (`xt plug --check`, `xt wire check add`) run with the repository's.
+    fn checks_for(&self, merged: &str) -> Coverage {
+        let all: Vec<Check> = self.repo.cfg.checks.iter().cloned().chain(self.own_checks.iter().cloned()).collect();
+        if all.iter().all(|c| c.paths.is_empty()) {
+            return Coverage { run: all, skipped: Vec::new(), uncovered: Vec::new() };
+        }
+        // Against trunk as it stands, so that commits made directly on the
+        // trunk branch count as part of what is being checked.
+        let since = if self.from.trunk.is_empty() { &self.from.onto } else { &self.from.trunk };
+        let changed: Vec<String> = match git(&self.repo.main, ["diff", "--name-only", "--no-renames", "-z", since, merged]) {
+            Ok(out) => out.split('\0').filter(|f| !f.is_empty()).map(String::from).collect(),
+            // Not knowing what changed, every check runs.
+            Err(_) => return Coverage { run: all, skipped: Vec::new(), uncovered: Vec::new() },
+        };
+        let (run, skip): (Vec<Check>, Vec<Check>) = all.iter().cloned().partition(|c| c.applies(&changed));
+        let uncovered = checks::uncovered(&run, &changed);
+        Coverage { run, skipped: skip.iter().map(Check::describe).collect(), uncovered }
+    }
+
+    fn record(&self, state: &str, commit: &str, checks: &[CheckRun], cov: &Coverage, build_output: &str) {
+        let skipped = &cov.skipped;
+        checks::remember(
+            self.repo,
+            &Record {
+                when_unix: now_unix(),
+                wire: self.name.to_string(),
+                state: state.to_string(),
+                commit: commit.to_string(),
+                onto: self.from.onto.clone(),
+                checks: checks.to_vec(),
+                skipped: skipped.to_vec(),
+                uncovered: cov.uncovered.clone(),
+                build_output: build_output.to_string(),
+                ms: self.started.elapsed().as_millis() as u64,
+                description: self
+                    .repo
+                    .records()
+                    .into_iter()
+                    .find(|r| r.name == self.name)
+                    .map(|r| r.about())
+                    .unwrap_or_default(),
+                author: Some(crate::ident::Author::here(Some(self.repo), self.name)),
+            },
+        );
+    }
+
+    /// Move trunk to `commit`, then bring the trunk branch and the main
+    /// folder along. Trunk moves here and nowhere else: only after every
+    /// check has passed, and only if nobody moved it since the merge was made.
+    fn land(&self, commit: &str, checks: Vec<CheckRun>, cov: Coverage, build_output: String) -> Result<Outcome> {
+        let (repo, from) = (self.repo, self.from);
+        let zero = "0".repeat(40);
+        let expected = if from.trunk.is_empty() { &zero } else { &from.trunk };
+        git(&repo.main, ["update-ref", "-m", &self.message, TRUNK_REF, commit, expected])
+            .context("trunk moved while this plug was being checked")?;
+        self.record("landed", commit, &checks, &cov, &build_output);
+        // Evidence is kept with the landing; a file that cannot be kept never
+        // fails a plug that passed.
+        let evidence = match self.evidence.is_empty() {
+            true => Vec::new(),
+            false => crate::evidence::add(repo, commit, &self.evidence).unwrap_or_else(|e| {
+                eprintln!("crosstalk: the evidence could not be kept: {e:#}");
+                Vec::new()
+            }),
+        };
+        // `commit` was made on top of `onto`, so a folder at `onto` is behind it.
+        let (main_followed, main_note) = follow_main(repo, &from.branch, commit, &from.onto);
+        let (wire_followed, wire_note) = follow_wire(repo, self.root, self.head, commit);
+        // Tasks this wire is working on get a line saying so, which is what
+        // tells a later reader that "doing" may mean "landed".
+        crate::tasks::note_landing(repo, self.name, commit);
+        Ok(Outcome::Landed {
+            commit: commit.to_string(),
+            main_followed,
+            main_note,
+            checks_run: checks.len(),
+            checks,
+            skipped: cov.skipped,
+            uncovered: cov.uncovered,
+            evidence,
+            build_output,
+            wire_followed,
+            wire_note,
+            wire_after: None,
+            trunk_check_started: false,
+            ms: self.started.elapsed().as_millis() as u64,
+        })
+    }
+}
+
+/// Bring the plugged wire up to the commit that landed. That commit is the
+/// wire's own merged with trunk, so the wire only moves forward, and without
+/// this it would stand one merge behind trunk after every plug. Left alone
+/// when the wire has moved on while its checks ran.
+fn follow_wire(repo: &Repo, root: &Path, head: &str, commit: &str) -> (bool, String) {
+    match git(root, ["rev-parse", "HEAD"]) {
+        Ok(now) if now == head => {}
+        _ => return (false, "it has new commits since the plug began".into()),
+    }
+    // Folders that trunk's side of the merge writes to become real first.
+    if let Err(e) = wire::own_for(root, commit) {
+        return (false, format!("{e:#}").lines().last().unwrap_or("").to_string());
+    }
+    match wire::move_to(repo, root, commit) {
+        Ok(()) => {
+            wire::after_merge(repo, root);
+            (true, "level with trunk".into())
+        }
+        Err(e) => (false, e.to_string().lines().last().unwrap_or("").to_string()),
+    }
+}
+
+/// Plug the wire at `root` into trunk. Once it has landed, and the queue is
+/// free for the next plug, the wire is removed unless `keep_wire` is set or
+/// the repository keeps landed wires; a wire that is in use is removed as
+/// soon as nothing uses it.
+pub fn plug(repo: &Repo, root: &Path, name: &str, options: &PlugOptions) -> Result<Outcome> {
+    let keep_wire = options.keep_wire;
+    for file in &options.evidence {
+        if !file.is_file() {
+            bail!("the evidence file {} does not exist. Nothing was plugged.", file.display());
+        }
+    }
+    let mut outcome = plug_in_queue(repo, root, name, options)?;
+    if let Outcome::Landed { commit, wire_after, trunk_check_started, .. } = &mut outcome {
+        // Other wires that were waiting to be removed may be free now.
+        crate::landed::sweep(repo);
+        *wire_after = Some(crate::landed::after_landing(repo, root, name, commit, keep_wire));
+        *trunk_check_started = crate::trunkcheck::start_if_due(repo);
+        let _ = crate::web::write(repo);
+    }
+    Ok(outcome)
+}
+
+fn plug_in_queue(repo: &Repo, root: &Path, name: &str, options: &PlugOptions) -> Result<Outcome> {
+    let started = Instant::now();
+    if !wire::status(root, &[])?.is_empty() {
+        bail!("this wire has uncommitted changes. Commit them, then plug again.");
+    }
+    let head = git(root, ["rev-parse", "HEAD"])?;
+
+    // One plug at a time, across every agent.
+    let queue = slots::acquire_named(repo, "plug-queue", name, "merging")?;
+    // Holding the queue means no lane is in use: any that exist are debris.
+    crate::gc::stale_lanes(repo);
+    let from = start(repo)?;
+    let job = Job {
+        repo,
+        root,
+        queue: &queue,
+        name,
+        head: &head,
+        from: &from,
+        message: format!("Plug wire {name}"),
+        id: format!("{}-{}", now_unix(), std::process::id()),
+        started,
+        own_checks: repo
+            .records()
+            .into_iter()
+            .find(|r| r.name == name)
+            .map(|r| r.checks)
+            .unwrap_or_default()
+            .iter()
+            .chain(options.checks.iter())
+            .map(|c| Check::always(c))
+            .collect(),
+        retries: options.retries,
+        evidence: options.evidence.clone(),
+    };
+    // Two questions for Git, asked at the same time: is there anything to
+    // plug, and does it merge.
+    let (nothing_new, merged) = std::thread::scope(|s| {
+        let ancestor = s.spawn(|| head == from.onto || git_ok(&repo.main, ["merge-base", "--is-ancestor", &head, &from.onto]));
+        let merged = wire::merge_in_store(&repo.main, &from.onto, &head);
+        (ancestor.join().unwrap_or(false), merged)
+    });
+    if nothing_new {
+        return Ok(Outcome::UpToDate);
+    }
+    if let wire::Merged::Conflict(files) = merged {
+        return Ok(Outcome::Conflict { files });
+    }
+    // The merge is in the object store already; it only has to become a commit.
+    let commit = match &merged {
+        wire::Merged::Clean(tree) => Some(
+            git(&repo.main, ["commit-tree", tree, "-p", &from.onto, "-p", &head, "-m", &job.message])
+                .context("recording the merge")?,
+        ),
+        _ => None,
+    };
+    if let Some(commit) = &commit {
+        let cov = job.checks_for(commit);
+        if cov.run.is_empty() {
+            // Nothing to run, so nothing needs a working tree.
+            return job.land(commit, Vec::new(), cov, String::new());
+        }
+    }
+
+    // Checks build, and a build that fills the volume fails half-way: give
+    // back room that builds took for speed first, and say so plainly when
+    // even that is not enough.
+    if let Some(room) = crate::housekeep::make_room(repo, None) {
+        eprintln!("crosstalk: {}", room.describe());
+        if room.free_after < FLOOR {
+            bail!(
+                "the wires' volume has only {} free, too little to build the checks in, and nothing more could be removed \
+                 by itself. Nothing was run and trunk was not changed: the work in this wire is not at fault. \
+                 Free room (`xt status` and `xt du` show what holds it), then plug again.",
+                crate::repo::human(room.free_after)
+            );
+        }
+    }
+
+    // The lane always sits at the same path, so that build output saved from
+    // it stays valid for the next one. Files written from here on are the
+    // lane's own, which is how their times are told from the base's.
+    let before = SystemTime::now();
+    let lane = cargo::lane_path(repo);
+    let made = wire::materialize(repo, &lane, &from.onto, None, false, false).context("preparing the gate lane")?;
+    let outcome = in_lane(&job, &lane, commit.as_deref(), &made, before);
+    wire::dematerialize(repo, &lane);
+    // A failure may not be the wire's: say what else was in the merge.
+    match outcome {
+        Ok(Outcome::Failed { check, log, tail, volume_full }) if from.direct > 0 && !volume_full => Ok(Outcome::Failed {
+            check,
+            log,
+            volume_full,
+            tail: format!(
+                "{tail}\nNote: the merge that was checked also holds {} commit(s) made directly on branch `{}`, \
+                 which trunk does not have yet. If they are what fails, fix them on that branch.",
+                from.direct, from.branch
+            ),
+        }),
+        other => other,
+    }
+}
+
+/// What was done about saved build output, in words for the record.
+fn build_output_note(restored: &cargo::Restored, settled: &cargo::Settled) -> String {
+    let age = checks::ago(now_unix().saturating_sub(restored.saved_unix));
+    let from = match &restored.built_from {
+        Some(commit) => format!(", built from {}", &commit[..commit.len().min(10)]),
+        None => String::new(),
+    };
+    if !restored.built_here {
+        return format!(
+            "saved {age} ago{from} in another folder, so {} workspace crate(s) were marked for rebuild",
+            restored.reset
+        );
+    }
+    if settled.reset > 0 {
+        return format!(
+            "saved {age} ago{from}; it could not be compared with this merge, so {} workspace crate(s) were marked for rebuild",
+            settled.reset
+        );
+    }
+    format!(
+        "saved {age} ago{from}; {} unchanged file(s) kept their build time, {} changed file(s) were marked new; \
+         {} folder(s) the lane made were given an old time, {} that gained or lost a file a new one",
+        settled.kept, settled.touched, settled.folders, settled.folders_changed
+    )
+}
+
+fn in_lane(job: &Job, lane: &Path, commit: Option<&str>, made: &wire::Materialized, before: SystemTime) -> Result<Outcome> {
+    let (repo, head) = (job.repo, job.head);
+    wire::own_for(lane, head)?;
+    let merged = match commit {
+        // The merge commit exists: bring the lane's files to it. The lane was
+        // made at `onto` a moment ago, so only what the merge changed is
+        // written. The checks then run on the very commit that will land.
+        Some(commit) => {
+            wire::move_to(repo, lane, commit).context("bringing the gate lane to the merged commit")?;
+            commit.to_string()
+        }
+        // An older Git: merge in the lane itself.
+        None => {
+            if git(lane, ["merge", "--no-ff", "--no-edit", "-m", &job.message, head]).is_err() {
+                let files: Vec<String> = git(lane, ["diff", "--name-only", "--diff-filter=U"])
+                    .unwrap_or_default()
+                    .lines()
+                    .map(String::from)
+                    .collect();
+                let _ = git(lane, ["merge", "--abort"]);
+                if files.is_empty() {
+                    bail!("the merge onto trunk failed for a reason other than a conflict");
+                }
+                return Ok(Outcome::Conflict { files });
+            }
+            git(lane, ["rev-parse", "HEAD"])?
+        }
+    };
+    let cov = job.checks_for(&merged);
+    if cov.run.is_empty() {
+        return job.land(&merged, Vec::new(), cov, String::new());
+    }
+    let run = cov.run.clone();
+    // Checks often write beside their inputs: the folders the repository
+    // names are real in the lane as they are in a wire.
+    wire::own_listed(repo, lane);
+    // The lane's files are all in place: now their times can be put right.
+    let build_output = match &made.cargo {
+        Some(restored) => {
+            let settled = cargo::settle_times(repo, lane, restored, &merged, before);
+            build_output_note(restored, &settled)
+        }
+        None => String::new(),
+    };
+
+    let logs = repo.state.join("logs");
+    fs::create_dir_all(&logs)?;
+    let mut ran: Vec<CheckRun> = Vec::new();
+    let env = crate::cache::prepare(repo);
+    for (i, check) in run.iter().enumerate() {
+        // For whoever waits behind this plug.
+        job.queue.say(&format!("check {} of {}: {}", i + 1, run.len(), check.run));
+        let mut log = logs.join(format!("plug-{}-{i}.log", job.id));
+        let (mut passed, mut note, mut seconds) = run_check(job, check, lane, &env, &log)?;
+        let own = job.own_checks.contains(check);
+        let mut volume_full = !passed && crate::housekeep::log_says_disk_full(&log);
+        if volume_full {
+            // Not the work's fault: give back room builds took for speed,
+            // and run the check once more if that made a difference.
+            let before = crate::fsclone::volume_info(lane).map(|v| v.free).unwrap_or(0);
+            let mut freed = crate::housekeep::trim_target(&lane.join("target"), Some(crate::housekeep::DORMANT));
+            if let Some(room) = crate::housekeep::make_room(repo, None) {
+                freed.add(room.freed);
+            }
+            let after = crate::fsclone::volume_info(lane).map(|v| v.free).unwrap_or(0);
+            if after > before.saturating_add(1 << 30) {
+                eprintln!(
+                    "crosstalk: `{}` stopped because the wires' volume was full ({} free); {}; running it again with {} free",
+                    check.run,
+                    crate::repo::human(before),
+                    freed.describe(),
+                    crate::repo::human(after)
+                );
+                log = logs.join(format!("plug-{}-{i}-again.log", job.id));
+                (passed, note, seconds) = run_check(job, check, lane, &env, &log)?;
+                volume_full = !passed && crate::housekeep::log_says_disk_full(&log);
+            }
+        }
+        // A failure that is not the disk's: run it again if asked, to tell a
+        // flaky check from a failing one. It lands only if every run passed.
+        let (mut runs, mut failures) = (1u32, u32::from(!passed));
+        if !passed && !volume_full && note.is_empty() {
+            for again in 1..=job.retries {
+                job.queue.say(&format!("check {} of {}, run {} of {}: {}", i + 1, run.len(), again + 1, job.retries + 1, check.run));
+                let again_log = logs.join(format!("plug-{}-{i}-retry{again}.log", job.id));
+                let (ok, _, _) = run_check(job, check, lane, &env, &again_log)?;
+                runs += 1;
+                if !ok {
+                    failures += 1;
+                }
+            }
+        }
+        ran.push(CheckRun { command: check.run.clone(), seconds, passed, log: log.clone(), runs, failures, own });
+        if !passed {
+            job.record(if volume_full { "volume_full" } else { "failed" }, &merged, &ran, &cov, &build_output);
+            let history = checks::history_line(repo, &check.run);
+            let flaky = match (runs > 1, failures < runs) {
+                (true, true) => format!(
+                    "\nFlaky: it failed {failures} of {runs} runs on the same merged result, so it does not land: a failure \
+                     that comes and goes is still a failure (a race, an order dependence, a timing).{history}"
+                ),
+                (true, false) => format!("\nIt failed all {runs} runs on the same merged result.{history}"),
+                _ => history,
+            };
+            return Ok(Outcome::Failed { check: check.run.clone(), tail: tail_of(&log, 25) + &note + &flaky, log, volume_full });
+        }
+    }
+    // What this plug's builds left that no build will read again goes before
+    // the output is saved, and so does not reach the saved copy.
+    crate::housekeep::trim_target(&lane.join("target"), Some(crate::housekeep::DORMANT));
+
+    // A lane that passed its checks is the only source of fully valid build
+    // output. Saved before trunk moves, so the next wire made from the new
+    // trunk finds it.
+    if lane.join("target").is_dir()
+        && cargo::save(repo, lane, Some(cargo::LaneSource { commit: &merged, base: &made.base_commit })).is_ok()
+    {
+        // Every change to the lockfile leaves an output behind.
+        for old in crate::gc::old_goldens(repo) {
+            let _ = fs::remove_dir_all(old);
+        }
+    }
+    job.land(&merged, ran, cov, build_output)
+}
+
+/// Run one check in the lane, in a build slot, with its output in `log`.
+/// Returns whether it passed, a note when it was stopped, and its seconds.
+fn run_check(job: &Job, check: &Check, lane: &Path, env: &[(&'static str, PathBuf)], log: &Path) -> Result<(bool, String, u64)> {
+    let repo = job.repo;
+    let file = fs::File::create(log)?;
+    // Checks are heavy builds: they wait for a build slot like any other.
+    let _slot = slots::acquire_slot(repo, job.name, &format!("plug check: {}", check.run))?;
+    let mut cmd = slots::shell(&check.run);
+    crate::cache::apply(&mut cmd, env);
+    // The lane keeps its incremental state from plug to plug (see `rustcache`).
+    cmd.env("XT_KEEP_INCREMENTAL", "1");
+    let mut child = cmd
+        .current_dir(lane)
+        .stdin(Stdio::null())
+        .stdout(file.try_clone()?)
+        .stderr(file)
+        .spawn()
+        .with_context(|| format!("could not run check `{}`", check.run))?;
+    let limit = Duration::from_secs(match repo.cfg.check_timeout_secs {
+        0 => 1800,
+        n => n,
+    });
+    let began = Instant::now();
+    let mut note = String::new();
+    let passed = loop {
+        if let Some(status) = child.try_wait()? {
+            break status.success();
+        }
+        if began.elapsed() > limit {
+            slots::kill_tree(child.id());
+            let _ = child.wait();
+            note = format!("\nStopped: the check ran longer than {} seconds.", limit.as_secs());
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    };
+    Ok((passed, note, began.elapsed().as_secs()))
+}
+
+/// Plain-language summary of an outcome, for people and for agents.
+pub fn describe(outcome: &Outcome) -> String {
+    match outcome {
+        Outcome::Landed {
+            commit,
+            main_followed,
+            main_note,
+            checks,
+            skipped,
+            uncovered,
+            evidence,
+            wire_followed,
+            wire_note,
+            wire_after,
+            trunk_check_started,
+            ms,
+            ..
+        } => {
+            // Say exactly what was run: a landing proves that much and no more.
+            let left_out = match skipped.is_empty() {
+                true => String::new(),
+                false => format!(" Not run, because the merge changes nothing they cover: {}.", skipped.join("; ")),
+            };
+            let checked = match (checks.is_empty(), skipped.is_empty()) {
+                (true, true) => "No checks are configured, so nothing was run on the merged result: this only says the merge was clean.".to_string(),
+                (true, false) => format!(
+                    "No check covers what this merge changes, so nothing was run on the merged result: this only says the merge was clean.{left_out}"
+                ),
+                (false, _) => format!(
+                    "Passed on the merged result: {}.{left_out} Nothing else was tested.",
+                    checks
+                        .iter()
+                        .map(|c| format!("`{}` ({} s{})", c.command, c.seconds, if c.own { ", this wire's own check" } else { "" }))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                ),
+            };
+            // What the checks that ran did not reach: files only checks that
+            // run on every change (often a format or type check) looked at.
+            let checked = match (uncovered.is_empty(), checks.iter().any(|c| !c.own)) {
+                (true, _) | (false, false) => checked,
+                (false, true) => format!(
+                    "{checked} No check limited to paths covers {}: only the checks that run on every change looked at {}.",
+                    checks::name_some(uncovered, 6),
+                    if uncovered.len() == 1 { "it" } else { "them" }
+                ),
+            };
+            let checked = match evidence.is_empty() {
+                true => checked,
+                false => format!(
+                    "{checked} Kept with the landing as evidence: {}.",
+                    evidence.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
+                ),
+            };
+            let mut wire = match (wire_after, wire_followed) {
+                (Some(after @ crate::landed::After::Removed { .. }), _) => after.describe(),
+                (after, true) => {
+                    let mut text = "This wire is level with trunk.".to_string();
+                    if let Some(after) = after {
+                        text.push(' ');
+                        text.push_str(&after.describe());
+                    }
+                    text
+                }
+                (after, false) => {
+                    let mut text = format!("This wire was not moved up to trunk ({wire_note}); `xt sync` does that.");
+                    if let Some(after) = after {
+                        text.push(' ');
+                        text.push_str(&after.describe());
+                    }
+                    text
+                }
+            };
+            if *trunk_check_started {
+                wire.push_str(" The trunk checks are due and were started in the background; `xt status` shows how they end.");
+            }
+            format!(
+                "Landed on trunk as {} in {ms} ms. {checked} Main folder: {}. {wire}",
+                &commit[..commit.len().min(10)],
+                if *main_followed { main_note.clone() } else { format!("not updated ({main_note})") }
+            )
+        }
+        Outcome::UpToDate => "Nothing to plug: trunk already contains this wire's commits.".into(),
+        Outcome::Conflict { files } => format!(
+            "Conflict with trunk in: {}. Run `xt sync` in the wire, resolve, commit, and plug again.",
+            files.join(", ")
+        ),
+        Outcome::Failed { check, log, tail, volume_full: true } => format!(
+            "Not landed: the wires' volume filled up while `{check}` ran, and removing build data that builds can make \
+             again did not free enough. No check failed, so the work in this wire is not at fault: do not debug the check. \
+             Trunk was not changed. Plug again once there is room (the repository's owner frees it). Full log: {}\n\
+             --- last lines ---\n{tail}",
+            log.display()
+        ),
+        Outcome::Failed { check, log, tail, .. } => format!(
+            "Check failed: `{check}`. Trunk was not changed. Full log: {}\n--- last lines ---\n{tail}",
+            log.display()
+        ),
+    }
+}

@@ -1,0 +1,1231 @@
+# Crosstalk guide
+
+Everything Crosstalk does, in detail. The [README](../README.md) has the short
+version and a quickstart.
+
+## Contents
+
+1. [Step by step](#step-by-step)
+2. [Features](#features)
+3. [Command reference](#command-reference)
+4. [Where things live](#where-things-live)
+5. [Limits](#limits)
+6. [Removing Crosstalk from a repository](#removing-crosstalk-from-a-repository)
+
+## Step by step
+
+### 1. Install `xt`
+
+Download `xt.exe` from the latest release and put it in a folder on your `PATH`, such
+as `%USERPROFILE%\.local\bin`. Or build it from a clone with a recent stable Rust:
+
+```powershell
+cargo build --release
+```
+
+```powershell
+Copy-Item target\release\xt.exe $HOME\.local\bin\xt.exe
+```
+
+`xt --version` checks it is found. To upgrade, replace the file, then run
+`xt agents install` again in each repository (see step 4).
+
+### 2. Create the shared volume (Windows, once per machine)
+
+```powershell
+xt volume create --file C:\Crosstalk-volume\crosstalk.vhdx --size-gb 100 --letter X
+```
+
+`xt` asks Windows for administrator rights (approve the prompt), then creates one new
+virtual disk file and formats only that as a ReFS Dev Drive. It refuses if the file or
+the drive letter already exists, and touches no existing disk. Add `--dry-run` to see
+the exact steps first, and `--fixed` to reserve the whole size at once instead of
+growing as used.
+
+### 3. Set up the repository (once per repository)
+
+In the repository's main folder:
+
+```powershell
+xt init --wires-root X:\myrepo\w --xt-dir X:\myrepo\xt --link-auto --volume-file C:\Crosstalk-volume\crosstalk.vhdx --check "cargo test"
+```
+
+| Option | Meaning |
+|---|---|
+| `--wires-root`, `--xt-dir` | Where wires and Crosstalk's own folders go. Put both on the Dev Drive. Left out, wires go in `.claude/worktrees` and the rest beside the repository |
+| `--link-auto` | Picks a kind for each top-level folder from its size and Git history (see [Folder kinds](#folder-kinds)) |
+| `--volume-file` | The virtual disk file. `xt` re-attaches it when it is missing, as after a reboot |
+| `--check` | A command every plug must pass. Repeat it for more. Giving it again replaces the list |
+| `--check-when "<paths>" "<command>"` | A check that runs only when a plug changes files under the paths, which are separated by commas. Repeat it for more. See [The plug queue](#the-plug-queue) |
+| `--own "<path>"` | A path programs write to inside a linked folder, made real in every new wire. Repeat it for more; `none` clears the list. See [Making files editable](#making-files-editable-xt-own) |
+| `--check-timeout` | Seconds one check may run before it is stopped. Default 1800 |
+| `--build-slots` | How many heavy builds may run at once. Default: one per 16 CPU cores |
+| `--trunk-branch` | The branch plugs land on. Default: the branch the main folder is on when you first run `xt init` |
+| `--drop-after-plug on\|off` | Remove each wire once it has landed (default for new repositories), or keep it. See [The plug queue](#the-plug-queue) |
+| `--trunk-check "<command>"` | A slower check run against trunk itself by `xt check`, such as a release build. `--trunk-check-every <n>` runs them after every n landings. See [Trunk checks](#trunk-checks) |
+| `--rust-cache on\|off` | Compile Rust through a cache shared by every wire. On by default where the volume shares blocks. See [The shared compile cache](#the-shared-compile-cache) |
+| `--warm-builds on\|off` | Run `xt build -- cargo ...` from a wire in its build slot's own folder, which stays warm. On by default where the volume shares blocks. See [Warm builds](#warm-builds) |
+| `--incremental off\|on\|default`, `--sccache on\|off` | How wires build. See [Build sharing for Cargo](#build-sharing-for-cargo) |
+| `--keep-goldens <n>`, `--kept-days <n>`, `--min-free-gb <n>` | Saved build outputs kept per kind (default 1), days kept files stay (default 14), and the free space below which `xt status` warns and builds give back room from build data |
+
+Running `xt init` again changes only the options you give. `xt doctor` then tells you
+whether wires share disk space, and why not if they do not.
+
+### 4. Connect your agents (once per repository)
+
+```powershell
+xt agents install
+```
+
+This writes Claude Code hooks to `.claude/settings.local.json`. `xt agents print` shows
+them without writing anything. Options:
+
+- `--shared` writes to `.claude/settings.json`, which you can commit for a team.
+- `--mcp` also adds an MCP server to `.mcp.json`, for agents whose shell is sandboxed.
+- `--antigravity` also adds an Antigravity plugin, `.agents/plugins/crosstalk/`, that
+  starts the same MCP server there. Antigravity reads `AGENTS.md`, so add
+  `--instructions` too. Once the plugin exists, every later install updates it.
+- `--instructions` also adds a section to `AGENTS.md`, for agents without hooks. Once
+  that section exists, every later `xt agents install` brings it up to date and leaves
+  the rest of the file alone. `xt doctor` says when it is out of date, and
+  `xt agents instructions` prints the current text.
+
+You do not have to commit `AGENTS.md`, `.mcp.json` or the Antigravity plugin for wires
+to have them. When the main folder holds one and Git does not track it, every new wire
+gets a copy,
+and `xt agents install` brings the copies in existing wires up to date. So that a copy
+never shows up as uncommitted work, the file's name is added to the repository's
+`.git/info/exclude`, which also hides it from `git status` in the main folder. To
+commit one later, use `git add -f`; a tracked file is left to Git.
+
+After upgrading `xt`, run `xt agents install` again and restart running agent sessions,
+so that hooks, instructions and MCP tools all match the new version.
+
+### 5. Work
+
+With Claude Code, start a session in a worktree:
+
+```powershell
+claude -w fix-login
+```
+
+Claude Code asks Crosstalk for the worktree, gets a wire, and is told the rules at
+session start. Asking Claude to "work in a worktree", and subagents that use worktree
+isolation, go the same way.
+
+With any other agent, or by hand:
+
+```powershell
+xt wire new fix-login --description "Fix the login form so a wrong password shows an error instead of a blank page"
+```
+
+It prints the folder to work in. Commit there as usual. The description, 8 to 32
+words, says what the wire is for; a wire made without one (as Claude Code's are)
+gets one later with `xt wire describe "<description>"` from inside it.
+
+### 6. Land the work
+
+Inside the wire, after committing:
+
+```powershell
+xt plug
+```
+
+| Result | What happened | What to do |
+|---|---|---|
+| Landed | Merged onto trunk, checks passed, main folder updated. The wire is removed, or, while a session is still in it, removed as soon as nothing uses it | Start the next piece of work in a new wire. `xt plug --keep-wire` keeps this one |
+| Conflict (exit code 2) | The merge needs a decision; trunk is untouched | `xt sync`, resolve, commit, `xt plug` |
+| Check failed (exit code 3) | A check failed or ran too long; trunk is untouched | Fix, commit, `xt plug`. The log path is printed |
+
+### 7. Keep an eye on it, and clean up
+
+```powershell
+xt status
+```
+
+```powershell
+xt gc --landed
+```
+
+`xt status` lists the wires, marks the ones that have landed, and names what holds a
+wire that is in use. `xt gc --landed` removes wires whose work is on trunk, plus
+anything a crashed process left behind.
+
+## Features
+
+### Wires
+
+A wire is a real Git worktree on its own branch (`wire/<name>`), so Git, editors and
+Claude Code treat it normally. It is made from a **base**: a write-protected copy of
+trunk's files that Git itself wrote once, so line endings and Git LFS content are
+right. `xt wire new <name> --from <branch>` starts from another commit.
+
+A wire is for one piece of work, and says what that is: `--description` with 8 to 32
+words at `xt wire new`, or `xt wire describe "<description>"` later. A description
+outside that length is refused. A wire made without one is recorded as not
+described, and the session note asks its agent for one. `xt wire list` and the
+[page of notes and tasks](#a-page-of-notes-tasks-and-wires) show them.
+
+Files Git ignores that every wire needs but that may not be committed (licensed
+assets, local settings) can come from the main folder into each new wire: the keep
+list in reverse.
+
+```powershell
+xt init --seed "assets/licensed/**" --seed "local.cfg"
+```
+
+A linked folder on the way is made the wire's own first, so the base is never
+written; the files are clones where the volume allows. `xt wire new` says how many
+came, and `--seed none` clears the list.
+
+Where the repository uses Git LFS, each new base fills in the contents of its LFS
+pointer files when Git LFS is installed, and a new wire fills in any it still has.
+Pointer files that are left (Git LFS missing, or contents not fetched) are named by
+`xt wire new` and `xt doctor`, with what to run.
+
+### Who wrote it
+
+Every wire, note entry, task change and plug is signed with the wire it came from
+and the agent behind it: its model, its conversation's session id and where that
+conversation's transcript is, so that a reader can go back to the conversation.
+
+- Give them once per session:
+  `xt whoami --model <model-id> --session <session-id> --transcript <transcript-path>`.
+  They are kept for that session id, so later commands need only the session id.
+  Told in a wire, they are also kept for that wire: a later command there given no
+  session at all is signed with them, so a tool with no hooks, whose every command
+  starts afresh, says who it is once per wire. The main folder, which many agents
+  share, has no such fallback, and a session that gives its own id is never taken for
+  the wire's last one. Removing the wire forgets it.
+- Or give `--model`, `--session` and `--transcript` to any command, or set
+  `XT_MODEL`, `XT_SESSION` and `XT_TRANSCRIPT`.
+- Claude Code's session-start hook sets `XT_SESSION` and `XT_TRANSCRIPT` for the
+  session's shell, and `XT_MODEL` when Claude Code names the model.
+- MCP tools that write take `model`, `session` and `transcript`; the client's own
+  name stands in for a model nobody gave.
+- What is missing is recorded as `not given`, and the command says how to give it.
+  `xt whoami` shows what would be recorded.
+
+### Folder kinds
+
+Creating one entry per file is what makes a worktree slow, so a wire does not hold
+everything itself. `xt init --link-auto` picks a kind per top-level folder:
+
+| Kind | Chosen when | Behaviour |
+|---|---|---|
+| **Folder link** | Over 5,000 files | One link to the base. Fastest. Claude Code's Edit, Glob and `ls` do not look inside until `xt own` |
+| **Real** | At least 10% of the last 400 commits touch it | Writable clones |
+| **Hard links** | Everything else | Ordinary paths every tool reads and searches. A file becomes writable through `xt own`, or with no step when Claude edits it |
+
+Files at the top level are always real, because tools rewrite lockfiles in place. To
+choose yourself: `--link <folder>` (repeatable), `--link-all`, `--hardlink`,
+`--real <folder>` (repeatable).
+
+### Shared disk space
+
+On a ReFS Dev Drive, files a wire does hold share disk blocks with the base until
+they change. Hard links and folder links cost no data at all. Files under 4 KB are
+copied, because sharing them costs more than it saves.
+
+### Making files editable: `xt own`
+
+`xt own <path>` turns a protected path into a private, writable one. `--deep` does a
+whole folder. `xt own --for <ref>` prepares everything a merge or checkout of `<ref>`
+would write. A refused edit, "Permission denied" or "Access is denied" inside a wire
+means `xt own` is needed.
+
+Claude Code's Edit and Write tools do this by themselves. A program does not: a test
+that writes its output beside its input in a linked folder is refused, and its error
+does not say why. For paths like that, tell Crosstalk once:
+
+```powershell
+xt init --own "projects/*/.cache"
+```
+
+Every new wire, and the scratch worktree a plug runs its checks in, then has those
+paths as real folders. `*` stands for every folder at that place, so the line above
+makes each project's folder real and leaves what is inside it linked. End a path with
+`/**` to make everything below it real too. `xt init` and `xt doctor` point out
+linked folders that programs write into: they look in the main folder for files that
+Git ignores inside them.
+
+### The plug queue
+
+`xt plug` merges the wire onto trunk in a scratch worktree, runs every check there,
+and moves trunk only if all pass. One plug runs at a time; others wait, and are told
+which wire is plugging and which check it is on. `xt status` shows a running plug
+too. Each check has a time limit. A plug that passes its checks also saves its build
+output for new wires.
+
+When a plug lands, the wire itself is brought up to the commit that landed, so it is
+level with trunk and has what other agents landed in the meantime. A wire that got
+new commits while its checks ran is left as it is; `xt sync` brings it up.
+
+Then, once the queue is free for the next plug, the wire is removed, because a wire
+is for one piece of work and a landed one only holds build output:
+
+- Nothing uses it: it is removed at once, with the keep list applied and its branch
+  deleted.
+- A session or another process is still in it: it is marked, its build output is
+  trimmed (see [Build sharing for Cargo](#build-sharing-for-cargo)), and a process of
+  its own removes it as soon as nothing uses it. If that process does not survive (a
+  reboot), `xt wire new`, `xt gc` and the next plug do it.
+- It gets new commits or edits first: the mark is dropped and it stays.
+- `xt plug --keep-wire` keeps it. `xt init --drop-after-plug off` keeps every one;
+  that is how repositories set up before 0.4 behave until it is turned on.
+
+Trunk stands for one branch, recorded when Crosstalk is set up (`xt doctor` shows it,
+`xt init --trunk-branch <name>` changes it). What the main folder has checked out
+plays no part:
+
+- **The main folder is on the trunk branch:** when a plug lands, the folder is
+  fast-forwarded if that cannot overwrite anything of yours.
+- **The main folder is on another branch, or on none:** its files and that branch are
+  left alone. The trunk branch itself is moved to trunk, and the result says so.
+- **Commits made directly on the trunk branch** are not trusted either. They are
+  merged with the wire and checked with it; trunk moves only if the checks pass. If
+  they fail, the result says how many such commits were in the merge.
+
+A set-up made before the trunk branch was recorded records it at its next plug, from
+the branch the main folder is on at that moment.
+
+A landing names the checks that were run on the merged result and how long each took,
+and says that nothing else was tested. With no checks configured it says so: the
+landing then only shows that the merge was clean. A green plug is exactly as strong as
+the checks you configured.
+
+A thorough check is slow, and most plugs cannot affect what it tests. Limit it to the
+paths it covers, and it runs only when a plug changes a file under one of them:
+
+```powershell
+xt init --check "cargo fmt --check" --check-when "crates/**,Cargo.lock" "cargo test --workspace"
+```
+
+A path names a file, or a folder with everything in it. `*` stands for part of a
+name and `**` for any number of folders. What counts is every file the merge changes
+on trunk. The landing names the checks it left out, and says so plainly when no
+check covered the change. When some checks are limited to paths, it also names the
+changed files that none of them covered: only the checks that run on every change
+(often a format or type check) looked at those. `--check` and `--check-when` together
+make up the list: giving either replaces it, so repeat the checks you want to keep.
+
+A change can need a check the repository does not run, such as a soak test or a
+benchmark. Add it for one plug, or for every plug of the wire:
+
+```powershell
+xt plug --check "cargo test -p game --test soak"
+```
+
+```powershell
+xt wire checks --add "cargo test -p game --test soak"
+```
+
+Both run beside the repository's checks on the merged result, and the landing names
+them as the wire's own. `xt wire checks` lists them, and `--remove <command>` or
+`--remove all` takes them away.
+
+A failed check can be run again on the same merged result to tell a flaky check from
+a failing one: `xt plug --retries 2`. A check that failed once still fails the plug,
+and the result says whether it failed every run or only some. Every failure also says
+how often that check has failed in earlier plugs and in which wires: one that fails
+for several wires is likely failing on trunk too. `xt doctor` lists each check that
+has failed.
+
+What was verified outside the checks (a long run's log, timings before and after,
+picture diffs) can be kept with the landing as evidence:
+
+```powershell
+xt plug --evidence soak.log --evidence timings.csv
+```
+
+```powershell
+xt evidence add review.png --landing <wire or commit>
+```
+
+The files are copied into Crosstalk's state, one folder per landed commit, so they
+outlive the wire (200 MB each at most). `xt status`, `xt evidence list [--all]` and
+the notes page point to them.
+
+Each plug that reaches its checks is put on record: the commit that was checked,
+each check with its time, whether it passed and where its log is, the checks left
+out, the wire's description and who plugged it. `xt status` shows the last one, `xt status --json` carries it as
+`last_plug`, and `xt doctor` shows when each configured check last ran and for how
+long. `xt doctor` also says when there are no checks, when the last landing ran none,
+and when all of them together took under ten seconds.
+
+### Trunk checks
+
+A plug proves what its checks test. A check heavy enough to build what ships, such as
+a release build, would hold up every plug, and breaks that only it sees reach trunk
+unnoticed. Trunk checks run against trunk itself instead:
+
+```powershell
+xt init --trunk-check "cargo build --release -p game" --trunk-check-every 10
+```
+
+- `xt check` runs them now; `--if-due` runs them only when trunk has moved since the
+  last run, for a scheduled task. With `--trunk-check-every <n>`, a plug starts them
+  in the background after every n landings.
+- They run in a worktree of their own in Crosstalk's folder, kept between runs and
+  brought up to trunk each time, so their build output stays warm. Each check waits
+  for a build slot and may run for `--trunk-check-timeout` seconds (default 7200).
+- Each run is recorded. `xt status` shows the last; `xt doctor` shows each check's
+  last run and warns when there are none, when the last failed, or when it is older
+  than `--trunk-check-max-age` hours (default 24). Each run adds an entry to the
+  note `trunk-checks`, so every agent hears of a failure.
+- They change nothing on trunk: a failure says trunk does not build what ships, and
+  is for someone to fix in a wire.
+
+### Staying up to date: `xt sync`
+
+Merges the latest trunk into the wire. Used after a conflict, or to pick up other
+agents' landed work.
+
+### Stacking a wire on unlanded work
+
+A wire does not have to start from trunk:
+
+```powershell
+xt wire new render-ui --from render-core
+```
+
+`--from` takes another wire's name, a branch or a commit. `xt status` shows what a
+wire was started from. When the wire it was stacked on moves on, bring that in with
+
+```powershell
+xt sync --from render-core
+```
+
+which merges that wire's latest commits the way `xt sync` merges trunk, including
+making linked paths writable first. Land the stack bottom-up: plug the lower wire,
+then the one stacked on it.
+
+### Shared notes
+
+Markdown notes that live outside every wire, with full Git history. Agents use them
+to hand findings to each other, and each session is told which topics exist.
+
+```powershell
+xt note add build-tips "cargo test needs --offline here"
+```
+
+`xt note list`, `xt note show <topic>` and `xt note search <words>` read them. Any
+number of agents can write at once: writers take turns, and no entry is lost.
+
+An entry that names files or folders of the repository by path records the trunk
+commit it was written against and the paths it mentions. `xt note show` (and the MCP
+`note_search` with a topic) adds `Possibly stale: trunk has changed ... since this
+was written` after each entry whose paths trunk has changed since.
+
+### Search across everything
+
+`xt search <words>` looks in one go through trunk, every other worktree's changes and
+the shared notes and tasks. It finds declared names (functions, types, modules,
+Markdown headings), file paths, and words in files, and shows the matching lines.
+
+It is built for the query: a search starts no other program and answers in tens of
+milliseconds on a repository of 60,000 files.
+
+```powershell
+xt search texture atlas
+```
+
+```powershell
+xt search decode --what symbols --in wires
+```
+
+- **Where:** `--in all` (default), `trunk`, `wires`, `notes`, or one wire's name.
+- **What:** `--what all` (default), `symbols`, `files` (paths) or `text`. Declared
+  names come first, since a definition is usually what was wanted.
+- **Exact text:** text with punctuation in it, such as `xt search "foo::bar("`, is
+  looked for exactly as typed. `--exact` does the same for any text. Capital letters
+  in it make the case matter.
+- **Fragments of words:** when no whole word matches, every indexed file is read for
+  the text as typed, on every core, so `Nothing found` means what it says. This is
+  the slower path, at a tenth to a fifth of a second.
+- **Joined words** work in either spelling: `load_atlas` and `LoadAtlas` both find
+  `load_texture_atlas`-style names word by word.
+- **Other agents' unfinished work** is included once it has been checkpointed, which
+  happens automatically after Claude's edits.
+- **Linked folders** are searched too, which an agent's own search tools cannot do.
+
+The index is a file in the repository's `.git/crosstalk` folder. It is keyed by Git's
+content IDs, so a file shared by many wires is indexed once. It holds a full-text
+index of words, the declared names, the paths, and a compressed copy of each text
+file, from which the lines shown are read. Whether it is current is decided from the
+dates of Git's own ref files, without asking Git; when something has changed, only
+content it has never seen is read. `xt index` does that on its own and shows what the
+index holds; `xt index --rebuild` starts it afresh. Content that no place holds any
+more is dropped once enough has piled up.
+Declared names come from a simple line-based reader for Rust, JavaScript and
+TypeScript, Python, Go, GML, C-family type declarations and Markdown; it can miss
+unusual layouts.
+
+Not everything is indexed. Binary files and Git LFS files are left out. So are text
+files over 512 KB that do not read like something written by hand (encoded data,
+minified bundles), and any text file over 8 MB; large source files are indexed in
+full. When such files exist in the places searched, every result ends with a line
+saying how many were not searched, so "Nothing found" is never mistaken for "does not
+exist". `xt index` shows the totals and `xt index --skipped` lists those files.
+
+### Tasks
+
+A task is a note with a status, an owner and a progress figure. Tasks are optional,
+need no set-up, are shared by every wire, and are found by search.
+
+```powershell
+xt task add "Port the atlas loader" --note "from the old engine"
+```
+
+```powershell
+xt task claim t1
+```
+
+```powershell
+xt task update t1 --progress 40 --note "parser done"
+```
+
+```powershell
+xt task done t1
+```
+
+- `xt task list` prints the open tasks; `--all` includes finished ones.
+- `xt task show <id>` prints one task with its log of updates.
+- Status is one of `todo`, `doing`, `blocked`, `landed`, `done`. Claiming a task, or
+  setting it to `doing`, makes the current wire its owner.
+- Each task keeps when it was made and last changed, who made it, and who wrote each
+  line of its log (see [Who wrote it](#who-wrote-it)).
+- `xt task import <plan.md>` files a written plan's pieces as tasks: the rows of its
+  tables (from the column headed task, title, package, item, step or what) and the
+  unchecked items of its checklists. Rows whose status says done, and titles a task
+  already has, are left out. `--dry-run` lists them first. When no task is open,
+  `xt status` suggests this.
+- Each session is told its own wire's tasks, the ones that look abandoned, and how
+  many others are open, so an agent can pick one up and report on it.
+- When a wire lands, each task it is working on moves to `landed`, with a log line
+  naming the commit. Whether that finished it is for its owner or a coordinator to
+  say: `xt task done <id>`, or `xt task claim <id>` to carry on. A task its owner had
+  already put at 100% is closed at once.
+- The tasks of other wires whose commits the landing holds move with it: lanes merged
+  into an integration wire land when that wire plugs, and their log line names it.
+- A task stays `doing` when the session that claimed it ends. `xt task list` marks a
+  task `[its wire landed 3 h ago and has no commits since]`, `[its wire landed 3 h ago
+  and is gone]`, `[its wire is gone]` or `[its wire has had no commit for 3 days]`;
+  `--json` carries the same as `standing`.
+
+### A page of notes, tasks and wires
+
+`<repository>/.git/crosstalk/web/index.html` is a read-only page with three tabs and a
+filter. It is one file with everything in it, so it opens from disk with no server.
+Every note, task or wire change and every landing writes it again, so a reload shows
+the latest. `xt web` writes it on request and prints where it is; `--open` also opens
+it in the browser.
+
+- **Tasks** by status, each with its owner, when it last changed and who made it.
+  Done and landed tasks come newest first, tasks in progress furthest along first,
+  tasks to do in the order they were filed. A task opens with its full log: when,
+  who (wire, model, session, transcript) and what.
+- **Wires**: each wire with its description, branch, what it was started from, when
+  and by whom it was made, and whether it has landed. Below, the recent landings, which
+  stay after their wires are removed.
+- **Notes** by topic, each entry with its time, wire, model, session and transcript.
+
+### Build slots and named locks
+
+`xt build -- <command>` runs a heavy command in a build slot, so agents take turns
+instead of all compiling at once. Checks use the same slots.
+
+Slots are given out in the order they were asked for. `xt build --queue` shows what
+is running in each slot and who is waiting, in order; `xt status` shows the same when
+anything is running or waiting, and a build that has to wait says how many are ahead
+of it. The number of slots defaults to one per 16 CPU cores, which is two on a
+32-core machine; `xt init --build-slots <n>` changes it. Keep quick commands out of
+`xt build`: they would wait behind full builds for no benefit.
+
+`xt build --exclusive -- <command>` is for a run that needs the machine to itself,
+such as a timing. It waits in the same line. Once it is first, it keeps each slot
+that comes free, nobody behind it can take one, and it starts when the builds that
+were already running have ended. Every other build waits while it runs, so:
+
+- A wire may have one exclusive run in the line at a time. A second is refused, so a
+  series of them is a series of turns with everyone else's builds in between.
+- `--max-hold 10m` (or `90s`, `2h`) stops the command, with everything it started,
+  if it is still running after that long. `xt build` then exits with 124. The option
+  works without `--exclusive` too.
+
+`xt build --queue` names the process behind each line and the agent session that
+asked for it, and says when whatever started that process has ended. A slot is never
+left behind by a process that died, but a command can outlive the shell or agent that
+asked for it and go on holding its slot; that note is how to tell such a leftover
+from a build somebody is waiting for.
+
+Every build is timed and kept (`builds.jsonl` in Crosstalk's state). The queue then
+says how long each running build usually takes and how long it has left, and when
+each waiter should start and how long it will take, from the last runs of the same
+command in the same wire (or any wire). An agent can decide from it whether to wait
+or do something else first.
+
+An exclusive run ends by saying how much of the machine other processes used while it
+held every slot: `clean: other processes used 0.8% of the CPU ...`, or
+`contaminated: 18% CPU from other processes ...` with the programs that used most. A
+timing taken while something else ran (a game, a dev server, a profiler) is not
+comparable with a clean one. On Windows the run's own processes are told apart by the
+job object `xt` puts them in.
+
+`xt build` uses the build slots of the repository it is run in. From a folder outside
+it, name the repository: `xt build --repo C:\src\myrepo -- <command>` runs the command where
+it is, holding one of that repository's slots.
+
+The command is looked up on `PATH` first, as a shell would. Windows itself looks in
+its system folder first, where `bash` is the WSL launcher. `xt lock <name> --
+<command>` holds a named lock for the length of a command, for anything only one agent
+can use at a time, such as a GPU or a fixed port. Both are released if the process
+dies. Whoever has to wait for a lock is told who holds it, for what and since when,
+and `xt status` and `xt build --queue` list the locks that are held.
+
+From PowerShell or cmd, `bash` is still the WSL launcher, because Git's `bin` folder
+is not on `PATH` there. `xt build` and `xt lock` say so when that is what they are
+about to run. From Git Bash, `bash` is Git's.
+
+On Windows, if `xt` itself is killed while it holds a slot or a lock, the command it
+was running is ended with it, with everything that command started, so nothing
+carries on without the lock. The same holds for the checks of a plug. When the
+command ends normally, helpers it left running on purpose are not touched.
+
+### Checkpoints
+
+A wire's uncommitted work is saved as a Git commit, without touching its branch or
+index. This happens after Claude's edits, at most every 30 seconds, and on
+`xt checkpoint`. `xt checkpoint --restore` brings the files back, and
+`xt checkpoint --all` saves every wire.
+
+A restore changes files only and stages nothing: an edit comes back as an edit and a
+new file as an untracked file. Files Git ignores, such as build output and local
+settings, are not part of a checkpoint.
+
+### Build sharing for Cargo
+
+A new wire starts with a clone of saved build output, so third-party crates are not
+compiled again. The project's own crates are rebuilt once per wire, because a build
+cache moved to another path can carry stale paths. Output is saved after a plug
+passes its checks, or by `xt golden save` after a build. `xt wire new` says how old
+the output is and which commit it was built from, and `xt doctor` lists what is saved.
+
+The scratch worktree that checks run in is always at the same path, so there the
+saved output is valid in full and Cargo rebuilds only what changed. Two things make
+that hold:
+
+- **File times.** Cargo rebuilds a crate when one of its files is newer than the
+  output. The scratch worktree is written out anew for every plug, so files that
+  differ from the base would all look new, and every crate touched since the base was
+  made would be rebuilt in every plug. Crosstalk records, with the output, the commit
+  it was built from and the times of those files. In the next plug, a file whose
+  content is still the same gets its old time back, and a file whose content differs
+  gets a new time even if it is a clone with an old one. A check therefore rebuilds
+  what the plug changed, and never runs on output built from other code.
+- **Two kinds of saved output.** What a plug saves and what `xt golden save` saves in
+  a wire are kept apart. The scratch worktree uses its own; a new wire uses whichever
+  is newer. A save by hand no longer costs the next plug its warm start.
+
+The gate lane also keeps its incremental state with the output it saves, because it
+is always at the same path, and rustc throws incremental state away anywhere else:
+a plug check compiles a changed crate incrementally instead of in full. Wires never
+get that state. The first plug after a new base is built rebuilds the crates whose
+files that base rewrote. Only the newest output of each kind is kept (`xt init --keep-goldens <n>`
+keeps more), and one saved by hand only while it is newer than the plugs': older ones
+are removed when a new one is saved.
+
+**What a wire builds is its own.** A wire starts sharing every block with the saved
+output, and everything Cargo writes after that is new. In a busy wire of a
+large Rust workspace, that grew from 5.9 GB to 19 GB, mostly incremental state (7.3 GB) and test programs (4.6 GB).
+Three things keep it down:
+
+- `xt wire trim` removes, in this wire or the ones named, what a later build makes
+  again cheaply: `target/*/incremental`, and test programs and their `.pdb` files
+  that a newer build of the same name replaced. A build folder with a build running
+  in it is left alone: Cargo's own lock says so. A wire that landed while in use is
+  trimmed at once, and `xt gc` trims wires nobody has built in for 12 hours.
+- `xt init --incremental off` builds without incremental state
+  (`CARGO_INCREMENTAL=0`) in every command xt runs and every Claude Code session.
+  That keeps the largest part out of every wire; the cost is that each build
+  compiles every changed workspace crate in full, which makes an agent's
+  edit-and-build loop slower. Not measured yet.
+- `xt init --sccache on` compiles through sccache, when it is on `PATH`, with its
+  cache in the cache folder. It turns incremental state off, which sccache cannot
+  cache. Crates built from a fixed path (third-party ones) are shared; a workspace
+  crate's build depends on the wire's path. Not tried yet. Crosstalk's own cache, below, shares workspace crates too.
+
+Commands xt runs and Claude Code sessions do not get `CARGO_TARGET_DIR`: every wire
+builds into its own `target`, and Claude Code's hook refuses a shell command that
+points Cargo's build folder outside the wire.
+
+### Warm builds
+
+rustc keeps its incremental state, and Cargo its records, only for the folder they
+were made in. A new wire therefore compiles a crate it edits in full the first time,
+however recently another wire compiled the same crate: in a large workspace, that can
+be minutes for one crate.
+
+```powershell
+xt init --warm-builds on
+```
+
+Warm builds are on by default where the wires' volume shares blocks (a ReFS Dev Drive);
+elsewhere each folder would be a full copy of the repository, so they stay off unless
+asked for. With warm builds on, `xt build -- cargo ...` from a wire does not build in the
+wire.
+Each build slot has a folder of its own in Crosstalk's folder (`slots\<n>`), at a fixed
+path, which keeps its `target` from build to build, whichever wire asked:
+
+- The wire's files are taken as they are, uncommitted and new ones included, as a Git
+  commit that touches nothing in the wire. The slot's folder is brought to that
+  commit, and only the files that differ from what the folder last built are
+  rewritten, so Cargo and rustc see a small change and compile only that.
+- **Only what can differ is looked at.** After each command, `xt` records which
+  commit the folder holds and which files the command changed there. The next build
+  rewrites those and the files in which the two commits differ, and nothing else.
+  `git checkout` would look at every file of the repository for that, which in a
+  repository of 63,000 files took about 6 s. Without a record, or when it does not match the folder, the whole folder
+  is brought to the commit as before.
+- The command runs there, at the same place inside the folder as it was started from
+  in the wire. A wire goes back to the slot it used last when that slot is free.
+- Files the command changes or makes outside `target` (a formatter's edits, test
+  output, snapshot files) are copied back into the wire, unless the wire's copy
+  changed while the command ran; it says which.
+- What the build makes stays in the slot's folder. Run what you built through
+  `xt build` as well (`xt build -- cargo test ...`, `xt build -- cargo run ...`).
+- `xt build --here -- ...` builds in the wire itself; `xt build --warm -- ...` uses
+  the slot's folder for one command where the setting is off. Commands other than
+  `cargo` always run in the wire. `xt init --warm-builds off` removes the folders.
+- Each folder is a full copy of the repository, block-shared on ReFS, plus one warm
+  `target`. A wire that builds only through `xt build` needs no `target` of its own.
+- **Each folder warms itself.** Incremental state cannot be copied from one folder to
+  another (rustc throws away state from another path), so each slot's folder has to
+  compile a crate once to be warm for edits to it. While it has no state for a crate,
+  that crate is compiled for real there, not taken from the compile cache, which would
+  leave no state behind. `xt build --warm-up -- cargo build ...` does that ahead of
+  time: it runs the command once in every slot's folder, with trunk's files, one slot
+  after another as each comes free.
+
+Measured in a Rust workspace of 63,000 files, building its main program: a slot
+folder's very first build took 262 s, 66 s of it making the folder. After that, an edit
+to one of its largest crates rebuilds in about 48 s, of which Cargo takes 45 s and `xt` about 3 s (12 s before
+0.4.1), where the same edit built in the wire itself took 191 s. The wires that built
+in the slot owned 71 MB each; the slot's folder owned 3.0 GB.
+
+**Keeping the folders' size in check.** A slot's folder grows with use, and before 0.4.2
+nothing shrank it: in that workspace four slots held 46 GB of incremental state after two days.
+Each build now trims its own slot afterwards, and the plug trims the gate lane before
+its output is saved, removing only what no build reads again:
+
+- **rustc's older sessions.** rustc starts each compile of a crate from that crate
+  folder's newest session and removes the one it started from when it finishes, except
+  on Windows, where it still has that session's files mapped and cannot. So every crate
+  folder held two full sessions, the older never read again: 18 of those 46 GB.
+- **Crate folders nothing compiles any more.** A crate has a folder per shape it is
+  compiled in (as a test or not, other features, after a lockfile change). One that has
+  not been written for a day while the same crate was compiled since in another folder
+  goes. A crate nobody edits keeps all of its folders.
+- **Test programs a newer build of the same name replaced**, with their debug files.
+
+Beyond that, room decides; see [Clean-up](#clean-up). `xt build --trim` trims every
+slot nothing is building in now; `xt build --trim-all` also removes all of their
+incremental state, after which each slot compiles each crate it edits in full once.
+Incremental state stays on in the slots: it is what makes an edit to a large crate
+quick there.
+
+### The shared compile cache
+
+Every wire compiles alone: ten agents that touch one crate compile it ten times and
+keep ten copies. With the cache on, a crate one wire compiled, any other wire gets
+without compiling it, as a clone of the same file that takes no disk. It is on by
+default where the wires' volume shares blocks, and its Cargo settings are written at
+`xt init` or the next `xt wire new`. Elsewhere every kept compile would be a real copy,
+so it stays off unless asked for:
+
+```powershell
+xt init --rust-cache on
+```
+
+- **How it is used.** Crosstalk writes `.cargo/config.toml` in the wires' folder and in
+  its own folder (the gate lane, the trunk checks) with `build.rustc-wrapper` set to
+  `xt`. Cargo reads settings from every folder above the one it runs in, so every
+  `cargo` in a wire goes through the cache, whatever agent or shell runs it. Commands
+  xt runs and Claude Code sessions get `RUSTC_WRAPPER` as well. Cargo still decides
+  what needs building, from its own records in each wire; turning the cache on or off
+  rebuilds nothing.
+- **What decides a hit.** The compiler; its arguments, with the wire's own folder taken
+  out (Cargo gives a crate the same arguments in every wire); the content of every
+  crate it depends on and of the native libraries it links; and, from the list rustc
+  writes of what it read, the content of each source file and the value of each
+  environment variable. Anything else is compiled as usual.
+- **Outputs that do not depend on the wire.** Compiles through the cache are given
+  `--remap-path-prefix <wire>=.`, and on Windows the linker writes only the debug
+  file's name into a program. After each compile its outputs are searched for the
+  wire's folder all the same: a crate that puts `env!("CARGO_MANIFEST_DIR")` into its
+  program would read another wire's files if given that wire's copy, so such outputs
+  are kept for their own wire only. `xt cache` says how many of each there are.
+- **Storage.** Kept compiles live in `cache\rust` in Crosstalk's folder, on the volume
+  the wires are on, and are restored as block clones with the time of now, so Cargo
+  sees them as new. A build in the main folder on another disk does not use the cache.
+- `xt cache` shows what it holds and, for the last seven days, how many compiles came
+  from it and how much compiling that saved; `--clear` empties it. `xt gc` removes
+  kept compiles nobody used for `--rust-cache-days` (default 14). `xt du` shows what
+  the cache owns alone.
+- **Libraries only.** Programs (binaries, tests, build scripts) are compiled as usual
+  and not kept. A program is served again only when everything it links is the same,
+  and every edit to a library it links makes a new one: in that workspace, 16 of 788 kept
+  programs were ever served again, while they took 15.8 GB of the cache's 27.5 GB by
+  file size. Libraries, procedural macros included, are what other compiles reuse.
+  Programs kept by an older xt go at the next `xt cache --trim`, `xt gc` or build.
+  `XT_RUST_CACHE_PROGRAMS=1` keeps them for the commands it is set for.
+- **What goes by itself.** Compiles kept for one wire alone are removed with the wire,
+  by `xt wire drop`, the removal after a plug and `xt gc --landed`: nothing else can
+  use them. (Those of a build slot or the gate lane stay, since their folders do.)
+  Older versions of one output go too: Cargo names an output by crate and shape, not
+  by its source, so each edit of a workspace crate is kept under the same name, and
+  only the newest two of each are kept; an older one goes once it has not been used
+  for an hour. There, 34 of 452 kept compiles of its own crates were ever served
+  again, against 529 of 2,879 for crates from the registry.
+  When the volume falls below its warning level, the least recently used kept compiles
+  go too; see [Clean-up](#clean-up). `xt cache --trim` does both now. There is no
+  fixed size limit: on a volume that shares blocks, a kept compile whose files a
+  `target` folder still has costs nothing, so its size by file says little about the
+  room it takes.
+- **Limits.** A procedural macro that reads files without telling the compiler, which
+  Cargo cannot see either, could be served a stale result. Build scripts still run in
+  every wire: only compiles go through the cache. A compile the cache does not
+  understand (output named by hand, assembly, `clippy`) goes straight to rustc.
+  `XT_RUST_CACHE_OFF=1` turns it off for one command, and `XT_RUST_CACHE_DEBUG=1` says
+  why a compile did not use it.
+
+### Adopting other worktrees
+
+`xt adopt <folder>` registers a worktree that Git or another tool created, so it can
+be plugged and listed like a wire. It warns when the folder is in another tool's own
+worktree folder (Claude Code's, Codex's, Cursor's), which that tool may delete, and
+when it is a full copy on a volume without block sharing.
+
+`xt wire migrate <name>` moves an adopted worktree onto the wires' volume as a wire of
+its own: the same branch, its uncommitted work saved as a checkpoint and put back,
+and the ignored files the keep list or `--keep` names copied over. The old folder is
+removed at the end; nothing is moved while anything uses it. `--dry-run` shows what
+would be carried and what left behind.
+
+### Seeing what is going on
+
+- `xt status`: where you are (the main folder or a wire), and for each wire its
+  uncommitted files, commits ahead of or behind trunk, age, whether it has landed
+  (`landed, removable`, or `landed, goes when nothing uses it`), and whether a process
+  is using it (`IN USE`), with each such process under it: its number and program,
+  how it uses the wire (works in it, runs a program from it, holds a file open, names
+  it in its command line), its command, when it started, whether what started it
+  has ended, and the agent session it belongs to (its `XT_SESSION`, which Claude
+  Code's hook sets and every process the session starts inherits). The check changes
+  nothing. Wires started from another wire are shown under it, so a lane group reads
+  as one, and the groups are named. Each wire shows what it owns as `xt du` last
+  measured it, and its scratch folders with their size. Worktrees Crosstalk does not
+  manage are counted; `--all` lists them. It ends with the last plug and the last
+  trunk check, a warning when the wires' disk is low (naming the largest wires and
+  folders, as last measured), and a reminder when no task is open.
+- `xt du`: what each wire owns alone (what removing it frees) beside its file sizes,
+  then the saved build output, bases, kept files and Crosstalk's own worktrees, and
+  the volume's free space. On ReFS the volume says which blocks a file shares with
+  others; elsewhere every byte a wire holds itself counts. `--wire <name>` for one.
+  Measuring takes a while in a large repository (a minute for one of 63,000 files), so `xt status`
+  shows what `xt du` last found, with its age, rather than measuring again.
+- `xt doctor`: the storage mode and why, tool versions, the volume file's size, the
+  wires' disk and its warning level, the checks and trunk checks and when each last
+  ran, the owned paths, whether landed wires are removed, the saved build output with
+  its age, and known problems: a shallow clone, checks that prove little, no trunk
+  checks or old ones, linked folders that programs write into, a volume that is low
+  and whether it can grow, a volume file that can grow by more than its host disk has
+  free, sccache asked for but missing, `CARGO_TARGET_DIR` set.
+- `--json` on `status`, `du`, `wire new`, `wire list`, `plug` and `own` prints JSON.
+
+### Clean-up
+
+`xt gc` removes scratch worktrees left by plugs that died, half-built bases, bases
+over an hour old that no wire links into (other than trunk's), check logs older than
+a week, build snapshots nobody will use, folders of kept files older than
+`--kept-days` (default 14), and records of wires whose folder is gone. It removes
+landed wires that were waiting for nothing to use them, and trims the build output of
+wires nobody has built in for 12 hours. It also deletes the branch of a wire that was
+removed earlier, once trunk has every commit on it. `--landed` also removes wires
+whose work is on trunk and that hold nothing uncommitted; one that has landed and is
+in use is marked to go as soon as nothing uses it. It trims the build slots' folders
+and removes kept compiles of wires that are gone (see [Warm builds](#warm-builds) and
+[The shared compile cache](#the-shared-compile-cache)), and the older incremental
+sessions in every wire's `target`.
+
+**When the volume is short.** Build data that makes builds fast is kept while there is
+room for it. When the wires' volume falls below its warning level (`xt init
+--min-free-gb`; by default 15% of a volume of its own), `xt build`, `xt plug`,
+`xt gc` and `xt cache --trim` give room back until it is 2 GB above that level:
+compiles kept for wires that are gone first, then kept compiles and the build slots'
+crate folders by when each was last used, oldest first. Nothing used in the last hour
+is removed, nor anything in a slot that is building. A plug that finds the volume
+short does this before it starts its checks, and refuses with a plain message when it
+still has under 2 GB. A check that stops because the volume filled up is not reported
+as a failed check: the plug gives back room and runs it once more, and if that is not
+enough it says the volume filled up and that the work is not at fault, and `xt status`
+says the same.
+
+`xt wire drop <name>...` removes wires, each on its own, so one that is refused stops
+none of the others:
+
+- It refuses while any process is using the wire, such as an agent session, a
+  terminal or an editor working anywhere inside it, a program holding one of its
+  files open, or a program started from a file inside it (a build server out of its
+  `target` folder, say), with or without `--force`. It names each process: its number
+  and program, how it uses the wire (works in it, runs a program from it, holds files
+  in it open, or names it in its command line), the command it was started with, how
+  long ago, and which process started it and whether that has ended. Open files are
+  found in the machine's handle table, so a `tail -f` started from another folder is
+  named too.
+- A process whose starter has ended is one nothing waits for, such as a `tail` or a
+  `sleep` loop left by an agent that has finished. `--stop-orphans` stops those that
+  work in the wire, and those that only read (`tail`, `grep`, `sleep`, `ping`,
+  PowerShell's `Get-Content -Wait`) wherever they work. A process whose starter is
+  still running is never stopped: that is somebody's work. Each process is named with
+  its agent session, and one of another session is marked `do not stop it`.
+- Removal never follows a link. A folder link, junction or symbolic link anywhere in
+  the wire is unlinked, and what it points to (a shared `node_modules`, another
+  drive) is left as it was. The dry run lists each one: `Link shared -> D:\cache:
+  unlinked, not followed`, and the folder links to the shared base as one line.
+- If some file still cannot be deleted, the removal stops and says which. The wire
+  stays registered, so the same command can be run again once the file is free.
+- A process working inside a linked folder counts too. One started from PowerShell or
+  cmd is matched to its wire exactly. One started from Git Bash reports the shared
+  folder instead of the wire, so it is matched through the process that started it;
+  when that is not in any wire either, every wire linking that folder counts as in
+  use until the process ends. A file merely held open through a linked folder is a
+  file of the shared base and is not noticed; removing the wire does not disturb it.
+- It refuses while the wire has uncommitted work. With `--force` that work is saved
+  as a checkpoint commit first, and the command prints how to get a file back.
+- Files Git ignores (build output, local settings) are deleted with the wire and are
+  never saved. The command names them, leaving out settings that are plain copies of
+  the main folder's.
+- Ignored files worth keeping, such as pictures and reports from a test run, can be
+  put on a keep list: `xt init --keep "<pattern>"` for every removal, or
+  `xt wire drop <name> --keep "<pattern>"` for one. They are moved to
+  `kept\<wire>-<date>-<time>` in Crosstalk's folder, each at the path it had, before
+  the wire is removed. A pattern names a file or a folder; `*` stands for part of a
+  name and `**` for any folders, as in `.test-tmp/**/*.png`. The dry run says how many
+  files that is and their size, and suggests narrowing a pattern that keeps hundreds.
+  Above the repository's limit (`xt init --keep-limit-gb`, 1 GB unless set) the
+  removal is refused, and the dry run says BLOCKED, unless `--allow-large-keep` is
+  given: a pattern that matches a lane's whole scratch output would otherwise fill
+  the volume. `xt gc` removes kept folders older than `xt init --kept-days` (default
+  14; 0 keeps them).
+- Output a wire keeps outside itself, such as videos, archives or timing runs on
+  another drive, can be recorded with `xt scratch add <folder>` (`xt scratch list`,
+  `xt scratch remove`). A wire with scratch folders is removed only with
+  `--scratch keep` or `--scratch delete`, and the dry run lists them with their size.
+  Delete removes a link as a link, and refuses a drive's root, the repository, the
+  wires' or Crosstalk's folder, anything holding them, and any folder with a `.git`.
+  A removal Crosstalk starts itself (after a landing, by `xt gc`) keeps them.
+- `--group` removes the named wire and every wire started from it, and from those:
+  the lanes first, then the wire they were merged into.
+- The branch is deleted when every commit on it is on trunk, or on another branch:
+  a lane that was merged into an integration wire loses nothing with its branch.
+  Otherwise it is kept and the command says how many commits are not on trunk;
+  `xt gc` deletes it later, once trunk has them.
+- `--dry-run` reports all of this and changes nothing. It uses the same in-use check
+  as the removal itself, and exits with 4 when a removal would be refused, so a
+  script can tell. `--dry-run --json` carries `"blocked": true` or `false`, and the
+  processes as `holders`.
+- The removal says how much room it freed on the wires' volume. A volume that grows
+  as used keeps freed room for its own later use rather than giving it back to the
+  disk its file is on; the removal says so, and `xt volume compact` gives it back.
+
+### Claude Code integration
+
+`xt agents install` adds these hooks:
+
+| Hook | What it does |
+|---|---|
+| WorktreeCreate | Creates the wire when Claude Code asks for a worktree, signed with the session |
+| WorktreeRemove | Removes it, unless it still holds work |
+| SessionStart | Tells the agent where it is, the rules, and which notes and open tasks exist; asks for the wire's description when it has none; gives the session's shell `XT_SESSION` and `XT_TRANSCRIPT` |
+| PreToolUse, for Edit and Write | Makes a protected file editable before the tool touches it |
+| PreToolUse, for Bash | Refuses a command that points Cargo's build folder outside the wire |
+| PostToolUse, for Edit and Write | Checkpoints the wire in the background |
+| PostToolUse, for Bash | When a command was refused a write, says whether a read-only link caused it and which `xt own` fixes it |
+
+### MCP server
+
+`xt mcp` serves these tools over stdio. Add it with `xt agents install --mcp` for
+Claude Code and `--antigravity` for Antigravity. `xt mcp --repo <folder>` serves that
+repository when the server is started outside it; started inside, it uses the folder
+it was started in. The Antigravity plugin passes `--repo`, because Antigravity does not
+say which folder it starts servers in.
+
+| Tool | Same as | Arguments |
+|---|---|---|
+| `status` | `xt status` plus the session's rules | `all` |
+| `wire_new` | `xt wire new` | `name`, `description`, `from`, `full` |
+| `wire_describe` | `xt wire describe` | `description`, `wire` |
+| `plug` | `xt plug` | `wire`, `keep_wire`, `checks`, `retries`, `evidence` |
+| `sync` | `xt sync` | `from`, `wire` |
+| `own` | `xt own` | `paths`, `deep`, `for`, `wire` |
+| `checkpoint` | `xt checkpoint` | `restore`, `wire` |
+| `note_add` | `xt note add` | `topic`, `text`, `wire` |
+| `note_search` | `xt note list`, `show` and `search` | `query`, `topic` |
+| `search` | `xt search`, and `xt index --skipped` | `query`, `what`, `in`, `limit`, `skipped` |
+| `task_list` | `xt task list` and `show` | `all`, `id` |
+| `task_add` | `xt task add` | `title`, `note`, `wire` |
+| `task_update` | `xt task update`, `claim` and `done` | `id`, `status`, `progress`, `note`, `owner`, `wire` |
+| `wire_drop` | `xt wire drop` | `name`, `dry_run`, `force`, `stop_orphans`, `keep`, `allow_large_keep`, `scratch`, `group` |
+| `wire_checks` | `xt wire checks` | `add`, `remove`, `wire` |
+| `scratch_add` | `xt scratch add` | `path`, `wire` |
+| `evidence_add` | `xt evidence add` | `files`, `landing` |
+
+A tool that acts on one wire uses the wire the server was started in. `wire` names
+another, so the tools also work when the session started in the main folder. The
+tools that write (`wire_new`, `wire_describe`, `note_add`, `task_add`,
+`task_update`) also take `model`, `session` and `transcript`, which are recorded with
+what they write. Given once, they are kept for the rest of the connection, as
+`xt whoami` keeps them for a shell.
+
+A plug that did not land (a conflict, a failed check) and a sync that left conflicts
+come back as error results, as the commands report them with their exit codes.
+
+Not offered as tools, on purpose: `xt build` and `xt lock` run commands, so agents run
+them in a shell; set-up and housekeeping (`init`, `agents`, `volume`, `gc`, `golden`,
+`adopt`, `wire migrate`, `check`, `doctor`, `du`, `index --rebuild`) are for the
+repository's owner.
+
+### The shared volume
+
+- `xt volume create --file <path>` makes a ReFS Dev Drive in a new virtual disk file.
+  `--size-gb` (default 100, minimum 50), `--letter` (default X), `--fixed`, `--dry-run`.
+- `xt volume status` shows how much room the file takes on the host disk. It takes
+  `--letter` and `--file` too.
+- `xt volume grow --size-gb <n>` makes the volume larger: it detaches it, enlarges its
+  file, attaches it again and lets its partition fill the new room. `xt volume
+  compact` gives the host disk back room freed inside a volume that grows as used.
+  Both refuse while any folder on the volume is in use, ask for administrator rights,
+  and show their exact steps with `--dry-run`. Neither has been run on a real volume
+  yet.
+- `xt status` and `xt doctor` warn when the wires' volume has less than 15% free (or
+  `xt init --min-free-gb <n>`; 10 GB when the wires are not on a volume of their own),
+  and say whether the disk holding its file has room for it to grow.
+- `xt volume remove --yes` detaches the volume and deletes its file, with everything
+  on it. `--dry-run` shows the steps. Inside a repository it uses that repository's
+  volume file. From anywhere, `--letter X` removes the volume mounted at that drive
+  letter, and `--file <path>` names the file directly.
+- `--letter` only accepts a volume that lives inside a virtual disk file. For a real
+  disk or partition `xt` refuses and changes nothing.
+- Given `--volume-file` at `xt init`, `xt` attaches the virtual disk whenever the
+  volume is missing, asking for administrator rights only if Windows requires them.
+
+### Package caches and temporary files on the volume
+
+Wires build on the volume, but tools keep their downloads and scratch files on the
+system drive unless told otherwise. With a cache folder set, every command Crosstalk
+runs (`xt build`, `xt lock`, plug checks) and every Claude Code session it starts gets
+these variables, each pointing at a folder inside it:
+
+| Variable | Folder | Used by |
+|---|---|---|
+| `CARGO_HOME` | `cargo` | Cargo's registry, downloaded crates and Git dependencies |
+| `BUN_INSTALL_CACHE_DIR` | `bun` | Bun's package cache |
+| `npm_config_cache` | `npm` | npm's cache |
+| `PIP_CACHE_DIR`, `UV_CACHE_DIR` | `pip`, `uv` | Python packages |
+| `NUGET_PACKAGES` | `nuget` | .NET packages |
+| `TEMP`, `TMP` | `tmp` | Temporary files, such as the linker's |
+
+```powershell
+xt init --cache-dir X:\cache
+```
+
+- A repository first set up with `--volume-file` gets `cache` at the root of the
+  volume, shared by every repository on it. `--cache-dir none` turns it off.
+  `xt doctor` shows where caches go and suggests the folder when there is none.
+- The first command that needs it copies Cargo's downloads (`registry/index`,
+  `registry/cache`, `git/db` and the settings files) from the Cargo home in use, so
+  `--offline` builds keep working. Unpacked sources are made again from them. A copy
+  cut short carries on the next time.
+- Claude Code sessions get the variables through the session-start hook, so a plain
+  `cargo build` in an agent's shell uses them too. Cargo moves there only once the
+  copy has been made.
+- Nothing machine-wide changes. A terminal you open yourself, and agents without the
+  hook, still use the system drive unless they go through `xt build`. Programs from
+  `cargo install` stay where `PATH` finds them; new ones go to the new Cargo home.
+
+### How it stays fast
+
+- **One base, many trunk commits.** A base is every file of one commit written out,
+  and building one is the slowest thing `xt` does. Trunk moves with every plug, so a
+  new wire is made from the newest base that exists plus only the files that differ.
+  A new base is built when there is none, or when more than 800 files differ
+  (`XT_BASE_DELTA` changes that number; 0 always builds an exact base).
+- **Plugs without a working tree.** The merge is worked out inside Git's object store.
+  A conflict is reported at once. With no checks configured, the plug lands without
+  any scratch worktree. With checks, the gate lane is brought straight to the merged
+  commit, so the checks run on the very commit that lands.
+- **Warm checks.** The gate lane always sits at the same path, so build output saved
+  from one passing plug is fully valid for the next: Cargo rebuilds only what changed.
+  The lane is made anew for each plug, so its file and folder times are put right
+  first: files the saved output was built from get back the time they had then,
+  changed ones get the time of now, every folder the lane made gets a time older
+  than any build, and a folder that gained or lost a file gets the time of now. A
+  build script that watches a folder (`rerun-if-changed=<folder>`) then runs again
+  only when something in it changed: a plug that changes no Rust no longer rebuilds
+  a program whose build script watches a folder (about 45 s of each such plug, where
+  it was measured).
+  `XT_COLD_CHECKS=1` makes a plug rebuild the workspace's own crates anyway.
+- **Hooks that do not hold up the queue.** When a plug or `xt sync` updates files, the
+  repository's `post-merge` hook is run afterwards in the background. Git LFS installs
+  one, and it takes seconds in a large repository.
+- **Few Git calls.** Starting Git costs far more than what it then does, so refs, the
+  worktree list and the repository's location are read from Git's own files, and
+  what must be asked of Git is asked once.
+- **Status that skips what cannot change.** A folder that is still a link shows the
+  protected base, so `xt` asks Git about the real top-level entries only.
+- **Checkpoints of what changed.** Only the changed paths are added to a checkpoint,
+  where `git add -A` used to look at every file again.
+
+Set `XT_TRACE=1` before any command to see every Git call and step with its time.
+
+### Deleting Crosstalk's folders by hand
+
+Each base is write-protected against everyone, you included, so Explorer and
+`Remove-Item` refuse to delete it. `xt unlock <folder>` lifts that protection from
+every base at or under the folder, and deletes nothing itself:
+
+```powershell
+xt unlock X:\some-old-folder
+```
+
+After that the folder can be deleted with ordinary tools. It works from anywhere, on
+any folder, for leftovers of a repository that no longer exists.
+
+- It refuses to unlock a base that this repository's wires still link into, because
+  those wires could then change files they share. Remove the wires first, or pass
+  `--force`. It cannot know about the wires of another repository.
+- A base that `xt` uses again is protected again.
+- The protection cannot simply allow a delete from the top: wires reach a base through
+  folder links, so a delete that was allowed would also work through a wire.
+
+Removing a volume loses the wires on it. Commits, notes and checkpoints are in the
+repository's own `.git` and are not affected. A volume created again at the same path
+and letter works with the existing settings; bases are rebuilt when next needed.
+
+## Command reference
+
+| Command | What it does |
+|---|---|
+| `xt init [options]` | Sets up a repository, or changes its settings. `--check`, `--check-when`, `--own`, `--keep`, `--keep-limit-gb`, `--seed`, `--cache-dir <folder or none>` |
+| `xt agents install` / `print` / `instructions` | Connects agents, shows the hook settings, or prints the `AGENTS.md` section. `--mcp`, `--antigravity`, `--instructions`, `--shared` |
+| `xt wire new <name>` | Creates a wire. `--description "<8 to 32 words>"`, `--from <wire, branch or commit>`, `--verify`, `--full` |
+| `xt wire describe "<words>"` | Says what a wire is for. `--wire <name>` |
+| `xt wire list` | Lists every worktree of the repository, with what each wire is for |
+| `xt wire drop <name>...` | Removes wires. `--dry-run` shows what would happen; `--force` saves uncommitted work as a checkpoint, then removes it; `--keep <pattern>` moves ignored files out first; `--allow-large-keep`; `--scratch keep\|delete`; `--group` takes the lanes too; `--stop-orphans` stops processes nothing waits for |
+| `xt wire checks` | Lists, or with `--add <command>` and `--remove <command or all>` sets, the checks this wire's plug runs beside the repository's. `--wire <name>` |
+| `xt scratch add` / `list` / `remove` | Records folders outside a wire that hold its output. `--wire <name>` |
+| `xt wire trim [<name>...]` | Removes build output that is cheap to make again |
+| `xt wire migrate <name>` | Moves an adopted worktree onto the wires' volume. `--keep <pattern>`, `--dry-run` |
+| `xt plug` | Merges the wire onto trunk, runs the checks, lands it if they pass, then removes the wire. `--keep-wire`, `--check <command>`, `--retries <n>`, `--evidence <file>` |
+| `xt evidence add <file>...` / `list` | Keeps files with a landing as evidence, or lists them. `--landing <last, commit or wire>`, `--all` |
+| `xt check` | Runs the trunk checks against trunk. `--if-due` |
+| `xt cache` | What the shared Rust compile cache holds, and how often it saved a compile. `--trim` removes what no wire can use (and the least recently used when the volume is short); `--clear` |
+| `xt whoami` | Shows, or with `--model`, `--session`, `--transcript` keeps, who is recorded as writing |
+| `xt sync` | Merges the latest trunk into the wire. `--from <wire, branch or commit>` merges that instead |
+| `xt own <path>...` | Makes protected paths editable. `--deep`, `--for <ref>` |
+| `xt build -- <command>` | Runs a command in a build slot, in the order asked; with warm builds on, `cargo` from a wire runs in the slot's warm folder. `--queue` shows the line with time estimates; `--exclusive` takes every slot and reports other processes' load; `--max-hold <time>` stops a command that runs too long; `--here`, `--warm`, `--warm-up`; `--trim` and `--trim-all` trim the slots' warm folders; `--repo <folder>` from outside the repository |
+| `xt lock <name> -- <command>` | Runs a command while holding a named lock |
+| `xt search <words>` | Finds words and declared names in trunk, every wire and the notes. `--what`, `--in`, `--limit` |
+| `xt index` | Brings the search index up to date and shows what it holds. `--rebuild`, `--skipped` |
+| `xt note add` / `list` / `show` / `search` | Shared notes |
+| `xt task add` / `list` / `show` / `update` / `claim` / `done` / `import` | Tasks with status, owner, progress, times and authors |
+| `xt web` | Writes the read-only page of tasks, wires and notes and prints its path. `--open` |
+| `xt checkpoint` | Saves uncommitted work. `--restore`, `--all` |
+| `xt golden save` | Saves build output for new wires, beside what plugs save. `--from <folder>` |
+| `xt adopt [folder]` | Registers a worktree made by something else |
+| `xt status` | Where you are, the state of each wire, and what the last plug ran. `--all` lists unmanaged worktrees |
+| `xt du` | What each wire owns alone, and the rest of Crosstalk's room |
+| `xt doctor` | Explains the storage mode, the checks, the saved build output, and anything limiting them |
+| `xt gc` | Removes leftovers, trims idle wires and the build slots, removes old kept files and kept compiles no wire can use. `--landed` also removes finished wires |
+| `xt unlock <folder>` | Lifts the write protection of the bases under a folder so it can be deleted by hand. `--force` |
+| `xt volume create` / `status` / `grow` / `compact` / `remove` | Makes, inspects, enlarges, compacts or deletes the shared volume |
+| `xt mcp` | Runs the MCP server. `--repo <folder>` |
+
+## Where things live
+
+| What | Where |
+|---|---|
+| Settings and state | `<repository>/.git/crosstalk/` |
+| Trunk | the Git ref `refs/crosstalk/trunk` |
+| Notes and tasks | the Git ref `refs/crosstalk/notes` |
+| Page of notes and tasks | `<repository>/.git/crosstalk/web/index.html`; safe to delete, it is written again |
+| Package caches and temporary files | the folder given as `--cache-dir`, when set |
+| Search index | `<repository>/.git/crosstalk/search-3.db`; safe to delete, it is rebuilt |
+| Checkpoints | Git refs under `refs/crosstalk/keep/` |
+| Wires | the folder given as `--wires-root` |
+| Bases, saved build output, scratch worktrees | the folder given as `--xt-dir` |
+| Check logs | `<repository>/.git/crosstalk/logs/` |
+| Record of the last 200 plugs | `<repository>/.git/crosstalk/landings.jsonl` |
+| Record of the last 100 trunk-check runs | `<repository>/.git/crosstalk/trunk-checks.jsonl` |
+| Evidence kept with landings | `<repository>/.git/crosstalk/evidence/<commit>/` |
+| How long each build took, for the queue's estimates | `<repository>/.git/crosstalk/builds.jsonl` |
+| What `xt du` last measured, for `xt status` | `<repository>/.git/crosstalk/du.json` |
+| Who each session is (`xt whoami`) | `<repository>/.git/crosstalk/sessions/`, and the last one per wire in `sessions/by-wire/` |
+| Files kept from removed wires | `kept\` in the folder given as `--xt-dir` |
+| The trunk checks' worktree | `check\trunk` in the folder given as `--xt-dir` |
+| The shared Rust compile cache | `cache\rust` in the folder given as `--xt-dir`; safe to delete |
+| Warm build folders, one per build slot | `slots\<n>` in the folder given as `--xt-dir` |
+| Cargo settings that use it | `.cargo\config.toml` in the wires' folder and in the `--xt-dir` folder |
+
+Commits, branches, notes and checkpoints are all in the repository's own `.git`. The
+wires folder and the Crosstalk folder hold only files that can be made again, plus
+whatever a wire has not yet committed or checkpointed.
+
+## Limits
+
+- A shell command that writes a protected file in place, such as a formatter, fails
+  with "Permission denied" until `xt own` is run.
+- Inside a folder link, Claude Code's Edit, Glob and `ls` do not work until `xt own`
+  is run. The session note tells the agent so.
+- A wire depends on its base. Deleting Crosstalk's folder breaks the wires that link
+  into it. Committed work is always safe in the repository's own `.git`.
+- Nothing blocks a direct commit in the main folder; such commits simply join trunk.
+- `git stash` is shared between all worktrees. Agents are told not to use it in a
+  wire, but nothing stops them.
+- Checks run agent-written code with your privileges. Crosstalk is not a sandbox.
+- The plug queue runs in the process that asked. If that process is killed mid-check,
+  the plug is abandoned and its leftovers are cleaned up by the next plug.
+- `xt du` measures what a wire owns on ReFS only; elsewhere it counts every byte a
+  wire holds itself.
+- The volume file grows faster than its contents and shrinks only with
+  `xt volume compact`, which needs every wire idle.
+- `xt status` takes about a second per few wires in a large repository, most of it
+  in `git status`.
+- Plugs land one at a time; compatible plugs are not batched.
+- Block sharing is tested on Windows ReFS only. Linux and macOS are untested, as are
+  Codex, Gemini CLI and opencode.
+- Antigravity gets the MCP server and `AGENTS.md`, but not the hooks: it has no
+  session note, its edits do not make protected files editable, and its shell does not
+  get the cache folder.
+- A wire cannot yet be created on an existing branch.
+- The load an exclusive run reports, the agent session of each process, and the
+  queue's time estimates are Windows only so far. Processes that leave the run's job
+  on purpose (a compiler cache's server) count as other processes.
+- A process is named with its agent session only when it has `XT_SESSION` in its
+  environment: started from a Claude Code session with Crosstalk's hook, or from a
+  shell where it was set.
+- Notes record the paths they mention only when the path is written out from the
+  repository's top (`src/lib.rs`, not `lib.rs`).
+
+## Removing Crosstalk from a repository
+
+There is no uninstall command yet. By hand:
+
+1. Remove every wire: `xt wire list`, then `xt wire drop <name>` for each.
+2. Delete the `hooks` entries that mention `xt` from `.claude/settings.local.json`.
+3. Delete the folder `<repository>/.git/crosstalk`.
+4. Run `xt unlock <the Crosstalk folder>`, then delete the wires folder and the
+   Crosstalk folder; or delete the whole volume with `xt volume remove --yes`.
+5. Optionally delete the refs: `git for-each-ref refs/crosstalk` lists them, and
+   `git update-ref -d <ref>` removes one. Notes and checkpoints live there.

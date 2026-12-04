@@ -1,0 +1,528 @@
+//! Keeping build data from filling the wires' volume, without giving up
+//! what makes builds fast.
+//!
+//! Three things grow with use and are removed by nothing else:
+//!
+//! - **rustc's older incremental sessions.** rustc keeps a crate's state in a
+//!   session folder and starts each compile from the newest. It removes the
+//!   one it started from when it finishes, but on Windows it cannot, because
+//!   it still has that folder's files mapped. So every crate folder holds two
+//!   full sessions, and the older is never read again: about 40% of a warm
+//!   build folder's incremental state in a large repository.
+//! - **Crate folders nothing compiles any more.** A crate gets a folder per
+//!   shape it is compiled in (as a test or not, with other features, after a
+//!   change to the lockfile). rustc removes a folder's old sessions, never a
+//!   folder: one whose shape is no longer built stays for good.
+//! - **Kept compiles nobody can use.** The compile cache keeps what a wire
+//!   compiled for that wire alone when its outputs name the wire. Once the
+//!   wire is gone, nothing can use them.
+//!
+//! - **Older versions of the same compile.** Each edit of a workspace crate
+//!   is kept as a new compile of the same output (same crate, same shape).
+//!   An older one is almost never asked for again: in one repository, 34 of 452 kept
+//!   compiles of its own crates were ever reused, and almost none of those
+//!   once a newer one existed. The newest two of each output are kept, and
+//!   older ones go once they have not been used for an hour
+//!   (`rustcache::orphans`).
+//!
+//! The first and third are removed whenever they are found: nothing is lost.
+//! A crate folder goes once the same crate has been compiled in another
+//! folder a day after it was last written. Beyond that, only room decides:
+//! when the volume falls below its warning level, the least recently used
+//! kept compiles and crate folders go first, and nothing used in the last
+//! hour, until it is back above it. Spare room is used for speed, and given
+//! back when work needs it.
+
+use serde::Serialize;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::repo::{human, Repo};
+
+/// A crate folder that has not been written for this long, while the same
+/// crate has been compiled since in another of its folders, is removed.
+pub const DORMANT: Duration = Duration::from_secs(24 * 3600);
+/// When room is short, nothing used in this long is removed.
+const RECENT: Duration = Duration::from_secs(3600);
+/// Making room goes this far past the warning level, so that the next build
+/// does not start it again at once.
+const MARGIN: u64 = 2 << 30;
+/// Tidying in passing happens at most this often.
+const EVERY: Duration = Duration::from_secs(10 * 60);
+
+/// What a clean-up removed.
+#[derive(Default, Serialize, Clone, Debug)]
+pub struct Freed {
+    /// Older incremental sessions, which rustc never reads again.
+    pub sessions: u64,
+    /// Crate folders of incremental state.
+    pub folders: u64,
+    /// Test programs a newer build of the same name replaced.
+    pub programs: u64,
+    /// Kept compiles no build can be given.
+    pub compiles: u64,
+    /// Kept compiles a newer compile of the same output replaced.
+    #[serde(default)]
+    pub superseded: u64,
+    /// Their size by file size.
+    pub bytes: u64,
+    /// Build folders left alone because something is building in them.
+    pub busy: Vec<String>,
+}
+
+impl Freed {
+    pub fn add(&mut self, other: Freed) {
+        self.sessions += other.sessions;
+        self.folders += other.folders;
+        self.programs += other.programs;
+        self.compiles += other.compiles;
+        self.superseded += other.superseded;
+        self.bytes += other.bytes;
+        self.busy.extend(other.busy);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.sessions + self.folders + self.programs + self.compiles + self.superseded == 0
+    }
+
+    /// One line, or nothing when nothing was removed.
+    pub fn describe(&self) -> String {
+        let mut parts = Vec::new();
+        if self.sessions > 0 {
+            parts.push(format!("{} older incremental session(s)", self.sessions));
+        }
+        if self.folders > 0 {
+            parts.push(format!("{} crate folder(s) of incremental state", self.folders));
+        }
+        if self.programs > 0 {
+            parts.push(format!("{} replaced test program(s) and debug file(s)", self.programs));
+        }
+        if self.compiles > 0 {
+            parts.push(format!("{} kept compile(s)", self.compiles));
+        }
+        if self.superseded > 0 {
+            parts.push(format!("{} older kept compile(s) that newer ones replaced", self.superseded));
+        }
+        if parts.is_empty() {
+            return String::new();
+        }
+        format!("removed {}: {} by file size", parts.join(", "), human(self.bytes))
+    }
+}
+
+/// One session folder of a crate folder: `s-<time>-<random>-<hash>` once
+/// rustc has finished it, `s-<time>-<random>-working` while it writes it.
+struct Session {
+    path: PathBuf,
+    lock: PathBuf,
+    /// When it began, in microseconds since 1970, as rustc writes it.
+    began: u64,
+    finished: bool,
+}
+
+/// rustc writes a session's time in base 36.
+fn base36(text: &str) -> Option<u64> {
+    text.chars().try_fold(0u64, |n, c| n.checked_mul(36)?.checked_add(c.to_digit(36)? as u64))
+}
+
+fn sessions(crate_folder: &Path) -> Vec<Session> {
+    let Ok(list) = fs::read_dir(crate_folder) else { return Vec::new() };
+    list.flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let parts: Vec<&str> = name.split('-').collect();
+            let [s, time, random, last] = parts[..] else { return None };
+            if s != "s" {
+                return None;
+            }
+            Some(Session {
+                lock: crate_folder.join(format!("s-{time}-{random}.lock")),
+                began: base36(time)?,
+                finished: last != "working",
+                path: e.path(),
+            })
+        })
+        .collect()
+}
+
+fn remove_tree(path: &Path) -> Option<u64> {
+    let bytes = crate::fsclone::measure(path).1;
+    fs::remove_dir_all(path).ok().map(|_| bytes)
+}
+
+/// A crate folder of incremental state: `<crate>-<hash>`.
+struct CrateFolder {
+    path: PathBuf,
+    name: String,
+    /// When its newest session began.
+    last: SystemTime,
+}
+
+/// Remove the sessions rustc will not read again from each crate folder of
+/// an `incremental` folder, and return the crate folders that are left.
+/// The caller holds Cargo's locks on the build folder.
+fn older_sessions(incremental: &Path, out: &mut Freed) -> Vec<CrateFolder> {
+    let Ok(list) = fs::read_dir(incremental) else { return Vec::new() };
+    let mut folders = Vec::new();
+    for entry in list.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())) {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some((crate_name, _)) = name.rsplit_once('-') else { continue };
+        let all = sessions(&path);
+        let newest = all.iter().filter(|s| s.finished).map(|s| s.began).max();
+        let an_hour_ago = (SystemTime::now() - RECENT).duration_since(UNIX_EPOCH).map(|d| d.as_micros() as u64).unwrap_or(0);
+        for s in &all {
+            // rustc starts from the newest finished session. Unfinished ones
+            // are compiles that died, unless one is running now.
+            let stale = match s.finished {
+                true => Some(s.began) != newest,
+                false => s.began < an_hour_ago,
+            };
+            if !stale {
+                continue;
+            }
+            if let Some(bytes) = remove_tree(&s.path) {
+                let _ = fs::remove_file(&s.lock);
+                out.sessions += 1;
+                out.bytes += bytes;
+            }
+        }
+        let last = match newest {
+            Some(micros) => UNIX_EPOCH + Duration::from_micros(micros),
+            None => entry.metadata().and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH),
+        };
+        folders.push(CrateFolder { path, name: crate_name.to_string(), last });
+    }
+    folders
+}
+
+/// The crate folders of no further use: each that has not been written for
+/// `dormant` while the same crate was compiled since, in another folder,
+/// more than `dormant` after it. A crate nobody edits keeps all of its.
+fn dormant_folders(folders: &[CrateFolder], dormant: Duration) -> Vec<&CrateFolder> {
+    folders
+        .iter()
+        .filter(|f| {
+            let newest = folders.iter().filter(|o| o.name == f.name).map(|o| o.last).max().unwrap_or(f.last);
+            newest.duration_since(f.last).is_ok_and(|gap| gap > dormant)
+        })
+        .collect()
+}
+
+/// Trim a Cargo `target` folder that keeps incremental state from build to
+/// build: older sessions always, replaced test programs, and with `dormant`
+/// the crate folders nothing compiles any more. Build folders with a build
+/// running in them are left alone.
+pub fn trim_target(target: &Path, dormant: Option<Duration>) -> Freed {
+    let mut out = Freed::default();
+    for profile in crate::landed::profiles(target) {
+        let Some(held) = crate::landed::hold_cargo(&profile) else {
+            out.busy.push(profile.display().to_string());
+            continue;
+        };
+        let folders = older_sessions(&profile.join("incremental"), &mut out);
+        if let Some(dormant) = dormant {
+            for f in dormant_folders(&folders, dormant) {
+                if let Some(bytes) = remove_tree(&f.path) {
+                    out.folders += 1;
+                    out.bytes += bytes;
+                }
+            }
+        }
+        for (path, bytes) in crate::landed::superseded(&profile.join("deps")) {
+            if fs::remove_file(&path).is_ok() {
+                out.programs += 1;
+                out.bytes += bytes;
+            }
+        }
+        drop(held);
+    }
+    out
+}
+
+fn slot_target(repo: &Repo, index: usize) -> PathBuf {
+    crate::warm::folder(repo, index).join("target")
+}
+
+/// Trim build slot `index`'s warm folder. The caller holds the slot.
+pub fn trim_slot(repo: &Repo, index: usize) -> Freed {
+    trim_target(&slot_target(repo, index), Some(DORMANT))
+}
+
+/// The build slots that are free now, taken so that nothing builds in them
+/// while they are trimmed, besides `holding`, which the caller has already.
+fn take_free_slots(repo: &Repo, holding: Option<usize>) -> (Vec<(usize, Option<crate::slots::Slot>)>, Vec<usize>) {
+    let mut taken = Vec::new();
+    let mut busy = Vec::new();
+    for index in 0..repo.build_slots() {
+        if Some(index) == holding {
+            taken.push((index, None));
+            continue;
+        }
+        if !crate::warm::folder(repo, index).is_dir() {
+            continue;
+        }
+        match crate::slots::try_index(repo, index, "xt", "trimming build data") {
+            Ok(Some(slot)) => taken.push((index, Some(slot))),
+            _ => busy.push(index),
+        }
+    }
+    (taken, busy)
+}
+
+/// Trim every build slot's warm folder that nothing is building in. With
+/// `all_state`, each loses all of its incremental state, and its next build
+/// compiles each crate it edits in full once.
+pub fn trim_slots(repo: &Repo, all_state: bool) -> Freed {
+    let (taken, busy) = take_free_slots(repo, None);
+    let mut out = Freed::default();
+    for (index, _slot) in &taken {
+        if all_state {
+            for profile in crate::landed::profiles(&slot_target(repo, *index)) {
+                let Some(_held) = crate::landed::hold_cargo(&profile) else {
+                    out.busy.push(profile.display().to_string());
+                    continue;
+                };
+                let incremental = profile.join("incremental");
+                let count = fs::read_dir(&incremental).map(|l| l.count() as u64).unwrap_or(0);
+                if let Some(bytes) = remove_tree(&incremental) {
+                    out.folders += count;
+                    out.bytes += bytes;
+                }
+            }
+        }
+        out.add(trim_slot(repo, *index));
+    }
+    out.busy.extend(busy.iter().map(|i| format!("build slot {i}")));
+    out
+}
+
+/// Remove the kept compiles no folder can use any more, and older ones a
+/// newer compile of the same output replaced.
+pub fn trim_cache(repo: &Repo) -> Freed {
+    let t = crate::rustcache::orphans(repo);
+    Freed { compiles: t.unusable as u64, superseded: t.superseded as u64, bytes: t.bytes, ..Freed::default() }
+}
+
+fn stamp_file(repo: &Repo) -> PathBuf {
+    repo.state.join("housekeep-last")
+}
+
+/// Whether tidying in passing is due, and if so, mark it done now.
+fn due(repo: &Repo) -> bool {
+    let file = stamp_file(repo);
+    let recent = fs::metadata(&file)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| SystemTime::now().duration_since(t).ok())
+        .is_some_and(|age| age < EVERY);
+    if recent {
+        return false;
+    }
+    let _ = fs::write(&file, b"");
+    true
+}
+
+/// After a build in slot `index`, which the caller still holds: trim that
+/// slot's folder, then, at most every few minutes, the compile cache and
+/// the slots nothing is building in, and make room if the volume is short.
+pub fn after_build(repo: &Repo, index: Option<usize>) -> (Freed, Option<Room>) {
+    let mut out = Freed::default();
+    if let Some(index) = index {
+        out.add(trim_slot(repo, index));
+    }
+    if due(repo) {
+        out.add(trim_cache(repo));
+        let (taken, _) = take_free_slots(repo, index);
+        for (i, _slot) in taken.iter().filter(|(i, _)| Some(*i) != index) {
+            out.add(trim_slot(repo, *i));
+        }
+    }
+    (out, make_room(repo, index))
+}
+
+/// What making room did.
+#[derive(Serialize, Clone, Debug)]
+pub struct Room {
+    pub free_before: u64,
+    pub free_after: u64,
+    /// The level it aimed for.
+    pub wanted: u64,
+    pub freed: Freed,
+}
+
+impl Room {
+    pub fn describe(&self) -> String {
+        let what = match self.freed.describe() {
+            s if s.is_empty() => "nothing could be removed".to_string(),
+            s => s,
+        };
+        format!(
+            "The wires' volume had {} free, below its warning level; {what}. It now has {} free{}.",
+            human(self.free_before),
+            human(self.free_after),
+            if self.free_after < self.wanted { ", still short" } else { "" }
+        )
+    }
+}
+
+fn free_now(repo: &Repo) -> u64 {
+    crate::fsclone::volume_info(&repo.cfg.wires_root).map(|v| v.free).unwrap_or(u64::MAX)
+}
+
+/// When the wires' volume is below its warning level, give back room that
+/// builds took for speed, least recently used first, until it is above it
+/// again: kept compiles no folder can use, crate folders nothing compiles,
+/// then kept compiles and the crate folders of slots nothing is building in,
+/// by when each was last used. Nothing used in the last hour is removed.
+/// `holding` is the slot the caller holds. `None` when the volume has room.
+pub fn make_room(repo: &Repo, holding: Option<usize>) -> Option<Room> {
+    let space = crate::volume::space(repo)?;
+    if !space.low {
+        return None;
+    }
+    let wanted = space.minimum.saturating_add(MARGIN);
+    let mut freed = trim_cache(repo);
+    let (taken, busy) = take_free_slots(repo, holding);
+    freed.busy.extend(busy.iter().map(|i| format!("build slot {i}")));
+    // Each slot's build folders, held against builds while they are trimmed.
+    let mut held = Vec::new();
+    let mut candidates: Vec<(SystemTime, PathBuf, bool)> = Vec::new();
+    for (index, _) in &taken {
+        for profile in crate::landed::profiles(&slot_target(repo, *index)) {
+            let Some(locks) = crate::landed::hold_cargo(&profile) else {
+                freed.busy.push(profile.display().to_string());
+                continue;
+            };
+            held.push(locks);
+            let mut f = Freed::default();
+            let folders = older_sessions(&profile.join("incremental"), &mut f);
+            for gone in dormant_folders(&folders, RECENT) {
+                if let Some(bytes) = remove_tree(&gone.path) {
+                    f.folders += 1;
+                    f.bytes += bytes;
+                }
+            }
+            freed.add(f);
+            candidates.extend(folders.into_iter().filter(|f| f.path.exists()).map(|f| (f.last, f.path, false)));
+        }
+    }
+    candidates.extend(crate::rustcache::kept(repo).into_iter().map(|k| (k.last, k.path, true)));
+    candidates.sort_by_key(|(last, _, _)| *last);
+    let recent = SystemTime::now() - RECENT;
+    for (last, path, compile) in candidates {
+        if free_now(repo) >= wanted || last > recent {
+            break;
+        }
+        let removed = match compile {
+            true => crate::rustcache::remove(&path),
+            false => remove_tree(&path),
+        };
+        if let Some(bytes) = removed {
+            freed.bytes += bytes;
+            match compile {
+                true => freed.compiles += 1,
+                false => freed.folders += 1,
+            }
+        }
+    }
+    drop(held);
+    drop(taken);
+    crate::rustcache::tidy_index(repo);
+    Some(Room { free_before: space.free, free_after: free_now(repo), wanted, freed })
+}
+
+/// Whether a command's output says it stopped because the disk was full:
+/// Windows' error 112, or `ENOSPC` elsewhere.
+pub fn says_disk_full(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    lower.contains("os error 112")
+        || lower.contains("not enough space on the disk")
+        || lower.contains("no space left on device")
+        || lower.contains("enospc")
+        || lower.contains("os error 28)")
+}
+
+/// Whether a log file says so, from its last part.
+pub fn log_says_disk_full(log: &Path) -> bool {
+    let Ok(bytes) = fs::read(log) else { return false };
+    let tail = &bytes[bytes.len().saturating_sub(256 * 1024)..];
+    says_disk_full(&String::from_utf8_lossy(tail))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_session_time_is_read_as_rustc_writes_it() {
+        // `hopgc5lvh5` was written on 2 December 2026.
+        let micros = base36("hopgc5lvh5").unwrap();
+        let when = UNIX_EPOCH + Duration::from_micros(micros);
+        assert_eq!(crate::repo::ymd(when.duration_since(UNIX_EPOCH).unwrap().as_secs()), "2026-12-02");
+        assert!(base36("not-base36!").is_none());
+    }
+
+    fn session_name(when: SystemTime, tail: &str) -> String {
+        let mut n = when.duration_since(UNIX_EPOCH).unwrap().as_micros() as u64;
+        let mut digits = Vec::new();
+        while n > 0 {
+            digits.push(std::char::from_digit((n % 36) as u32, 36).unwrap());
+            n /= 36;
+        }
+        format!("s-{}-abc-{tail}", digits.iter().rev().collect::<String>())
+    }
+
+    #[test]
+    fn only_sessions_and_folders_nothing_reads_are_trimmed() {
+        let dir = std::env::temp_dir().join(format!("xt-housekeep-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let incremental = dir.join("target").join("debug").join("incremental");
+        fs::create_dir_all(dir.join("target").join("debug").join("deps")).unwrap();
+        let now = SystemTime::now();
+        let day = Duration::from_secs(86_400);
+        let make = |folder: &str, when: SystemTime, tail: &str| {
+            let name = session_name(when, tail);
+            let path = incremental.join(folder).join(&name);
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.join("dep-graph.bin"), vec![0u8; 1000]).unwrap();
+            let lock = name.rsplit_once('-').unwrap().0.to_string();
+            fs::write(incremental.join(folder).join(format!("{lock}.lock")), b"").unwrap();
+            name
+        };
+        // A crate compiled now in two shapes, each with the session it began from.
+        let lib_old = make("app-aaa", now - Duration::from_secs(600), "h1");
+        let lib_new = make("app-aaa", now - Duration::from_secs(60), "h2");
+        let test_old = make("app-bbb", now - Duration::from_secs(900), "h3");
+        let test_new = make("app-bbb", now - Duration::from_secs(120), "h4");
+        // A shape of it last built three days ago: nothing compiles it now.
+        make("app-ccc", now - 3 * day, "h5");
+        // A crate nobody has edited for a week keeps its only folder.
+        make("quiet-ddd", now - 7 * day, "h6");
+        // A compile that is running now is left alone.
+        let working = make("app-aaa", now, "working");
+
+        let freed = trim_target(&dir.join("target"), Some(DORMANT));
+        assert_eq!(freed.sessions, 2, "{freed:?}");
+        assert_eq!(freed.folders, 1, "{freed:?}");
+        let aaa = incremental.join("app-aaa");
+        assert!(!aaa.join(&lib_old).exists() && aaa.join(&lib_new).exists() && aaa.join(&working).exists());
+        assert!(!aaa.join(format!("{}.lock", lib_old.rsplit_once('-').unwrap().0)).exists());
+        let bbb = incremental.join("app-bbb");
+        assert!(!bbb.join(&test_old).exists() && bbb.join(&test_new).exists());
+        assert!(!incremental.join("app-ccc").exists());
+        assert!(incremental.join("quiet-ddd").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_full_disk_is_told_from_a_failed_check() {
+        assert!(says_disk_full(
+            r"error: failed to write X:\repo\xt\gate\lane\target\fast\deps\rustcDsuDs3\lib.rmeta: There is not enough space on the disk. (os error 112)"
+        ));
+        assert!(says_disk_full("error: could not write output: No space left on device (os error 28)"));
+        assert!(!says_disk_full("test result: FAILED. 3 passed; 1 failed"));
+    }
+}

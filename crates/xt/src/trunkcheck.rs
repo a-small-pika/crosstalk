@@ -1,0 +1,234 @@
+//! Trunk checks: slower checks that run against trunk itself rather than a
+//! merge, such as a release build of what ships. A plug proves only what its
+//! checks test, and checks heavy enough to build what ships would hold up
+//! every plug; these run instead after every few landings, on a schedule, or
+//! when asked, in a build slot like any other heavy build.
+//!
+//! They run in a worktree of their own at a fixed place in Crosstalk's
+//! folder, which is kept between runs and brought up to trunk each time, so
+//! its build output stays warm. It holds real (block-shared) copies of every
+//! file and links to nothing, so no base has to be kept for it.
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+use crate::checks::{self, Check, CheckRun};
+use crate::git::{git, git_ok};
+use crate::repo::{now_unix, Repo};
+use crate::slots;
+
+/// One run of the trunk checks.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Run {
+    pub when_unix: u64,
+    /// The trunk commit that was checked.
+    pub commit: String,
+    pub checks: Vec<CheckRun>,
+    /// Checks left out because trunk changed nothing they cover since the
+    /// last run.
+    #[serde(default)]
+    pub skipped: Vec<String>,
+    pub passed: bool,
+    pub ms: u64,
+}
+
+const KEPT: usize = 100;
+
+fn file(repo: &Repo) -> PathBuf {
+    repo.state.join("trunk-checks.jsonl")
+}
+
+/// The runs on record, oldest first.
+pub fn records(repo: &Repo) -> Vec<Run> {
+    fs::read_to_string(file(repo))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+fn remember(repo: &Repo, run: &Run) {
+    let mut lines: Vec<String> = fs::read_to_string(file(repo)).unwrap_or_default().lines().map(String::from).collect();
+    let Ok(line) = serde_json::to_string(run) else { return };
+    lines.push(line);
+    let from = lines.len().saturating_sub(KEPT);
+    let _ = fs::write(file(repo), lines[from..].join("\n") + "\n");
+}
+
+/// Where the trunk checks run.
+pub fn folder(repo: &Repo) -> PathBuf {
+    repo.cfg.xt_dir.join("check").join("trunk")
+}
+
+/// Bring the trunk-check worktree to `commit`, making it the first time.
+pub fn prepare(repo: &Repo, at: &Path, commit: &str) -> Result<()> {
+    let registered = crate::git::worktrees(&repo.main)
+        .unwrap_or_default()
+        .iter()
+        .any(|w| crate::procs::fold(&w.path) == crate::procs::fold(at));
+    if registered && at.join(".git").is_file() {
+        let none = repo.state.join("no-hooks");
+        fs::create_dir_all(&none)?;
+        let quiet = format!("core.hooksPath={}", none.to_string_lossy().replace('\\', "/"));
+        // Nobody works here: whatever a check left is put back to trunk.
+        // Files Git ignores, the build output among them, stay.
+        git(at, ["-c", quiet.as_str(), "checkout", "--quiet", "--force", "--detach", commit])
+            .context("bringing the trunk-check folder to trunk")?;
+        git(at, ["clean", "-fdq"])?;
+        return Ok(());
+    }
+    if registered {
+        let _ = git(&repo.main, ["worktree", "remove", "--force", "--force", &at.to_string_lossy()]);
+    }
+    if at.exists() {
+        crate::wire::remove_worktree(repo, at).ok();
+        let _ = fs::remove_dir_all(at);
+    }
+    // Every folder a real copy: nothing links into a base that may go.
+    crate::wire::materialize(repo, at, commit, None, true, false).context("making the trunk-check folder")?;
+    Ok(())
+}
+
+/// Run the trunk checks against trunk as it is now. With `if_due`, nothing
+/// is done when the last run already checked this trunk commit. Returns the
+/// run, or why there was none.
+pub fn run(repo: &Repo, if_due: bool) -> Result<std::result::Result<Run, String>> {
+    if repo.cfg.trunk_checks.is_empty() {
+        bail!("no trunk checks are configured: `xt init --trunk-check \"<command>\"` adds one");
+    }
+    let Some(turn) = slots::try_named_as(repo, "trunk-check", "trunk", "preparing")? else {
+        return Ok(Err("trunk checks are already running".into()));
+    };
+    turn.say("preparing");
+    let started = Instant::now();
+    let trunk = repo.trunk_commit()?;
+    let last = records(repo).pop();
+    if if_due && last.as_ref().is_some_and(|l| l.commit == trunk) {
+        return Ok(Err(format!("trunk is still at {}, which was checked last time", &trunk[..10.min(trunk.len())])));
+    }
+    // Limited checks run when trunk changed what they cover since last time.
+    let changed: Option<Vec<String>> = last.as_ref().filter(|l| git_ok(&repo.main, ["cat-file", "-e", &l.commit])).and_then(|l| {
+        git(&repo.main, ["diff", "--name-only", "--no-renames", "-z", &l.commit, &trunk])
+            .ok()
+            .map(|out| out.split('\0').filter(|f| !f.is_empty()).map(String::from).collect())
+    });
+    let (wanted, skipped): (Vec<Check>, Vec<Check>) = repo
+        .cfg
+        .trunk_checks
+        .iter()
+        .cloned()
+        .partition(|c| changed.as_ref().map(|files| c.applies(files)).unwrap_or(true));
+    let at = folder(repo);
+    prepare(repo, &at, &trunk)?;
+    let logs = repo.state.join("logs");
+    fs::create_dir_all(&logs)?;
+    let env = crate::cache::prepare(repo);
+    let id = format!("{}-{}", now_unix(), std::process::id());
+    let limit = Duration::from_secs(match repo.cfg.trunk_check_timeout_secs {
+        0 => 7200,
+        n => n,
+    });
+    let mut ran = Vec::new();
+    for (i, check) in wanted.iter().enumerate() {
+        let log = logs.join(format!("trunk-check-{id}-{i}.log"));
+        let out = fs::File::create(&log)?;
+        turn.say(&format!("check {} of {}: {}", i + 1, wanted.len(), check.run));
+        let _slot = slots::acquire_slot(repo, "trunk", &format!("trunk check: {}", check.run))?;
+        let mut cmd = slots::shell(&check.run);
+        crate::cache::apply(&mut cmd, &env);
+        let mut child = cmd
+            .current_dir(&at)
+            .stdin(Stdio::null())
+            .stdout(out.try_clone()?)
+            .stderr(out)
+            .spawn()
+            .with_context(|| format!("could not run `{}`", check.run))?;
+        let began = Instant::now();
+        let passed = loop {
+            if let Some(status) = child.try_wait()? {
+                break status.success();
+            }
+            if began.elapsed() > limit {
+                slots::kill_tree(child.id());
+                let _ = child.wait();
+                use std::io::Write;
+                if let Ok(mut f) = fs::OpenOptions::new().append(true).open(&log) {
+                    let _ = writeln!(f, "\nStopped: the check ran longer than {} seconds.", limit.as_secs());
+                }
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        };
+        ran.push(CheckRun {
+            command: check.run.clone(),
+            seconds: began.elapsed().as_secs(),
+            passed,
+            log,
+            runs: 1,
+            failures: u32::from(!passed),
+            own: false,
+        });
+    }
+    let result = Run {
+        when_unix: now_unix(),
+        passed: ran.iter().all(|c| c.passed),
+        commit: trunk,
+        checks: ran,
+        skipped: skipped.iter().map(Check::describe).collect(),
+        ms: started.elapsed().as_millis() as u64,
+    };
+    remember(repo, &result);
+    // Everyone reads the notes: a failure on trunk is news for every agent.
+    let _ = crate::notes::add(repo, "trunk-checks", describe(&result, now_unix()).trim_end(), &crate::ident::Author::tool("xt check"));
+    Ok(Ok(result))
+}
+
+/// One run in a line or two.
+pub fn describe(run: &Run, now: u64) -> String {
+    let short = &run.commit[..run.commit.len().min(10)];
+    let when = checks::ago(now.saturating_sub(run.when_unix));
+    let mut out = match run.passed {
+        true => format!("Trunk checks passed on {short}, {when} ago:"),
+        false => format!("Trunk checks FAILED on {short}, {when} ago:"),
+    };
+    for c in &run.checks {
+        match c.passed {
+            true => out.push_str(&format!(" `{}` ({} s);", c.command, c.seconds)),
+            false => out.push_str(&format!(" `{}` failed after {} s, log {};", c.command, c.seconds, c.log.display())),
+        }
+    }
+    if run.checks.is_empty() {
+        out.push_str(" nothing they cover changed since the last run;");
+    }
+    out.pop();
+    out.push_str(".\n");
+    out
+}
+
+/// After a landing: start the trunk checks in the background when the
+/// repository asks for them every so many landings and that many have
+/// landed since the last run. Returns whether they were started.
+pub fn start_if_due(repo: &Repo) -> bool {
+    let every = repo.cfg.trunk_check_every as usize;
+    if every == 0 || repo.cfg.trunk_checks.is_empty() {
+        return false;
+    }
+    let since = records(repo).pop().map(|r| r.when_unix).unwrap_or(0);
+    let landed = checks::records(repo).iter().filter(|r| r.state == "landed" && r.when_unix >= since).count();
+    if landed < every {
+        return false;
+    }
+    // Already running: it will see this landing next time.
+    match slots::try_named(repo, "trunk-check") {
+        Ok(Some(free)) => drop(free),
+        _ => return false,
+    }
+    let Ok(me) = std::env::current_exe() else { return false };
+    let mut cmd = std::process::Command::new(me);
+    cmd.args(["check", "--if-due"]).current_dir(&repo.main);
+    crate::procs::spawn_detached(&mut cmd).is_ok()
+}

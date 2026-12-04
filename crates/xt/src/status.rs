@@ -1,0 +1,405 @@
+//! `xt status`: where you are, and what state each wire is in.
+
+use anyhow::Result;
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+use crate::git::git;
+use crate::repo::{is_inside, now_unix, Repo, Tier};
+use crate::wire::{self, Listed};
+
+#[derive(Serialize)]
+pub struct WireStatus {
+    pub name: String,
+    pub path: PathBuf,
+    pub branch: String,
+    /// "wire" or "adopted".
+    pub kind: &'static str,
+    /// Files changed or untracked, not yet committed.
+    pub uncommitted: usize,
+    /// Commits the wire has that trunk lacks.
+    pub ahead: u64,
+    /// Commits trunk has that the wire lacks.
+    pub behind: u64,
+    pub age_days: u64,
+    /// Some process has this folder, or something inside it, open.
+    pub in_use: bool,
+    /// What is using it, in words.
+    pub in_use_by: Option<String>,
+    /// The processes using it, as far as they can be named.
+    pub holders: Vec<wire::Holder>,
+    /// What it was started from, when not trunk.
+    pub from: Option<String>,
+    /// It has landed since it was made, and holds nothing else.
+    pub landed: bool,
+    /// It holds nothing that trunk lacks and nothing uses it: `xt gc
+    /// --landed` removes it.
+    pub removable: bool,
+    /// It landed while in use, and goes as soon as nothing uses it.
+    pub queued: bool,
+    /// What it owns on the volume, as `xt du` last measured it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owns: Option<u64>,
+    /// Folders outside it that hold its output (`xt scratch add`), with
+    /// their size now; `None` for one that is gone.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub scratch: Vec<(PathBuf, Option<u64>)>,
+}
+
+/// What `xt du` measured, kept so that `xt status` can show it without
+/// taking a minute to measure again.
+#[derive(Serialize, Deserialize, Default, Clone)]
+pub struct Measured {
+    /// Each wire: (name, bytes it owns, when measured).
+    pub wires: Vec<(String, u64, u64)>,
+    /// Crosstalk's own folders: (what, bytes owned, when measured).
+    pub folders: Vec<(String, u64, u64)>,
+}
+
+fn measured_file(repo: &Repo) -> PathBuf {
+    repo.state.join("du.json")
+}
+
+pub fn measured(repo: &Repo) -> Measured {
+    std::fs::read(measured_file(repo)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+/// Keep what `xt du` measured. Wires that are gone are forgotten.
+pub fn save_measured(repo: &Repo, wires: &[(String, u64)], folders: &[(String, u64)]) {
+    let now = now_unix();
+    let names: Vec<String> = repo.records().into_iter().map(|r| r.name).collect();
+    let mut m = measured(repo);
+    m.wires.retain(|(n, _, _)| names.contains(n) && !wires.iter().any(|(w, _)| w == n));
+    m.wires.extend(wires.iter().map(|(n, b)| (n.clone(), *b, now)));
+    if !folders.is_empty() {
+        m.folders = folders.iter().map(|(n, b)| (n.clone(), *b, now)).collect();
+    }
+    if let Ok(bytes) = serde_json::to_vec(&m) {
+        let _ = std::fs::write(measured_file(repo), bytes);
+    }
+}
+
+#[derive(Serialize)]
+pub struct Report {
+    pub tier: Tier,
+    /// "main folder", "wire <name>" or "outside the repository's folders".
+    pub here: String,
+    pub wires: Vec<WireStatus>,
+    /// Worktrees of the repository that Crosstalk does not manage.
+    pub others: Vec<Listed>,
+    /// The most recent plug that reached the checks or landed, with what it ran.
+    pub last_plug: Option<crate::checks::Record>,
+    /// Files kept with the last plug's landing as evidence.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub last_plug_evidence: Vec<PathBuf>,
+    /// The most recent run of the trunk checks, when there are any.
+    pub last_trunk_check: Option<crate::trunkcheck::Run>,
+    /// Trunk checks are configured.
+    pub trunk_checks: bool,
+    /// Room on the wires' volume.
+    pub volume: Option<crate::volume::Space>,
+    /// How many tasks are not done, when that could be read.
+    pub open_tasks: Option<usize>,
+    /// When `xt du` last measured the wires.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub measured_unix: Option<u64>,
+    /// When the volume is short: what holds most of it, as last measured,
+    /// largest first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub largest: Vec<(String, u64)>,
+}
+
+pub fn gather(repo: &Repo, cwd: &Path) -> Result<Report> {
+    let records = repo.records();
+    let here = match wire::locate(repo, cwd) {
+        Some((root, _)) => match records.iter().find(|r| r.path == root) {
+            Some(r) => format!("wire {}", r.name),
+            None => "a wire".to_string(),
+        },
+        None if is_inside(cwd, &repo.main) => "main folder".to_string(),
+        None => "outside the repository's folders".to_string(),
+    };
+    let trunk = repo.trunk_commit().unwrap_or_default();
+    let (managed, others): (Vec<Listed>, Vec<Listed>) =
+        wire::list(repo)?.into_iter().partition(|w| w.kind != "unregistered");
+    // Where each worktree stands, so a wire level with trunk needs no count.
+    let heads: Vec<(PathBuf, String)> = crate::git::worktrees(&repo.main)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|w| (w.path, w.head))
+        .collect();
+    let now = now_unix();
+    let users = wire::Users::look(repo);
+    let landings = crate::checks::records(repo);
+    let sizes = measured(repo);
+    // Read while the wires are looked at: they need none of it.
+    let (wires, (open_tasks, volume)) = rayon::join(
+        || {
+            managed
+                .into_par_iter()
+                .map(|w| {
+                    let uncommitted = wire::status(&w.path, &[]).map(|s| s.lines().count()).unwrap_or(0);
+                    let level = heads.iter().any(|(p, h)| *p == w.path && !trunk.is_empty() && *h == trunk);
+                    let counts = match level {
+                        true => "0 0".to_string(),
+                        false => git(&w.path, ["rev-list", "--left-right", "--count", &format!("{trunk}...HEAD")])
+                            .unwrap_or_default(),
+                    };
+                    let mut nums = counts.split_whitespace().filter_map(|n| n.parse::<u64>().ok());
+                    let (behind, ahead) = (nums.next().unwrap_or(0), nums.next().unwrap_or(0));
+                    let record = records.iter().find(|r| r.path == w.path);
+                    let created = record.map(|r| r.created_unix).unwrap_or(now);
+                    let from = record.and_then(|r| r.from.clone());
+                    let scratch = record
+                        .map(|r| {
+                            r.scratch
+                                .iter()
+                                .map(|p| (p.clone(), p.exists().then(|| crate::fsclone::measure(p).1)))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let owns = sizes.wires.iter().find(|(n, _, _)| *n == w.name).map(|(_, b, _)| *b);
+                    let used = users.of_named(&w.path);
+                    let clean = uncommitted == 0 && ahead == 0;
+                    let landed = clean
+                        && landings.iter().any(|r| r.wire == w.name && r.state == "landed" && r.when_unix >= created);
+                    WireStatus {
+                        in_use: used.is_some(),
+                        in_use_by: used.as_ref().map(|u| u.describe()),
+                        holders: used.map(|u| u.holders).unwrap_or_default(),
+                        from,
+                        landed,
+                        removable: false,
+                        queued: record.is_some_and(|r| r.remove_when_free.is_some()),
+                        owns,
+                        scratch,
+                        name: w.name,
+                        path: w.path,
+                        branch: w.branch,
+                        kind: w.kind,
+                        uncommitted,
+                        ahead,
+                        behind,
+                        age_days: now.saturating_sub(created) / 86_400,
+                    }
+                })
+                .map(|mut s| {
+                    s.removable = s.uncommitted == 0 && s.ahead == 0 && !s.in_use && s.kind == "wire";
+                    s
+                })
+                .collect::<Vec<_>>()
+        },
+        || {
+            let open = crate::tasks::list(repo).ok().map(|all| all.iter().filter(|t| t.is_open()).count());
+            (open, crate::volume::space(repo))
+        },
+    );
+    let last_plug = landings.last().cloned();
+    let last_trunk_check = crate::trunkcheck::records(repo).pop();
+    let measured_unix = sizes.wires.iter().map(|(_, _, when)| *when).min();
+    let largest = match volume.as_ref().is_some_and(|v| v.low) {
+        false => Vec::new(),
+        true => {
+            let mut all: Vec<(String, u64)> = sizes
+                .wires
+                .iter()
+                .map(|(n, b, _)| (format!("wire {n}"), *b))
+                .chain(sizes.folders.iter().map(|(n, b, _)| (n.clone(), *b)))
+                .chain(wires.iter().flat_map(|w| {
+                    w.scratch.iter().filter_map(move |(p, b)| b.map(|b| (format!("{}'s scratch {}", w.name, p.display()), b)))
+                }))
+                .filter(|(_, b)| *b >= 256 << 20)
+                .collect();
+            all.sort_by(|a, b| b.1.cmp(&a.1));
+            all.truncate(5);
+            all
+        }
+    };
+    Ok(Report {
+        tier: repo.tier(),
+        here,
+        wires,
+        others,
+        last_plug_evidence: last_plug.as_ref().map(|r| crate::evidence::of(repo, &r.commit)).unwrap_or_default(),
+        last_plug,
+        last_trunk_check,
+        trunk_checks: !repo.cfg.trunk_checks.is_empty(),
+        volume,
+        open_tasks,
+        measured_unix,
+        largest,
+    })
+}
+
+/// The wires in the order to show them: each one that others were started
+/// from is followed by those, indented, so a lane group reads as one.
+fn grouped(wires: &[WireStatus]) -> Vec<(usize, &WireStatus)> {
+    fn parent_of<'a>(w: &'a WireStatus, wires: &[WireStatus]) -> Option<&'a str> {
+        w.from.as_deref().filter(|f| *f != w.name && wires.iter().any(|o| o.name == *f))
+    }
+    fn visit<'a>(w: &'a WireStatus, depth: usize, wires: &'a [WireStatus], out: &mut Vec<(usize, &'a WireStatus)>) {
+        if out.iter().any(|(_, seen)| seen.name == w.name) || depth > 8 {
+            return;
+        }
+        out.push((depth, w));
+        for child in wires.iter().filter(|c| parent_of(c, wires) == Some(w.name.as_str())) {
+            visit(child, depth + 1, wires, out);
+        }
+    }
+    let mut out: Vec<(usize, &WireStatus)> = Vec::new();
+    for w in wires.iter().filter(|w| parent_of(w, wires).is_none()) {
+        visit(w, 0, wires, &mut out);
+    }
+    // Anything left over is in a loop of `from`s: shown as it is.
+    for w in wires {
+        if !out.iter().any(|(_, seen)| seen.name == w.name) {
+            out.push((0, w));
+        }
+    }
+    out
+}
+
+pub fn render(report: &Report, all: bool) -> String {
+    let mut out = String::new();
+    out.push_str(match report.tier {
+        Tier::Shared => "Storage: SHARED. Wires share blocks with their base.\n",
+        Tier::Plain => "Storage: PLAIN. Every wire is a full copy; `xt doctor` explains why.\n",
+    });
+    out.push_str(&format!("You are in: {}\n", report.here));
+    if report.wires.is_empty() {
+        out.push_str("No wires yet. `xt wire new <name>` makes one.\n");
+    }
+    for (depth, w) in grouped(&report.wires) {
+        let work = match w.uncommitted {
+            0 => "clean".to_string(),
+            n => format!("{n} uncommitted"),
+        };
+        let versus = match (w.ahead, w.behind) {
+            (0, 0) => "level with trunk".to_string(),
+            (a, 0) => format!("{a} ahead of trunk"),
+            (0, b) => format!("{b} behind trunk"),
+            (a, b) => format!("{a} ahead, {b} behind trunk"),
+        };
+        let age = match w.age_days {
+            0 => "today".to_string(),
+            1 => "1 day old".to_string(),
+            n => format!("{n} days old"),
+        };
+        let fate = match (w.landed, w.queued, w.removable) {
+            (_, true, _) => "  landed, goes when nothing uses it",
+            (true, _, true) => "  landed, removable",
+            (true, _, false) => "  landed",
+            _ => "",
+        };
+        // Lanes sit under the wire they came from.
+        let indent = "  ".repeat(depth);
+        let name = format!("{indent}{}", w.name);
+        out.push_str(&format!(
+            "  {:<26} {:<16} {:<26} {:<11}{}{}{}{}\n",
+            name,
+            work,
+            versus,
+            age,
+            w.owns.map(|b| format!("  owns {}", crate::repo::human(b))).unwrap_or_default(),
+            if w.in_use { "  IN USE" } else { "" },
+            match (&w.from, w.kind) {
+                (Some(from), _) => format!("  (from {from})"),
+                (None, "adopted") => "  (adopted)".to_string(),
+                _ => String::new(),
+            },
+            fate,
+        ));
+        for (path, bytes) in &w.scratch {
+            let size = bytes.map(crate::repo::human).unwrap_or_else(|| "gone".into());
+            out.push_str(&format!("      {indent}scratch {} ({size})\n", path.display()));
+        }
+        // Who holds it, so that a leftover can be told from live work.
+        if w.in_use {
+            for h in w.holders.iter().take(3) {
+                out.push_str(&format!("      {}\n", h.describe()));
+            }
+            match w.holders.len() {
+                0 => out.push_str(&format!("      {}\n", w.in_use_by.as_deref().unwrap_or(""))),
+                n if n > 3 => out.push_str(&format!("      and {} more (`xt wire drop {} --dry-run` lists them)\n", n - 3, w.name)),
+                _ => {}
+            }
+            if w.holders.iter().any(|h| h.stoppable) {
+                out.push_str(&format!(
+                    "      Some of these were started by something that has ended: `xt wire drop {} --stop-orphans` stops them.\n",
+                    w.name
+                ));
+            }
+        }
+    }
+    if let Some(when) = report.measured_unix {
+        out.push_str(&format!(
+            "What each wire owns is as `xt du` measured it {} ago.\n",
+            crate::checks::ago(now_unix().saturating_sub(when))
+        ));
+    }
+    let groups: Vec<&str> = report
+        .wires
+        .iter()
+        .filter(|w| report.wires.iter().any(|c| c.from.as_deref() == Some(w.name.as_str()) && c.name != w.name))
+        .map(|w| w.name.as_str())
+        .collect();
+    if !groups.is_empty() {
+        out.push_str(&format!(
+            "Lane groups: {}. `xt wire drop <wire> --group` removes one, lanes first.\n",
+            groups.join(", ")
+        ));
+    }
+    let removable = report.wires.iter().filter(|w| w.landed && w.removable && !w.queued).count();
+    if removable > 0 {
+        out.push_str(&format!(
+            "{removable} wire(s) have landed and hold nothing else: `xt gc --landed` removes them.\n"
+        ));
+    }
+    if let Some(last) = &report.last_plug {
+        out.push_str(&crate::checks::describe_last(last, &report.last_plug_evidence, now_unix()));
+    }
+    match (&report.last_trunk_check, report.trunk_checks) {
+        (Some(run), _) => out.push_str(&crate::trunkcheck::describe(run, now_unix())),
+        (None, true) => out.push_str("Trunk checks: configured, not run yet. `xt check` runs them.\n"),
+        (None, false) => {}
+    }
+    if let Some(space) = &report.volume {
+        for line in crate::volume::advice(space) {
+            out.push_str(&format!("Disk: {line}\n"));
+        }
+        if space.low {
+            match report.largest.is_empty() {
+                true => out.push_str("Disk: `xt du` measures what each wire and Crosstalk folder holds; status then names the largest.\n"),
+                false => out.push_str(&format!(
+                    "Disk: largest, as last measured: {}.\n",
+                    report
+                        .largest
+                        .iter()
+                        .map(|(what, b)| format!("{what} {}", crate::repo::human(*b)))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )),
+            }
+        }
+    }
+    if report.open_tasks == Some(0) {
+        out.push_str(
+            "No open tasks. Working to a written plan? File its pieces with `xt task add \"<title>\"`, or all at once with `xt task import <plan.md>`.\n",
+        );
+    }
+    if !report.others.is_empty() {
+        if all {
+            out.push_str("Other worktrees, not managed by Crosstalk:\n");
+            for w in &report.others {
+                out.push_str(&format!("  {:<34} {}\n", w.name, w.branch));
+            }
+        } else {
+            out.push_str(&format!(
+                "{} other worktree(s) not managed by Crosstalk (`xt status --all` lists them).\n",
+                report.others.len()
+            ));
+        }
+    }
+    out
+}

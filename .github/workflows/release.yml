@@ -1,0 +1,46 @@
+name: Release
+
+# Push a tag such as v0.5.0 to publish xt.exe for it.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test
+        run: cargo test --release --locked
+      - name: Check the tag matches the version
+        shell: pwsh
+        run: |
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ("v$version" -ne "${{ github.ref_name }}") { throw "tag ${{ github.ref_name }} does not match version $version" }
+      - name: Package
+        shell: pwsh
+        run: |
+          $name = "xt-${{ github.ref_name }}-x86_64-pc-windows-msvc"
+          New-Item -ItemType Directory $name | Out-Null
+          Copy-Item target\release\xt.exe, README.md, LICENSE $name
+          Compress-Archive -Path $name -DestinationPath "$name.zip"
+          (Get-FileHash "$name.zip" -Algorithm SHA256).Hash.ToLower() + "  $name.zip" | Out-File -Encoding ascii "$name.zip.sha256"
+      - name: Publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $name = "xt-${{ github.ref_name }}-x86_64-pc-windows-msvc"
+          # The release notes are this version's section of CHANGELOG.md.
+          $heading = "## " + "${{ github.ref_name }}".TrimStart("v")
+          $lines = Get-Content CHANGELOG.md
+          $start = [array]::IndexOf($lines, $heading)
+          if ($start -lt 0) { throw "CHANGELOG.md has no section '$heading'" }
+          $end = $start + 1
+          while ($end -lt $lines.Count -and -not $lines[$end].StartsWith("## ")) { $end++ }
+          $lines[($start + 1)..($end - 1)] | Out-File -Encoding utf8 notes.md
+          gh release create "${{ github.ref_name }}" "$name.zip" "$name.zip.sha256" --title "Crosstalk ${{ github.ref_name }}" --notes-file notes.md --prerelease

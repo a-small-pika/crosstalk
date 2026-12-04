@@ -1,0 +1,2954 @@
+//! End-to-end tests: each one builds a small Git repository in a temporary
+//! folder and drives the real `xt` program against it.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+static NEXT: AtomicU32 = AtomicU32::new(0);
+
+struct Lab {
+    root: PathBuf,
+    repo: PathBuf,
+}
+
+impl Lab {
+    /// A repository with `src/`, `docs/` and a top-level file, one commit.
+    fn new(name: &str) -> Lab {
+        let root = std::env::temp_dir().join(format!(
+            "xt-test-{}-{}-{name}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::create_dir_all(repo.join("docs").join("guide")).unwrap();
+        fs::write(repo.join("README.md"), "readme\n").unwrap();
+        fs::write(repo.join("src").join("lib.txt"), "one\n").unwrap();
+        fs::write(repo.join("src").join("other.txt"), "other\n").unwrap();
+        for i in 0..5 {
+            fs::write(repo.join("docs").join(format!("d{i}.md")), format!("doc {i}\n")).unwrap();
+            fs::write(repo.join("docs").join("guide").join(format!("g{i}.md")), format!("guide {i}\n")).unwrap();
+        }
+        let lab = Lab { root, repo };
+        lab.git(&lab.repo, &["init", "-q", "-b", "main"]);
+        for (k, v) in [("user.name", "Tester"), ("user.email", "t@example.com"), ("core.autocrlf", "false")] {
+            lab.git(&lab.repo, &["config", k, v]);
+        }
+        lab.git(&lab.repo, &["add", "-A"]);
+        lab.git(&lab.repo, &["commit", "-q", "-m", "base"]);
+        lab
+    }
+
+    fn git(&self, cwd: &Path, args: &[&str]) -> String {
+        let mut out = Command::new("git").current_dir(cwd).args(args).output().unwrap();
+        // A virus scanner can hold a file Git has just written for a moment
+        // (on hosted Windows runners): try again before calling it a failure.
+        for _ in 0..5 {
+            if out.status.success() || !String::from_utf8_lossy(&out.stderr).contains("Permission denied") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            out = Command::new("git").current_dir(cwd).args(args).output().unwrap();
+        }
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn xt(&self, cwd: &Path, args: &[&str]) -> Output {
+        // Cargo as on a developer's machine: plain output, so that tests can
+        // look for words in what it prints, and incremental builds on. CI
+        // changes both, and Cargo 1.100 turns incremental off when `CI` is set.
+        Command::new(env!("CARGO_BIN_EXE_xt"))
+            .current_dir(cwd)
+            .env("CARGO_TERM_COLOR", "never")
+            .env_remove("CARGO_INCREMENTAL")
+            .env_remove("CI")
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    /// Run `xt` and require success; returns stdout.
+    fn ok(&self, cwd: &Path, args: &[&str]) -> String {
+        let out = self.xt(cwd, args);
+        assert!(
+            out.status.success(),
+            "xt {args:?} failed: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).to_string()
+    }
+
+    fn wire(&self, name: &str) -> PathBuf {
+        self.ok(&self.repo, &["wire", "new", name, "--verify"]);
+        self.repo.join(".claude").join("worktrees").join(name)
+    }
+
+    fn base_tree(&self) -> PathBuf {
+        let bases = self.root.join("repo.xt").join("base");
+        let newest = fs::read_dir(bases)
+            .unwrap()
+            .flatten()
+            .max_by_key(|e| e.metadata().and_then(|m| m.modified()).unwrap())
+            .unwrap();
+        newest.path().join("tree")
+    }
+
+    fn commit_all(&self, cwd: &Path, message: &str) {
+        self.git(cwd, &["add", "-A"]);
+        self.git(cwd, &["commit", "-q", "-m", message]);
+    }
+}
+
+impl Drop for Lab {
+    fn drop(&mut self) {
+        // Bases are write-protected; lift that before deleting the folder.
+        if cfg!(windows) {
+            let _ = Command::new("icacls")
+                .arg(&self.root)
+                .args(["/remove:d", "*S-1-1-0", "/T", "/C", "/Q"])
+                .output();
+        } else {
+            let _ = Command::new("chmod").args(["-R", "u+w"]).arg(&self.root).output();
+        }
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn append(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    fs::OpenOptions::new().append(true).open(path)?.write_all(text.as_bytes())
+}
+
+#[test]
+fn wire_is_a_clean_worktree_and_can_be_dropped() {
+    let lab = Lab::new("basic");
+    lab.ok(&lab.repo, &["init"]);
+    let wire = lab.wire("alpha");
+    assert_eq!(lab.git(&wire, &["status", "--porcelain"]), "");
+    assert_eq!(lab.git(&wire, &["branch", "--show-current"]), "wire/alpha");
+    assert!(lab.ok(&lab.repo, &["wire", "list"]).contains("alpha"));
+
+    // Uncommitted work blocks removal.
+    append(&wire.join("src").join("lib.txt"), "edit\n").unwrap();
+    assert!(!lab.xt(&lab.repo, &["wire", "drop", "alpha"]).status.success());
+    lab.git(&wire, &["checkout", "--", "."]);
+    lab.ok(&lab.repo, &["wire", "drop", "alpha"]);
+    assert!(!wire.exists());
+}
+
+#[test]
+fn folder_link_protects_the_base_until_owned() {
+    let lab = Lab::new("link");
+    lab.ok(&lab.repo, &["init", "--link", "docs"]);
+    let wire = lab.wire("alpha");
+    let doc = wire.join("docs").join("guide").join("g1.md");
+    assert_eq!(fs::read_to_string(&doc).unwrap(), "guide 1\n");
+    assert_eq!(lab.git(&wire, &["status", "--porcelain"]), "");
+
+    assert!(append(&doc, "nope\n").is_err(), "a write through a folder link must fail");
+    assert!(fs::remove_file(&doc).is_err(), "a delete through a folder link must fail");
+
+    lab.ok(&wire, &["own", "docs/guide/g1.md"]);
+    append(&doc, "mine\n").unwrap();
+    assert_eq!(lab.git(&wire, &["status", "--porcelain"]), "M docs/guide/g1.md");
+    let base_copy = lab.base_tree().join("docs").join("guide").join("g1.md");
+    assert_eq!(fs::read_to_string(base_copy).unwrap(), "guide 1\n");
+
+    // Removal never follows a link into the base.
+    lab.git(&wire, &["checkout", "--", "."]);
+    lab.ok(&lab.repo, &["wire", "drop", "alpha"]);
+    assert!(lab.base_tree().join("docs").join("d0.md").is_file());
+}
+
+#[test]
+fn hard_links_are_visible_protected_and_ownable() {
+    let lab = Lab::new("hard");
+    lab.ok(&lab.repo, &["init", "--hardlink", "--real", "src"]);
+    let wire = lab.wire("alpha");
+    let doc = wire.join("docs").join("d2.md");
+    assert!(doc.is_file() && !fs::symlink_metadata(wire.join("docs")).unwrap().file_type().is_symlink());
+
+    assert!(append(&doc, "nope\n").is_err(), "a hard-linked file must refuse in-place writes");
+    append(&wire.join("src").join("lib.txt"), "fine\n").expect("a real folder is writable");
+    append(&wire.join("README.md"), "fine\n").expect("top-level files are writable");
+
+    lab.ok(&wire, &["own", "docs/d2.md"]);
+    append(&doc, "mine\n").unwrap();
+    assert!(append(&wire.join("docs").join("d3.md"), "nope\n").is_err(), "neighbours stay protected");
+
+    fs::remove_file(wire.join("docs").join("d4.md")).expect("deleting a hard link is allowed");
+    let base = lab.base_tree().join("docs");
+    assert_eq!(fs::read_to_string(base.join("d2.md")).unwrap(), "doc 2\n");
+    assert!(base.join("d4.md").is_file());
+
+    lab.ok(&wire, &["own", "--deep", "docs/guide"]);
+    append(&wire.join("docs").join("guide").join("g0.md"), "mine\n").unwrap();
+}
+
+#[test]
+fn plug_lands_and_the_main_folder_follows() {
+    let lab = Lab::new("plug");
+    lab.ok(&lab.repo, &["init", "--check", "git --version"]);
+    let wire = lab.wire("alpha");
+    append(&wire.join("src").join("lib.txt"), "two\n").unwrap();
+    lab.commit_all(&wire, "add two");
+
+    let out = lab.ok(&wire, &["plug", "--keep-wire"]);
+    assert!(out.contains("Landed"), "{out}");
+    // A landing says exactly what was run, and that nothing else was.
+    assert!(out.contains("`git --version`") && out.contains("Nothing else was tested"), "{out}");
+    assert_eq!(fs::read_to_string(lab.repo.join("src").join("lib.txt")).unwrap(), "one\ntwo\n");
+    assert_eq!(lab.git(&lab.repo, &["rev-parse", "HEAD"]), lab.git(&lab.repo, &["rev-parse", "refs/crosstalk/trunk"]));
+    assert!(lab.ok(&wire, &["plug", "--keep-wire"]).contains("Nothing to plug"));
+}
+
+#[test]
+fn plug_refuses_conflicts_and_failing_checks() {
+    let lab = Lab::new("refuse");
+    lab.ok(&lab.repo, &["init"]);
+    let (a, b) = (lab.wire("a"), lab.wire("b"));
+    fs::write(a.join("src").join("lib.txt"), "from a\n").unwrap();
+    lab.commit_all(&a, "a");
+    fs::write(b.join("src").join("lib.txt"), "from b\n").unwrap();
+    lab.commit_all(&b, "b");
+    lab.ok(&a, &["plug", "--keep-wire"]);
+
+    let conflict = lab.xt(&b, &["plug", "--keep-wire"]);
+    assert_eq!(conflict.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&conflict.stdout).contains("src/lib.txt"));
+    assert_eq!(lab.xt(&b, &["sync"]).status.code(), Some(2));
+    fs::write(b.join("src").join("lib.txt"), "from a and b\n").unwrap();
+    lab.commit_all(&b, "resolve");
+
+    // A failing check leaves trunk where it was.
+    lab.ok(&lab.repo, &["init", "--check", "exit 1"]);
+    let trunk = lab.git(&lab.repo, &["rev-parse", "refs/crosstalk/trunk"]);
+    assert_eq!(lab.xt(&b, &["plug", "--keep-wire"]).status.code(), Some(3));
+    assert_eq!(lab.git(&lab.repo, &["rev-parse", "refs/crosstalk/trunk"]), trunk);
+
+    // A check stopped by a full disk is said to be that, not a failure of the work.
+    lab.ok(&lab.repo, &["init", "--check", "echo No space left on device && exit 1"]);
+    let full = lab.xt(&b, &["plug", "--keep-wire"]);
+    assert_eq!(full.status.code(), Some(3));
+    let said = String::from_utf8_lossy(&full.stdout).to_string();
+    assert!(said.contains("volume filled up") && said.contains("not at fault") && !said.starts_with("Check failed"), "{said}");
+    assert_eq!(lab.git(&lab.repo, &["rev-parse", "refs/crosstalk/trunk"]), trunk);
+    let status = lab.ok(&b, &["status"]);
+    assert!(status.contains("Not a failed check"), "{status}");
+
+    lab.ok(&lab.repo, &["init", "--check", "git --version"]);
+    assert!(lab.ok(&b, &["plug", "--keep-wire"]).contains("Landed"));
+}
+
+#[test]
+fn a_check_that_runs_too_long_is_stopped() {
+    let lab = Lab::new("timeout");
+    let slow = if cfg!(windows) { "ping -n 30 127.0.0.1" } else { "sleep 30" };
+    lab.ok(&lab.repo, &["init", "--check", slow, "--check-timeout", "1"]);
+    let wire = lab.wire("alpha");
+    append(&wire.join("src").join("lib.txt"), "two\n").unwrap();
+    lab.commit_all(&wire, "add two");
+
+    let started = std::time::Instant::now();
+    let out = lab.xt(&wire, &["plug", "--keep-wire"]);
+    assert_eq!(out.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("ran longer than"));
+    assert!(started.elapsed().as_secs() < 20, "the check was not stopped promptly");
+}
+
+#[test]
+fn notes_keep_every_entry_from_concurrent_writers() {
+    let lab = Lab::new("notes");
+    lab.ok(&lab.repo, &["init"]);
+    // More writers than the old retry limit could cope with.
+    let writers: Vec<_> = (0..12)
+        .map(|i| {
+            Command::new(env!("CARGO_BIN_EXE_xt"))
+                .current_dir(&lab.repo)
+                .args(["note", "add", "race", &format!("writer {i}")])
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    for mut w in writers {
+        assert!(w.wait().unwrap().success());
+    }
+    let text = lab.ok(&lab.repo, &["note", "show", "race"]);
+    for i in 0..12 {
+        assert!(text.contains(&format!("writer {i}")), "{text}");
+    }
+    assert!(lab.ok(&lab.repo, &["note", "search", "WRITER 2"]).contains("race"));
+    assert!(!lab.repo.join("race.md").exists(), "notes live outside the checkout");
+}
+
+#[test]
+fn checkpoint_brings_back_discarded_work() {
+    let lab = Lab::new("checkpoint");
+    lab.ok(&lab.repo, &["init"]);
+    let wire = lab.wire("alpha");
+    append(&wire.join("src").join("lib.txt"), "unsaved\n").unwrap();
+    fs::write(wire.join("new.txt"), "scratch\n").unwrap();
+    let head = lab.git(&wire, &["rev-parse", "HEAD"]);
+
+    lab.ok(&wire, &["checkpoint"]);
+    lab.git(&wire, &["checkout", "--", "."]);
+    fs::remove_file(wire.join("new.txt")).unwrap();
+    lab.ok(&wire, &["checkpoint", "--restore"]);
+
+    assert_eq!(fs::read_to_string(wire.join("src").join("lib.txt")).unwrap(), "one\nunsaved\n");
+    assert!(wire.join("new.txt").is_file());
+    assert_eq!(lab.git(&wire, &["rev-parse", "HEAD"]), head, "a checkpoint never moves the branch");
+    // The work comes back as it was: an edit is an edit, a new file is untracked.
+    assert_eq!(lab.git(&wire, &["diff", "--cached", "--name-only"]), "", "restoring stages nothing");
+    let status = lab.git(&wire, &["status", "--porcelain"]);
+    assert!(status.contains("M src/lib.txt") && status.contains("?? new.txt"), "{status}");
+}
+
+#[test]
+fn gc_removes_debris_and_landed_wires() {
+    let lab = Lab::new("gc");
+    lab.ok(&lab.repo, &["init"]);
+    let wire = lab.wire("alpha");
+    append(&wire.join("src").join("lib.txt"), "two\n").unwrap();
+    lab.commit_all(&wire, "add two");
+    lab.ok(&wire, &["plug", "--keep-wire"]);
+
+    let debris = lab.root.join("repo.xt").join("gate").join("left-behind");
+    fs::create_dir_all(&debris).unwrap();
+    let out = lab.ok(&lab.repo, &["gc", "--landed"]);
+    assert!(!debris.exists(), "{out}");
+    assert!(!wire.exists(), "a landed, clean wire is removed: {out}");
+}
+
+#[test]
+fn build_slots_make_jobs_take_turns() {
+    let lab = Lab::new("slots");
+    lab.ok(&lab.repo, &["init", "--build-slots", "1"]);
+    let job: &[&str] = if cfg!(windows) { &["ping", "-n", "3", "127.0.0.1"] } else { &["sleep", "2"] };
+    let started = std::time::Instant::now();
+    let jobs: Vec<_> = (0..2)
+        .map(|_| {
+            Command::new(env!("CARGO_BIN_EXE_xt"))
+                .current_dir(&lab.repo)
+                .args(["build", "--"])
+                .args(job)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    for mut j in jobs {
+        assert!(j.wait().unwrap().success());
+    }
+    assert!(started.elapsed().as_millis() >= 3500, "two 2-second jobs with one slot finished too fast");
+}
+
+#[test]
+fn search_finds_words_and_names_in_trunk_other_wires_and_notes() {
+    let lab = Lab::new("search");
+    fs::write(lab.repo.join("src").join("atlas.rs"), "pub fn load_texture_atlas() {}\nstruct AtlasPage;\n").unwrap();
+    lab.commit_all(&lab.repo, "atlas");
+    lab.ok(&lab.repo, &["init"]);
+
+    // One wire commits; another only has uncommitted work, checkpointed.
+    let alpha = lab.wire("alpha");
+    fs::write(alpha.join("src").join("packer.rs"), "fn pack_rects() {\n    // the quokka heuristic\n}\n").unwrap();
+    lab.commit_all(&alpha, "packer");
+    let beta = lab.wire("beta");
+    append(&beta.join("src").join("lib.txt"), "zebrafish pending\n").unwrap();
+    lab.ok(&beta, &["checkpoint"]);
+    lab.ok(&lab.repo, &["note", "add", "glossary", "the wombat module owns paging"]);
+
+    let find = |args: &[&str]| lab.ok(&lab.repo, &[&["search"], args].concat());
+    let trunk = find(&["atlas"]);
+    assert!(trunk.contains("trunk") && trunk.contains("src/atlas.rs:1"), "{trunk}");
+    let other = find(&["quokka"]);
+    assert!(other.contains("wire alpha") && other.contains("src/packer.rs:2"), "{other}");
+    let pending = find(&["zebrafish"]);
+    assert!(pending.contains("wire beta") && pending.contains("src/lib.txt"), "{pending}");
+    let note = find(&["wombat"]);
+    assert!(note.contains("notes") && note.contains("glossary.md"), "{note}");
+
+    // Declared names, and joined words in either spelling.
+    let symbol = find(&["pack_rects", "--what", "symbols"]);
+    assert!(symbol.contains("[fn] pack_rects") && symbol.contains("wire alpha"), "{symbol}");
+    assert!(find(&["Atlas", "--what", "symbols"]).contains("[struct] AtlasPage"));
+    assert!(find(&["LoadTextureAtlas", "--what", "text"]).contains("src/atlas.rs"));
+    assert!(find(&["texture", "--what", "text"]).contains("src/atlas.rs"));
+
+    // Narrowing by place, and nothing found.
+    assert!(find(&["quokka", "--in", "trunk"]).contains("Nothing found"));
+    assert!(find(&["quokka", "--in", "alpha"]).contains("src/packer.rs"));
+    assert!(find(&["nosuchwordanywhere"]).contains("Nothing found"));
+    assert!(find(&["quokka", "--json"]).contains("\"place\": \"wire alpha\""));
+
+    // A later commit is found without rebuilding anything by hand.
+    fs::write(alpha.join("src").join("late.txt"), "the narwhal arrived\n").unwrap();
+    lab.commit_all(&alpha, "late");
+    assert!(lab.ok(&beta, &["search", "narwhal"]).contains("wire alpha"));
+
+    let rebuilt = lab.ok(&lab.repo, &["index", "--rebuild"]);
+    assert!(rebuilt.contains("declared names") && rebuilt.contains("wire alpha"), "{rebuilt}");
+    assert!(find(&["quokka"]).contains("src/packer.rs:2"));
+}
+
+#[test]
+fn search_reads_large_source_files_and_says_what_it_left_out() {
+    let lab = Lab::new("bigsearch");
+    // Over a megabyte of ordinary source, with one name at the very end.
+    let mut big = "    let total = left + right; // filler\n".repeat(30_000);
+    big.push_str("pub fn far_down_the_file() {}\n");
+    assert!(big.len() > 1_000_000);
+    fs::write(lab.repo.join("src").join("big.rs"), &big).unwrap();
+    // Over a megabyte of encoded data, which is not worth indexing.
+    let encoded = format!("{}\n", "QUJD".repeat(19)).repeat(20_000);
+    fs::write(lab.repo.join("src").join("blob.b64"), encoded).unwrap();
+    lab.commit_all(&lab.repo, "big files");
+    lab.ok(&lab.repo, &["init"]);
+
+    let found = lab.ok(&lab.repo, &["search", "far_down_the_file"]);
+    assert!(found.contains("src/big.rs:30001") && found.contains("[fn] far_down_the_file"), "{found}");
+    assert!(found.contains("Not searched: 1 large"), "{found}");
+    let none = lab.ok(&lab.repo, &["search", "nosuchwordanywhere"]);
+    assert!(none.contains("Nothing found") && none.contains("Not searched: 1 large"), "{none}");
+    assert!(!lab.ok(&lab.repo, &["search", "nosuchwordanywhere", "--in", "notes"]).contains("Not searched"));
+
+    let listed = lab.ok(&lab.repo, &["index", "--skipped"]);
+    assert!(listed.contains("src/blob.b64") && !listed.contains("big.rs"), "{listed}");
+    let totals = lab.ok(&lab.repo, &["index"]);
+    assert!(totals.contains("1 large text file"), "{totals}");
+}
+
+#[test]
+fn tasks_track_status_owner_and_progress() {
+    let lab = Lab::new("tasks");
+    lab.ok(&lab.repo, &["init"]);
+    assert!(lab.ok(&lab.repo, &["task", "list"]).contains("No tasks yet"));
+    assert!(lab.ok(&lab.repo, &["task", "add", "Port the loader", "--note", "from the old engine"]).contains("Created t1"));
+    assert!(lab.ok(&lab.repo, &["task", "add", "Write docs"]).contains("Created t2"));
+
+    let wire = lab.wire("alpha");
+    let claimed = lab.ok(&wire, &["task", "claim", "t1"]);
+    assert!(claimed.contains("status doing") && claimed.contains("owner alpha"), "{claimed}");
+    lab.ok(&wire, &["task", "update", "t1", "--progress", "40", "--note", "parser done"]);
+    let list = lab.ok(&lab.repo, &["task", "list"]);
+    assert!(list.contains("t1") && list.contains("doing") && list.contains("40%") && list.contains("alpha"), "{list}");
+    assert!(list.contains("t2") && list.contains("todo"), "{list}");
+
+    assert!(!lab.xt(&wire, &["task", "update", "t1", "--status", "nearly"]).status.success());
+    assert!(!lab.xt(&wire, &["task", "update", "t9", "--progress", "5"]).status.success());
+
+    let done = lab.ok(&wire, &["task", "done", "t1", "--note", "merged"]);
+    assert!(done.contains("status done") && done.contains("progress 100%"), "{done}");
+    let open = lab.ok(&lab.repo, &["task", "list"]);
+    assert!(!open.contains("Port the loader") && open.contains("1 finished"), "{open}");
+    assert!(lab.ok(&lab.repo, &["task", "list", "--all"]).contains("Port the loader"));
+    let shown = lab.ok(&lab.repo, &["task", "show", "t1"]);
+    assert!(shown.contains("alpha [model not given · session not given]: 40%; parser done"), "{shown}");
+    assert!(shown.contains("main [model not given · session not given]: created"), "{shown}");
+
+    // Tasks are not notes, but search finds both.
+    assert!(!lab.ok(&lab.repo, &["note", "list"]).contains("task-"));
+    assert!(lab.ok(&lab.repo, &["search", "loader", "--in", "notes"]).contains("task-t1.md"));
+
+    // Several agents adding at once each get their own number.
+    let adders: Vec<_> = (0..4)
+        .map(|i| {
+            Command::new(env!("CARGO_BIN_EXE_xt"))
+                .current_dir(&lab.repo)
+                .args(["task", "add", &format!("parallel {i}")])
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    for mut a in adders {
+        assert!(a.wait().unwrap().success());
+    }
+    let all = lab.ok(&lab.repo, &["task", "list", "--all"]);
+    for id in ["t3", "t4", "t5", "t6"] {
+        assert!(all.contains(id), "{all}");
+    }
+    for i in 0..4 {
+        assert!(all.contains(&format!("parallel {i}")), "{all}");
+    }
+}
+
+#[test]
+fn the_notes_page_follows_every_note_and_task_change() {
+    let lab = Lab::new("web");
+    lab.ok(&lab.repo, &["init"]);
+    let page = lab.repo.join(".git").join("crosstalk").join("web").join("index.html");
+    let read = || fs::read_to_string(&page).unwrap();
+
+    // On request, even with nothing stored yet.
+    let printed = lab.ok(&lab.repo, &["web"]);
+    // The same file, however its folders are spelled (short 8.3 names or long).
+    assert_eq!(fs::canonicalize(printed.trim()).unwrap(), fs::canonicalize(&page).unwrap());
+    assert!(read().contains("\"notes\":[]"));
+
+    // Changes made from a wire write the page by themselves.
+    let wire = lab.wire("pager");
+    lab.ok(&wire, &["task", "add", "Port the loader"]);
+    assert!(read().contains("Port the loader"));
+    lab.ok(&wire, &["task", "claim", "t1"]);
+    assert!(read().contains("\"owner\":\"pager\""), "{}", read());
+    lab.ok(&wire, &["note", "add", "glossary", "wombats own </script> paging"]);
+    let html = read();
+    assert!(html.contains("wombats own \\u003c/script> paging"));
+    assert!(html.contains("Port the loader"), "a note write keeps the tasks");
+    assert_eq!(html.matches("</script>").count(), 2, "only the page's own script blocks end");
+
+    // Nothing is left behind from writing it.
+    let left: Vec<_> = fs::read_dir(page.parent().unwrap()).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert_eq!(left, vec![std::ffi::OsString::from("index.html")]);
+}
+
+/// `xt` with extra environment variables and optional stdin.
+fn xt_env(cwd: &Path, args: &[&str], env: &[(&str, &Path)], stdin: &str) -> Output {
+    use std::io::Write;
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_xt"));
+    cmd.current_dir(cwd).args(args).stdin(std::process::Stdio::piped());
+    cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn commands_xt_runs_keep_caches_and_temporary_files_in_the_cache_folder() {
+    let lab = Lab::new("cache");
+    let cache = lab.root.join("cache");
+    lab.ok(&lab.repo, &["init", "--cache-dir", cache.to_str().unwrap()]);
+
+    // The Cargo home in use until now, with downloads and unpacked sources.
+    let old = lab.root.join("old-cargo");
+    for (rel, text) in [
+        ("registry/index/x/config.json", "index"),
+        ("registry/cache/x/a-1.0.crate", "crate"),
+        ("registry/src/x/a-1.0/lib.rs", "unpacked"),
+        ("git/db/dep/HEAD", "ref"),
+        ("config.toml", "[net]\n"),
+    ] {
+        fs::create_dir_all(old.join(rel).parent().unwrap()).unwrap();
+        fs::write(old.join(rel), text).unwrap();
+    }
+    let show_env: &[&str] = if cfg!(windows) { &["build", "--", "cmd", "/c", "set"] } else { &["build", "--", "env"] };
+    let env = [("CARGO_HOME", old.as_path())];
+    let out = xt_env(&lab.repo, show_env, &env, "");
+    assert!(out.status.success(), "{}", text(&out));
+    let printed = String::from_utf8_lossy(&out.stdout).to_string();
+    let home = cache.join("cargo");
+    for line in [format!("CARGO_HOME={}", home.display()), format!("TEMP={}", cache.join("tmp").display())] {
+        assert!(printed.lines().any(|l| l.eq_ignore_ascii_case(&line)), "no `{line}` in:\n{printed}");
+    }
+    assert!(String::from_utf8_lossy(&out.stderr).contains("copying Cargo's downloads"), "{}", text(&out));
+    for rel in ["registry/index/x/config.json", "registry/cache/x/a-1.0.crate", "git/db/dep/HEAD", "config.toml"] {
+        assert!(home.join(rel).is_file(), "{rel} was not copied");
+    }
+    assert!(!home.join("registry/src").exists(), "unpacked sources are made again, not copied");
+
+    // Copied once only.
+    let again = xt_env(&lab.repo, show_env, &env, "");
+    assert!(!String::from_utf8_lossy(&again.stderr).contains("copying"), "{}", text(&again));
+
+    // A Claude Code session gets the same folders for its own shell commands.
+    let env_file = lab.root.join("session-env.sh");
+    let input = serde_json::json!({ "cwd": lab.repo }).to_string();
+    let hook = xt_env(&lab.repo, &["hook", "session-start"], &[("CLAUDE_ENV_FILE", env_file.as_path())], &input);
+    assert!(hook.status.success(), "{}", text(&hook));
+    let lines = fs::read_to_string(&env_file).unwrap();
+    assert!(lines.contains(&format!("export CARGO_HOME='{}'", home.display())), "{lines}");
+    assert!(lines.contains(&format!("export TMP='{}'", cache.join("tmp").display())), "{lines}");
+
+    // Turned off, commands get the machine's own settings back.
+    lab.ok(&lab.repo, &["init", "--cache-dir", "none"]);
+    let off = String::from_utf8_lossy(&xt_env(&lab.repo, show_env, &env, "").stdout).to_string();
+    assert!(off.lines().any(|l| l.eq_ignore_ascii_case(&format!("CARGO_HOME={}", old.display()))), "{off}");
+}
+
+#[test]
+fn antigravity_gets_a_plugin_that_starts_the_mcp_server() {
+    use serde_json::json;
+    let lab = Lab::new("agy");
+    lab.ok(&lab.repo, &["init"]);
+    lab.ok(&lab.repo, &["agents", "install", "--antigravity"]);
+    let plugin = lab.repo.join(".agents").join("plugins").join("crosstalk");
+    let config: serde_json::Value = serde_json::from_str(&fs::read_to_string(plugin.join("mcp_config.json")).unwrap()).unwrap();
+    let args = config["mcpServers"]["crosstalk"]["args"].as_array().unwrap();
+    assert_eq!((args[0].as_str(), args[1].as_str()), (Some("mcp"), Some("--repo")), "{config}");
+    assert!(plugin.join("plugin.json").is_file());
+    assert_eq!(lab.git(&lab.repo, &["status", "--porcelain"]), "", "the plugin is not work to commit");
+
+    // Wires get it, still without anything to commit.
+    let wire = lab.wire("agy");
+    assert!(wire.join(".agents/plugins/crosstalk/mcp_config.json").is_file());
+    assert_eq!(lab.git(&wire, &["status", "--porcelain"]), "");
+
+    // Started outside the repository, the server serves the one it was told.
+    let replies = mcp_session_with(
+        &lab.root,
+        &["mcp", "--repo", lab.repo.to_str().unwrap()],
+        &[
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "status", "arguments": {} } }),
+        ],
+    );
+    let status = &replies[1]["result"];
+    assert_eq!(status["isError"], json!(false), "{status}");
+    assert!(status["content"][0]["text"].as_str().unwrap().contains("agy"), "{status}");
+
+    // A later install without the flag keeps it current.
+    fs::write(plugin.join("mcp_config.json"), "{}").unwrap();
+    lab.ok(&lab.repo, &["agents", "install"]);
+    assert!(fs::read_to_string(plugin.join("mcp_config.json")).unwrap().contains("--repo"));
+}
+
+fn text(out: &Output) -> String {
+    format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+}
+
+#[cfg(windows)]
+#[test]
+fn drop_refuses_a_wire_that_a_process_is_using() {
+    let lab = Lab::new("inuse");
+    lab.ok(&lab.repo, &["init"]);
+    let wire = lab.wire("alpha");
+    // Something working inside the wire, as an agent session or a terminal would be.
+    let mut busy = Command::new("ping")
+        .args(["-n", "30", "127.0.0.1"])
+        .current_dir(&wire)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let plan = lab.xt(&lab.repo, &["wire", "drop", "alpha", "--dry-run"]);
+    assert_eq!(plan.status.code(), Some(4), "a preview of a refused removal says so in its exit code");
+    assert!(text(&plan).contains("BLOCKED") && text(&plan).contains("using the wire"), "{}", text(&plan));
+    let refused = lab.xt(&lab.repo, &["wire", "drop", "alpha"]);
+    assert!(!refused.status.success() && text(&refused).contains("in use"), "{}", text(&refused));
+    let forced = lab.xt(&lab.repo, &["wire", "drop", "alpha", "--force"]);
+    assert!(!forced.status.success(), "force must not remove a wire that is in use");
+    assert!(wire.join("src").join("lib.txt").is_file(), "nothing may be removed");
+    assert_eq!(lab.git(&wire, &["status", "--porcelain"]), "");
+
+    busy.kill().unwrap();
+    busy.wait().unwrap();
+    lab.ok(&lab.repo, &["wire", "drop", "alpha"]);
+    assert!(!wire.exists());
+}
+
+#[test]
+fn a_forced_drop_saves_the_uncommitted_work_first() {
+    let lab = Lab::new("force");
+    lab.ok(&lab.repo, &["init"]);
+    let wire = lab.wire("alpha");
+    append(&wire.join("src").join("lib.txt"), "unsaved idea\n").unwrap();
+    fs::write(wire.join("new.txt"), "scratch\n").unwrap();
+
+    let plan = lab.xt(&lab.repo, &["wire", "drop", "alpha", "--dry-run"]);
+    assert_eq!(plan.status.code(), Some(4));
+    assert!(text(&plan).contains("BLOCKED") && text(&plan).contains("2 uncommitted"), "{}", text(&plan));
+    let as_json = lab.xt(&lab.repo, &["wire", "drop", "alpha", "--dry-run", "--json"]);
+    assert_eq!(as_json.status.code(), Some(4));
+    assert!(text(&as_json).contains("\"blocked\": true"), "{}", text(&as_json));
+    // With force the same removal would go ahead, so the preview succeeds.
+    let forced = lab.ok(&lab.repo, &["wire", "drop", "alpha", "--dry-run", "--force"]);
+    assert!(!forced.contains("BLOCKED") && forced.contains("saved as a checkpoint first"), "{forced}");
+    assert!(wire.join("new.txt").is_file(), "a dry run changes nothing");
+    assert!(!lab.xt(&lab.repo, &["wire", "drop", "alpha"]).status.success());
+
+    let out = lab.ok(&lab.repo, &["wire", "drop", "alpha", "--force"]);
+    assert!(out.contains("saved first"), "{out}");
+    assert!(!wire.exists());
+    let saved = lab.git(&lab.repo, &["show", "refs/crosstalk/keep/alpha:src/lib.txt"]);
+    assert!(saved.contains("unsaved idea"), "{saved}");
+    assert_eq!(lab.git(&lab.repo, &["show", "refs/crosstalk/keep/alpha:new.txt"]), "scratch");
+}
+
+#[test]
+fn drop_keeps_a_branch_until_its_commits_are_on_trunk() {
+    let lab = Lab::new("branch");
+    lab.ok(&lab.repo, &["init"]);
+    let wire = lab.wire("alpha");
+    append(&wire.join("src").join("lib.txt"), "two\n").unwrap();
+    lab.commit_all(&wire, "add two");
+
+    let plan = lab.ok(&lab.repo, &["wire", "drop", "alpha", "--dry-run"]);
+    assert!(plan.contains("kept, because 1 commit"), "{plan}");
+    let out = lab.ok(&lab.repo, &["wire", "drop", "alpha"]);
+    assert!(out.contains("is kept: 1 commit"), "{out}");
+    assert_eq!(lab.git(&lab.repo, &["branch", "--list", "wire/alpha"]).trim(), "wire/alpha");
+
+    // Once the work is on trunk, the branch goes with the wire.
+    let wire = lab.wire("beta");
+    append(&wire.join("src").join("other.txt"), "more\n").unwrap();
+    lab.commit_all(&wire, "more");
+    lab.ok(&wire, &["plug", "--keep-wire"]);
+    let out = lab.ok(&lab.repo, &["wire", "drop", "beta"]);
+    assert!(out.contains("was deleted"), "{out}");
+    assert_eq!(lab.git(&lab.repo, &["branch", "--list", "wire/beta"]), "");
+}
+
+#[test]
+fn status_says_where_you_are_and_how_each_wire_stands() {
+    let lab = Lab::new("status");
+    lab.ok(&lab.repo, &["init"]);
+    let wire = lab.wire("alpha");
+    append(&wire.join("src").join("lib.txt"), "two\n").unwrap();
+    lab.commit_all(&wire, "add two");
+    append(&wire.join("src").join("other.txt"), "pending\n").unwrap();
+    let plain = lab.root.join("plain-worktree");
+    lab.git(&lab.repo, &["worktree", "add", "-q", "-b", "side", plain.to_str().unwrap()]);
+
+    let from_main = lab.ok(&lab.repo, &["status"]);
+    assert!(from_main.contains("You are in: main folder"), "{from_main}");
+    assert!(from_main.contains("1 uncommitted") && from_main.contains("1 ahead of trunk"), "{from_main}");
+    assert!(from_main.contains("1 other worktree(s)") && !from_main.contains("plain-worktree"), "{from_main}");
+    assert!(lab.ok(&lab.repo, &["status", "--all"]).contains("plain-worktree"));
+    assert!(lab.ok(&wire, &["status"]).contains("You are in: wire alpha"));
+
+    let json = lab.ok(&lab.repo, &["status", "--json"]);
+    for field in ["\"here\"", "\"uncommitted\": 1", "\"ahead\": 1", "\"behind\": 0", "\"in_use\"", "\"others\""] {
+        assert!(json.contains(field), "missing {field} in {json}");
+    }
+}
+
+/// Run one MCP session in `cwd`: send each message, return the replies in order.
+fn mcp_session(cwd: &Path, messages: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    mcp_session_with(cwd, &["mcp"], messages)
+}
+
+fn mcp_session_with(cwd: &Path, args: &[&str], messages: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    use std::io::Write;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_xt"))
+        .current_dir(cwd)
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for m in messages {
+        writeln!(stdin, "{m}").unwrap();
+    }
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    String::from_utf8_lossy(&out.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+}
+
+/// Call tools one after another; returns each one's text and whether it failed.
+fn mcp_calls(cwd: &Path, calls: &[(&str, serde_json::Value)]) -> Vec<(String, bool)> {
+    let messages: Vec<serde_json::Value> = calls
+        .iter()
+        .enumerate()
+        .map(|(i, (name, args))| {
+            serde_json::json!({ "jsonrpc": "2.0", "id": i, "method": "tools/call", "params": { "name": name, "arguments": args } })
+        })
+        .collect();
+    mcp_session(cwd, &messages)
+        .iter()
+        .map(|r| {
+            let result = &r["result"];
+            (result["content"][0]["text"].as_str().unwrap_or("").to_string(), result["isError"].as_bool().unwrap_or(true))
+        })
+        .collect()
+}
+
+#[test]
+fn mcp_offers_every_tool_and_acts_on_a_named_wire_from_the_main_folder() {
+    use serde_json::json;
+    let lab = Lab::new("mcp");
+    lab.ok(&lab.repo, &["init"]);
+
+    let hello = mcp_session(
+        &lab.repo,
+        &[
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+        ],
+    );
+    let told = hello[0]["result"]["instructions"].as_str().unwrap();
+    for word in ["status", "plug", "sync", "search", "task", "checkpoint", "xt build", "xt lock"] {
+        assert!(told.contains(word), "the server's instructions do not mention {word}");
+    }
+    let tools = hello[1]["result"]["tools"].as_array().unwrap();
+    let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(
+        names,
+        [
+            "status", "wire_new", "plug", "sync", "own", "checkpoint", "note_add", "note_search", "search", "task_list",
+            "task_add", "task_update", "wire_drop", "wire_checks", "scratch_add", "evidence_add", "wire_describe"
+        ]
+    );
+    for t in tools {
+        assert!(t["description"].as_str().unwrap().len() > 40 && t["inputSchema"]["type"] == "object", "{t}");
+    }
+
+    // The server runs in the main folder, as it does when a session starts there.
+    let first = mcp_calls(
+        &lab.repo,
+        &[
+            ("wire_new", json!({ "name": "viamcp", "description": "a wire made through the MCP server to test every tool it offers", "model": "m-mcp", "session": "s-mcp" })),
+            ("status", json!({ "all": true })),
+            ("task_add", json!({ "title": "Port the loader", "wire": "viamcp" })),
+            ("task_update", json!({ "id": "t1", "status": "doing", "progress": 30, "wire": "viamcp" })),
+            ("task_list", json!({})),
+            ("note_add", json!({ "topic": "glossary", "text": "the wombat module owns paging", "wire": "viamcp" })),
+            ("note_search", json!({ "query": "wombat" })),
+            ("search", json!({ "query": "wombat" })),
+            ("search", json!({ "skipped": true })),
+        ],
+    );
+    for (i, (text, failed)) in first.iter().enumerate() {
+        assert!(!failed, "call {i} failed: {text}");
+    }
+    assert!(first[1].0.contains("viamcp"), "{}", first[1].0);
+    assert!(first[3].0.contains("viamcp") && first[3].0.contains("30"), "{}", first[3].0);
+    assert!(first[4].0.contains("Port the loader"), "{}", first[4].0);
+    assert!(first[7].0.contains("glossary.md"), "{}", first[7].0);
+
+    let wire = lab.repo.join(".claude").join("worktrees").join("viamcp");
+    fs::write(wire.join("src").join("fresh.txt"), "made through mcp\n").unwrap();
+    let saved = mcp_calls(&lab.repo, &[("checkpoint", json!({ "wire": "viamcp" })), ("plug", json!({}))]);
+    assert!(!saved[0].1 && saved[0].0.contains("Saved the uncommitted work"), "{}", saved[0].0);
+    assert!(saved[1].1 && saved[1].0.contains("`wire`"), "without a wire, plug says how to name one: {}", saved[1].0);
+
+    lab.commit_all(&wire, "fresh");
+    let landed = mcp_calls(
+        &lab.repo,
+        &[
+            ("plug", json!({ "wire": "viamcp", "keep_wire": true })),
+            ("sync", json!({ "wire": "viamcp" })),
+            ("own", json!({ "wire": "viamcp", "paths": ["src"] })),
+            ("own", json!({})),
+            ("checkpoint", json!({ "wire": "nosuchwire" })),
+            ("wire_drop", json!({ "name": "viamcp", "dry_run": true })),
+            ("no_such_tool", json!({})),
+            ("wire_checks", json!({ "wire": "viamcp", "add": ["git --version"] })),
+            ("scratch_add", json!({ "wire": "viamcp", "path": lab.root.join("viamcp-runs").to_str().unwrap() })),
+            ("evidence_add", json!({ "files": [lab.repo.join("README.md").to_str().unwrap()] })),
+        ],
+    );
+    for (i, (said, failed)) in landed.iter().enumerate().skip(7) {
+        assert!(!failed, "call {i} failed: {said}");
+    }
+    assert!(landed[7].0.contains("git --version") && landed[9].0.contains("README.md"), "{:?}", &landed[7..]);
+    assert!(!landed[0].1 && landed[0].0.contains("Landed on trunk"), "{}", landed[0].0);
+    // The plug made a merge commit on trunk, which the wire now picks up.
+    assert!(!landed[1].1 && landed[1].0.contains("trunk"), "{}", landed[1].0);
+    assert!(!landed[2].1, "{}", landed[2].0);
+    assert!(landed[3].1 && landed[4].1 && landed[4].0.contains("nosuchwire"), "{:?}", &landed[3..5]);
+    assert!(!landed[5].1 && wire.is_dir(), "a dry run removes nothing: {}", landed[5].0);
+    assert!(landed[6].1 && landed[6].0.contains("unknown tool"));
+    assert!(lab.repo.join("src").join("fresh.txt").is_file(), "the main folder followed the plug");
+}
+
+#[test]
+fn agents_install_keeps_the_written_instructions_current() {
+    let lab = Lab::new("agents");
+    lab.ok(&lab.repo, &["init"]);
+    let agents = lab.repo.join("AGENTS.md");
+    let section = lab.ok(&lab.repo, &["agents", "instructions"]);
+    for word in ["xt plug", "xt sync", "xt own", "xt search", "xt task claim", "xt checkpoint", "xt wire drop", "xt lock"] {
+        assert!(section.contains(word), "the instructions do not mention {word}");
+    }
+
+    // Not written unless asked for.
+    lab.ok(&lab.repo, &["agents", "install"]);
+    assert!(!agents.exists());
+    lab.ok(&lab.repo, &["agents", "install", "--instructions"]);
+    assert_eq!(fs::read_to_string(&agents).unwrap(), section);
+
+    // A section written by an earlier xt is noticed and replaced where it stands.
+    let old = "# Project\n\nHouse rules.\n\n## Working in this repository (Crosstalk)\n\n- an old rule\n\n## Style\n\nTabs.\n";
+    fs::write(&agents, old).unwrap();
+    assert!(lab.ok(&lab.repo, &["doctor"]).contains("xt agents install"));
+    lab.ok(&lab.repo, &["agents", "install"]);
+    let now = fs::read_to_string(&agents).unwrap();
+    assert!(now.starts_with("# Project\n\nHouse rules.\n\n## Working in this repository (Crosstalk)\n"), "{now}");
+    assert!(now.ends_with("\n\n## Style\n\nTabs.\n") && !now.contains("an old rule") && now.contains("xt search"), "{now}");
+    assert!(!lab.ok(&lab.repo, &["doctor"]).contains("earlier xt"));
+}
+
+/// The line of `xt status` about one wire.
+fn status_line(lab: &Lab, name: &str) -> String {
+    let status = lab.ok(&lab.repo, &["status"]);
+    status.lines().find(|l| l.trim_start().starts_with(name)).unwrap_or_default().to_string()
+}
+
+#[cfg(windows)]
+#[test]
+fn status_and_dry_run_see_use_anywhere_inside_a_wire() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let lab = Lab::new("inuse-deep");
+    lab.ok(&lab.repo, &["init"]);
+    let wire = lab.wire("alpha");
+    lab.wire("beta");
+    let dry_run = || lab.xt(&lab.repo, &["wire", "drop", "alpha", "--dry-run"]);
+    assert!(!status_line(&lab, "alpha").contains("IN USE"));
+    assert_eq!(dry_run().status.code(), Some(0));
+
+    // A process working in a subfolder of the wire, not in its top folder.
+    let mut busy = Command::new("ping")
+        .args(["-n", "30", "127.0.0.1"])
+        .current_dir(wire.join("src"))
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    assert!(status_line(&lab, "alpha").contains("IN USE"), "{}", status_line(&lab, "alpha"));
+    assert!(!status_line(&lab, "beta").contains("IN USE"), "only the wire in use is marked");
+    let plan = dry_run();
+    assert_eq!(plan.status.code(), Some(4));
+    assert!(text(&plan).contains("BLOCKED: a process is using the wire"), "{}", text(&plan));
+    busy.kill().unwrap();
+    busy.wait().unwrap();
+
+    // No process works in the wire, but one holds a file in it open: this
+    // test. The holder is named, with the file.
+    let held = fs::OpenOptions::new().read(true).share_mode(1).open(wire.join("README.md")).unwrap();
+    assert!(status_line(&lab, "alpha").contains("IN USE"), "{}", status_line(&lab, "alpha"));
+    let plan = dry_run();
+    assert_eq!(plan.status.code(), Some(4));
+    let me = format!("pid {} ", std::process::id());
+    assert!(text(&plan).contains(&me) && text(&plan).contains("holds README.md open"), "{}", text(&plan));
+    assert!(lab.ok(&lab.repo, &["status"]).contains("holds README.md open"), "status names it too");
+    assert!(!lab.xt(&lab.repo, &["wire", "drop", "alpha"]).status.success(), "the real removal agrees");
+    drop(held);
+
+    // Looking changed nothing, and a free wire is free again.
+    assert!(!status_line(&lab, "alpha").contains("IN USE"));
+    assert_eq!(dry_run().status.code(), Some(0));
+    assert_eq!(lab.git(&wire, &["status", "--porcelain"]), "");
+    lab.ok(&lab.repo, &["wire", "drop", "alpha"]);
+    assert!(!wire.exists());
+}
+
+#[test]
+fn drop_names_the_ignored_files_it_deletes() {
+    let lab = Lab::new("ignored");
+    fs::write(lab.repo.join(".gitignore"), "target/\n*.local\n").unwrap();
+    lab.commit_all(&lab.repo, "ignore build output");
+    lab.ok(&lab.repo, &["init"]);
+    // Settings the wire is given from the main folder are not worth a mention.
+    lab.ok(&lab.repo, &["agents", "install"]);
+    let wire = lab.wire("alpha");
+    assert!(wire.join(".claude").join("settings.local.json").is_file());
+    let plan = lab.ok(&lab.repo, &["wire", "drop", "alpha", "--dry-run"]);
+    assert!(!plan.contains("Ignored by Git"), "{plan}");
+
+    fs::create_dir_all(wire.join("target")).unwrap();
+    fs::write(wire.join("target").join("out.bin"), "built\n").unwrap();
+    fs::write(wire.join("env.local"), "secret=1\n").unwrap();
+    append(&wire.join(".claude").join("settings.local.json"), "\n").unwrap();
+
+    let plan = lab.ok(&lab.repo, &["wire", "drop", "alpha", "--dry-run"]);
+    assert!(plan.contains("Uncommitted work: none"), "ignored files do not block: {plan}");
+    for name in ["target/", "env.local", ".claude/settings.local.json"] {
+        assert!(plan.contains(name), "the preview does not name {name}: {plan}");
+    }
+    assert!(plan.contains("NOT saved"), "{plan}");
+
+    let out = lab.ok(&lab.repo, &["wire", "drop", "alpha"]);
+    assert!(out.contains("not saved") && out.contains("target/") && out.contains("env.local"), "{out}");
+    assert!(!wire.exists());
+}
+
+/// Something that just sits in a folder for a while, as a shell would.
+#[cfg(windows)]
+fn idle_in(folder: &Path) -> std::process::Child {
+    Command::new("ping")
+        .args(["-n", "40", "127.0.0.1"])
+        .current_dir(folder)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+#[cfg(windows)]
+fn stop(mut child: std::process::Child) {
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn a_process_inside_a_linked_folder_keeps_the_wire() {
+    let lab = Lab::new("inuse-link");
+    lab.ok(&lab.repo, &["init", "--link", "docs"]);
+    let alpha = lab.wire("alpha");
+    let beta = lab.wire("beta");
+    let dry_run = |name: &str| lab.xt(&lab.repo, &["wire", "drop", name, "--dry-run"]);
+    assert_eq!(dry_run("alpha").status.code(), Some(0));
+
+    // Started the way PowerShell or cmd would: the process names the wire's own path.
+    let busy = idle_in(&alpha.join("docs").join("guide"));
+    assert!(status_line(&lab, "alpha").contains("IN USE"), "{}", status_line(&lab, "alpha"));
+    assert!(!status_line(&lab, "beta").contains("IN USE"), "the other wire links the same folder but is free");
+    let plan = dry_run("alpha");
+    assert_eq!(plan.status.code(), Some(4));
+    let said = text(&plan).to_lowercase();
+    assert!(said.contains("ping.exe") && said.contains("linked folders"), "{}", text(&plan));
+    let refused = lab.xt(&lab.repo, &["wire", "drop", "alpha"]);
+    assert!(!refused.status.success() && text(&refused).contains("in use"), "{}", text(&refused));
+    assert!(alpha.join("src").join("lib.txt").is_file(), "nothing may be removed");
+    stop(busy);
+    assert!(!status_line(&lab, "alpha").contains("IN USE"));
+
+    // Started the way Git Bash does: the process names the folder in the
+    // shared base, so it could be in either wire.
+    let shared = lab.base_tree().join("docs").join("guide");
+    let busy = idle_in(&shared);
+    for name in ["alpha", "beta"] {
+        let plan = dry_run(name);
+        assert_eq!(plan.status.code(), Some(4), "{}", text(&plan));
+        assert!(text(&plan).contains("shared folder `docs`"), "{}", text(&plan));
+    }
+    assert!(!lab.xt(&lab.repo, &["wire", "drop", "alpha"]).status.success());
+    assert!(alpha.is_dir());
+    stop(busy);
+
+    // The same, but started by a process that is working in beta: it is
+    // beta's, so alpha is free.
+    let busy = Command::new("cmd")
+        .args(["/C", "start", "/B", "/WAIT", "/D"])
+        .arg(&shared)
+        .args(["ping", "-n", "40", "127.0.0.1"])
+        .current_dir(&beta)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    assert!(status_line(&lab, "beta").contains("IN USE"));
+    assert_eq!(dry_run("alpha").status.code(), Some(0), "{}", text(&dry_run("alpha")));
+    lab.ok(&lab.repo, &["wire", "drop", "alpha"]);
+    assert!(!alpha.exists());
+    let _ = Command::new("taskkill").args(["/PID", &busy.id().to_string(), "/T", "/F"]).output();
+    stop(busy);
+    assert!(lab.base_tree().join("docs").join("d0.md").is_file(), "the base is never touched");
+}
+
+#[cfg(windows)]
+#[test]
+fn killing_a_lock_holder_ends_its_command_too() {
+    let lab = Lab::new("tie");
+    lab.ok(&lab.repo, &["init"]);
+    let pid_file = lab.root.join("pid.txt");
+    let script = format!("$PID | Out-File -Encoding ascii '{}'; Start-Sleep 60", pid_file.display());
+    let alive = |pid: &str| {
+        let out = Command::new("tasklist").args(["/FI", &format!("PID eq {pid}"), "/NH"]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).contains(pid)
+    };
+    let wait_for = |what: &dyn Fn() -> bool| {
+        for _ in 0..100 {
+            if what() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        false
+    };
+
+    let mut holder = Command::new(env!("CARGO_BIN_EXE_xt"))
+        .current_dir(&lab.repo)
+        .args(["lock", "bench", "--", "powershell", "-NoProfile", "-Command", &script])
+        .spawn()
+        .unwrap();
+    assert!(wait_for(&|| pid_file.is_file() && !fs::read_to_string(&pid_file).unwrap().trim().is_empty()));
+    let pid = fs::read_to_string(&pid_file).unwrap().trim().to_string();
+    assert!(alive(&pid));
+
+    // Kill only xt, not its children, as `taskkill /F` without `/T` does.
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+    assert!(wait_for(&|| !alive(&pid)), "the command outlived the lock holder");
+    // And the lock is free for the next one.
+    let next = lab.xt(&lab.repo, &["lock", "bench", "--", "cmd", "/C", "exit", "7"]);
+    assert_eq!(next.status.code(), Some(7), "the command's own exit code still comes through");
+}
+
+#[test]
+fn untracked_agent_files_travel_into_wires() {
+    let lab = Lab::new("carry");
+    lab.ok(&lab.repo, &["init"]);
+    lab.ok(&lab.repo, &["agents", "install", "--mcp", "--instructions"]);
+    assert!(lab.repo.join("AGENTS.md").is_file() && lab.repo.join(".mcp.json").is_file());
+
+    // Nothing was committed, yet a new wire has both, and Git sees no change.
+    let wire = lab.wire("alpha");
+    for name in ["AGENTS.md", ".mcp.json"] {
+        assert_eq!(fs::read(wire.join(name)).unwrap(), fs::read(lab.repo.join(name)).unwrap(), "{name}");
+    }
+    assert_eq!(lab.git(&wire, &["status", "--porcelain"]), "");
+    assert_eq!(lab.git(&lab.repo, &["status", "--porcelain"]), "");
+    let plan = lab.ok(&lab.repo, &["wire", "drop", "alpha", "--dry-run"]);
+    assert!(!plan.contains("Ignored by Git"), "plain copies are not worth a mention: {plan}");
+
+    // When the main folder's copy changes, installing again updates the wire's.
+    append(&lab.repo.join("AGENTS.md"), "\n## House rules\n\nTabs.\n").unwrap();
+    let out = lab.ok(&lab.repo, &["agents", "install"]);
+    assert!(out.contains("alpha"), "{out}");
+    assert!(fs::read_to_string(wire.join("AGENTS.md")).unwrap().contains("House rules"));
+
+    // A file the repository tracks is left to Git.
+    let other = Lab::new("carry-tracked");
+    fs::write(other.repo.join("AGENTS.md"), "# Tracked rules\n").unwrap();
+    other.commit_all(&other.repo, "rules");
+    other.ok(&other.repo, &["init"]);
+    let wire = other.wire("alpha");
+    assert_eq!(fs::read_to_string(wire.join("AGENTS.md")).unwrap(), "# Tracked rules\n");
+    let exclude = fs::read_to_string(other.repo.join(".git").join("info").join("exclude")).unwrap_or_default();
+    assert!(!exclude.contains("AGENTS.md"), "{exclude}");
+}
+
+#[test]
+fn plugs_land_on_the_trunk_branch_whatever_the_main_folder_has_checked_out() {
+    let lab = Lab::new("trunk-branch");
+    let init = lab.ok(&lab.repo, &["init"]);
+    assert!(init.contains("trunk branch main"), "{init}");
+    let trunk = || lab.git(&lab.repo, &["rev-parse", "refs/crosstalk/trunk"]);
+    let tip = |branch: &str| lab.git(&lab.repo, &["rev-parse", branch]);
+
+    // The main folder moves to a feature branch, as a person at work would.
+    lab.git(&lab.repo, &["checkout", "-q", "-b", "feature"]);
+    let feature_before = tip("feature");
+    let alpha = lab.wire("alpha");
+    append(&alpha.join("src").join("lib.txt"), "from alpha
+").unwrap();
+    lab.commit_all(&alpha, "alpha");
+    let out = lab.ok(&alpha, &["plug", "--keep-wire"]);
+    assert!(out.contains("Landed") && out.contains("on branch `feature`"), "{out}");
+    assert!(out.contains("branch `main` was moved to trunk"), "{out}");
+    assert_eq!(tip("main"), trunk(), "main follows trunk");
+    assert_eq!(tip("feature"), feature_before, "the feature branch is not trunk's to move");
+    assert_eq!(fs::read_to_string(lab.repo.join("src").join("lib.txt")).unwrap(), "one
+", "nor are its files");
+
+    // Work committed on the feature branch stays out of trunk.
+    fs::write(lab.repo.join("src").join("wip.txt"), "unfinished
+").unwrap();
+    lab.commit_all(&lab.repo, "work in progress");
+    let beta = lab.wire("beta");
+    append(&beta.join("src").join("other.txt"), "from beta
+").unwrap();
+    lab.commit_all(&beta, "beta");
+    assert!(lab.ok(&beta, &["plug", "--keep-wire"]).contains("Landed"));
+    assert!(lab.xt(&lab.repo, &["wire", "list"]).status.success());
+    let in_trunk = lab.git(&lab.repo, &["ls-tree", "-r", "--name-only", "refs/crosstalk/trunk"]);
+    assert!(in_trunk.contains("src/other.txt") && !in_trunk.contains("src/wip.txt"), "{in_trunk}");
+    assert_eq!(tip("main"), trunk());
+
+    // Back on main, the folder is brought up to trunk by the next plug.
+    lab.git(&lab.repo, &["checkout", "-q", "main"]);
+    let gamma = lab.wire("gamma");
+    fs::write(gamma.join("src").join("gamma.txt"), "g
+").unwrap();
+    lab.commit_all(&gamma, "gamma");
+    assert!(lab.ok(&gamma, &["plug", "--keep-wire"]).contains("fast-forwarded"));
+    assert!(lab.repo.join("src").join("gamma.txt").is_file());
+
+    // A set-up from before the branch was recorded learns it at the next plug.
+    let old = Lab::new("trunk-legacy");
+    old.ok(&old.repo, &["init"]);
+    let config = old.repo.join(".git").join("crosstalk").join("config.json");
+    let text = fs::read_to_string(&config).unwrap();
+    assert!(text.contains("\"trunk_branch\": \"main\""), "{text}");
+    fs::write(&config, text.replace("\"trunk_branch\": \"main\"", "\"trunk_branch\": \"\"")).unwrap();
+    let wire = old.wire("alpha");
+    append(&wire.join("src").join("lib.txt"), "two
+").unwrap();
+    old.commit_all(&wire, "two");
+    let out = old.xt(&wire, &["plug", "--keep-wire"]);
+    assert!(out.status.success() && text_of(&out).contains("recorded `main` as the trunk branch"), "{}", text_of(&out));
+    assert!(fs::read_to_string(&config).unwrap().contains("\"trunk_branch\": \"main\""));
+}
+
+fn text_of(out: &Output) -> String {
+    format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+}
+
+#[test]
+fn a_failed_check_never_moves_trunk_even_with_commits_made_on_main() {
+    let lab = Lab::new("trunk-safe");
+    // The check fails when src/other.txt is missing from what is being landed.
+    lab.ok(&lab.repo, &["init", "--check", "git cat-file -e HEAD:src/other.txt"]);
+    let alpha = lab.wire("alpha");
+    append(&alpha.join("src").join("lib.txt"), "from alpha
+").unwrap();
+    lab.commit_all(&alpha, "alpha");
+    assert!(lab.ok(&alpha, &["plug", "--keep-wire"]).contains("Landed"));
+    let good = lab.git(&lab.repo, &["rev-parse", "refs/crosstalk/trunk"]);
+
+    // Someone commits a breaking change straight onto main.
+    lab.git(&lab.repo, &["rm", "-q", "src/other.txt"]);
+    lab.git(&lab.repo, &["commit", "-q", "-m", "break it"]);
+    let beta = lab.wire("beta");
+    fs::write(beta.join("src").join("beta.txt"), "b
+").unwrap();
+    lab.commit_all(&beta, "beta");
+    let out = lab.xt(&beta, &["plug", "--keep-wire"]);
+    assert_eq!(out.status.code(), Some(3), "{}", text_of(&out));
+    let said = text_of(&out);
+    assert!(said.contains("Trunk was not changed") && said.contains("1 commit(s) made directly on branch `main`"), "{said}");
+    assert_eq!(lab.git(&lab.repo, &["rev-parse", "refs/crosstalk/trunk"]), good, "trunk still holds the last good commit");
+
+    // Once main is mended, the same wire lands and trunk takes main's commits with it.
+    lab.git(&lab.repo, &["revert", "--no-edit", "HEAD"]);
+    assert!(lab.ok(&beta, &["plug", "--keep-wire"]).contains("Landed"));
+    let trunk = lab.git(&lab.repo, &["rev-parse", "refs/crosstalk/trunk"]);
+    assert_eq!(lab.git(&lab.repo, &["rev-parse", "main"]), trunk);
+    assert!(lab.repo.join("src").join("beta.txt").is_file() && lab.repo.join("src").join("other.txt").is_file());
+}
+
+#[test]
+fn wire_names_cannot_look_like_options() {
+    let lab = Lab::new("names");
+    lab.ok(&lab.repo, &["init"]);
+    for name in ["-x", "ok/-x", "--force"] {
+        let out = lab.xt(&lab.repo, &["wire", "new", "--", name]);
+        assert!(!out.status.success(), "a wire named {name} was made");
+    }
+    assert!(lab.ok(&lab.repo, &["wire", "new", "has-a-dash"]).contains("has-a-dash"));
+}
+
+#[test]
+fn unlock_lets_ordinary_tools_delete_a_base() {
+    let lab = Lab::new("unlock");
+    lab.ok(&lab.repo, &["init", "--link", "docs", "--hardlink"]);
+    let wire = lab.wire("alpha");
+    let xt_dir = lab.root.join("repo.xt");
+    let base = lab.base_tree();
+    let doc = base.join("docs").join("d0.md");
+    assert!(append(&doc, "nope\n").is_err(), "the base is protected");
+
+    // Not while a wire still links into it.
+    let refused = lab.xt(&lab.repo, &["unlock", xt_dir.to_str().unwrap()]);
+    assert!(!refused.status.success() && text(&refused).contains("alpha"), "{}", text(&refused));
+    assert!(append(&doc, "nope\n").is_err(), "a refused unlock changes nothing");
+
+    lab.ok(&lab.repo, &["wire", "drop", "alpha"]);
+    assert!(!wire.exists());
+    let out = lab.ok(&lab.repo, &["unlock", xt_dir.to_str().unwrap()]);
+    assert!(out.contains("Unlocked 1 base(s)") && out.contains("Nothing was deleted"), "{out}");
+    assert!(base.join("src").join("lib.txt").is_file(), "unlocking deletes nothing");
+
+    // If xt uses the base again, it is protected again, linked folders included.
+    let again = lab.wire("beta");
+    assert!(append(&doc, "nope\n").is_err(), "a base in use is protected");
+    assert!(fs::remove_file(again.join("docs").join("d0.md")).is_err(), "and so is a linked folder");
+    assert!(append(&again.join("src").join("lib.txt"), "nope\n").is_err(), "and a hard-linked file");
+    lab.ok(&lab.repo, &["wire", "drop", "beta"]);
+
+    // Unlocked, the whole folder goes with an ordinary delete.
+    lab.ok(&lab.repo, &["unlock", xt_dir.to_str().unwrap()]);
+    fs::remove_dir_all(&xt_dir).expect("an unlocked folder can be deleted");
+    assert!(lab.ok(&lab.root, &["unlock", "repo"]).contains("No Crosstalk base was found"));
+}
+
+#[test]
+fn search_finds_paths_exact_text_and_fragments_of_words() {
+    let lab = Lab::new("search-kinds");
+    fs::write(lab.repo.join("src").join("packer.rs"), "fn pack_rects(list: &[Rect]) {\n    // the quokka heuristic\n    list.iter().map(|r| r->area);\n}\n").unwrap();
+    lab.commit_all(&lab.repo, "packer");
+    lab.ok(&lab.repo, &["init"]);
+    let find = |args: &[&str]| lab.ok(&lab.repo, &[&["search"], args].concat());
+
+    // Paths: every word somewhere in the path; the file's own name first.
+    let files = find(&["packer", "--what", "files"]);
+    assert!(files.contains("src/packer.rs  [file]"), "{files}");
+    assert!(find(&["guide", "g1", "--what", "files"]).contains("docs/guide/g1.md  [file]"));
+    assert!(find(&["packer"]).contains("[file]"), "a plain search names matching files too");
+
+    // Text with punctuation is looked for exactly as typed.
+    let exact = find(&["fn pack_rects(list"]);
+    assert!(exact.contains("src/packer.rs:1"), "{exact}");
+    assert!(find(&["r->area"]).contains("src/packer.rs:3"));
+    assert!(find(&["r->volume"]).contains("Nothing found"));
+
+    // A fragment of a word matches no whole word, so every file is read for it.
+    let part = find(&["uokk"]);
+    assert!(part.contains("src/packer.rs:2") && part.contains("No whole word matched"), "{part}");
+    assert!(find(&["ck_rec", "--exact"]).contains("src/packer.rs:1"));
+    // Words ignore case. Exact text does too, unless it has a capital letter.
+    assert!(find(&["QUOKKA"]).contains("src/packer.rs:2"));
+    assert!(find(&["quokka", "--exact"]).contains("src/packer.rs:2"));
+    assert!(find(&["QUOKKA", "--exact"]).contains("Nothing found"));
+}
+
+#[test]
+fn a_wire_made_after_trunk_moved_needs_no_new_base() {
+    let lab = Lab::new("delta");
+    lab.ok(&lab.repo, &["init", "--link", "docs", "--hardlink"]);
+    let alpha = lab.wire("alpha");
+    let bases = || fs::read_dir(lab.root.join("repo.xt").join("base")).unwrap().flatten().count();
+    assert_eq!(bases(), 1);
+
+    // Trunk moves: a change, a new file, a deletion, and a change inside the linked folder.
+    lab.ok(&alpha, &["own", "docs/d0.md", "src/lib.txt"]);
+    append(&alpha.join("src").join("lib.txt"), "two\n").unwrap();
+    fs::write(alpha.join("src").join("added.txt"), "new\n").unwrap();
+    fs::remove_file(alpha.join("src").join("other.txt")).unwrap();
+    append(&alpha.join("docs").join("d0.md"), "edited\n").unwrap();
+    lab.commit_all(&alpha, "move trunk");
+    assert!(lab.ok(&alpha, &["plug", "--keep-wire"]).contains("Landed"));
+
+    // The next wire is made from the same base plus those four files.
+    let beta = lab.wire("beta");
+    assert_eq!(bases(), 1, "no second base was built");
+    assert_eq!(fs::read_to_string(beta.join("src").join("lib.txt")).unwrap(), "one\ntwo\n");
+    assert_eq!(fs::read_to_string(beta.join("src").join("added.txt")).unwrap(), "new\n");
+    assert!(!beta.join("src").join("other.txt").exists());
+    assert_eq!(fs::read_to_string(beta.join("docs").join("d0.md")).unwrap(), "doc 0\nedited\n");
+    assert_eq!(fs::read_to_string(beta.join("docs").join("guide").join("g1.md")).unwrap(), "guide 1\n");
+    assert_eq!(lab.git(&beta, &["status", "--porcelain"]), "", "the wire matches trunk exactly");
+    assert_eq!(lab.git(&beta, &["rev-parse", "HEAD"]), lab.git(&lab.repo, &["rev-parse", "refs/crosstalk/trunk"]));
+    // The base itself still holds the old content, untouched.
+    assert_eq!(fs::read_to_string(lab.base_tree().join("src").join("lib.txt")).unwrap(), "one\n");
+    assert_eq!(fs::read_to_string(lab.base_tree().join("docs").join("d0.md")).unwrap(), "doc 0\n");
+
+    // Work in such a wire lands like any other.
+    lab.ok(&beta, &["own", "src/lib.txt"]);
+    append(&beta.join("src").join("lib.txt"), "three\n").unwrap();
+    lab.commit_all(&beta, "three");
+    assert!(lab.ok(&beta, &["plug", "--keep-wire"]).contains("Landed"));
+    assert_eq!(fs::read_to_string(lab.repo.join("src").join("lib.txt")).unwrap(), "one\ntwo\nthree\n");
+
+    // Asked to, an exact base is built instead.
+    let out = Command::new(env!("CARGO_BIN_EXE_xt"))
+        .current_dir(&lab.repo)
+        .env("XT_BASE_DELTA", "0")
+        .args(["wire", "new", "gamma", "--verify"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(bases(), 2);
+}
+
+#[test]
+fn sync_merges_trunk_and_keeps_local_work() {
+    let lab = Lab::new("sync-fast");
+    lab.ok(&lab.repo, &["init"]);
+    let alpha = lab.wire("alpha");
+    let beta = lab.wire("beta");
+    append(&alpha.join("src").join("lib.txt"), "from alpha\n").unwrap();
+    lab.commit_all(&alpha, "alpha");
+    assert!(lab.ok(&alpha, &["plug", "--keep-wire"]).contains("Landed"));
+
+    // Beta has a commit of its own and an uncommitted edit elsewhere.
+    fs::write(beta.join("src").join("beta.txt"), "b\n").unwrap();
+    lab.commit_all(&beta, "beta");
+    append(&beta.join("src").join("other.txt"), "not committed\n").unwrap();
+    assert!(lab.ok(&beta, &["sync"]).contains("Merged trunk"));
+    assert_eq!(fs::read_to_string(beta.join("src").join("lib.txt")).unwrap(), "one\nfrom alpha\n");
+    assert_eq!(lab.git(&beta, &["status", "--porcelain"]), "M src/other.txt", "the uncommitted edit is kept");
+    assert_eq!(lab.git(&beta, &["rev-list", "--count", "--merges", "-1", "HEAD"]), "1", "a merge commit was made");
+    assert!(lab.ok(&beta, &["sync"]).contains("up to date"));
+
+    // A wire with nothing of its own simply moves up to trunk.
+    let gamma = lab.wire("gamma");
+    lab.git(&beta, &["checkout", "-q", "--", "."]);
+    assert!(lab.ok(&beta, &["plug", "--keep-wire"]).contains("Landed"));
+    assert!(lab.ok(&gamma, &["sync"]).contains("Merged trunk"));
+    assert_eq!(lab.git(&gamma, &["rev-parse", "HEAD"]), lab.git(&lab.repo, &["rev-parse", "refs/crosstalk/trunk"]));
+    assert!(gamma.join("src").join("beta.txt").is_file());
+}
+
+#[test]
+fn status_in_a_linked_wire_still_sees_every_kind_of_change() {
+    let lab = Lab::new("fast-status");
+    lab.ok(&lab.repo, &["init", "--link", "docs"]);
+    let wire = lab.wire("alpha");
+    assert!(status_line(&lab, "alpha").contains("clean"));
+    // A deleted top-level file is no longer in the folder to be named.
+    fs::remove_file(wire.join("README.md")).unwrap();
+    fs::write(wire.join("new-top.txt"), "x\n").unwrap();
+    append(&wire.join("src").join("lib.txt"), "edit\n").unwrap();
+    assert!(status_line(&lab, "alpha").contains("3 uncommitted"), "{}", status_line(&lab, "alpha"));
+    let refused = lab.xt(&lab.repo, &["wire", "drop", "alpha"]);
+    assert!(!refused.status.success() && text(&refused).contains("3 uncommitted"), "{}", text(&refused));
+    // A checkpoint holds all three, deletion included.
+    lab.ok(&wire, &["checkpoint"]);
+    let kept = lab.git(&lab.repo, &["ls-tree", "-r", "--name-only", "refs/crosstalk/keep/alpha"]);
+    assert!(kept.contains("new-top.txt") && !kept.contains("README.md"), "{kept}");
+    assert!(lab.git(&lab.repo, &["show", "refs/crosstalk/keep/alpha:src/lib.txt"]).contains("edit"));
+}
+
+#[test]
+fn a_landing_with_no_checks_says_that_nothing_was_tested() {
+    let lab = Lab::new("plug-plain");
+    lab.ok(&lab.repo, &["init"]);
+    let wire = lab.wire("alpha");
+    append(&wire.join("src").join("lib.txt"), "two\n").unwrap();
+    lab.commit_all(&wire, "two");
+    let out = lab.ok(&wire, &["plug", "--keep-wire"]);
+    assert!(out.contains("Landed") && out.contains("No checks are configured"), "{out}");
+    assert!(lab.ok(&wire, &["plug", "--json", "--keep-wire"]).contains("up_to_date"));
+}
+
+#[test]
+fn a_wire_can_be_stacked_on_another_and_follow_it() {
+    let lab = Lab::new("stack");
+    lab.ok(&lab.repo, &["init"]);
+    let alpha = lab.wire("alpha");
+    fs::write(alpha.join("src").join("a1.txt"), "first\n").unwrap();
+    lab.commit_all(&alpha, "a1");
+
+    // Started from alpha's unlanded work, by the wire's name.
+    lab.ok(&lab.repo, &["wire", "new", "beta", "--from", "alpha", "--verify"]);
+    let beta = lab.repo.join(".claude").join("worktrees").join("beta");
+    assert!(beta.join("src").join("a1.txt").is_file(), "beta starts with what alpha has");
+    assert!(status_line(&lab, "beta").contains("(from alpha)"), "{}", status_line(&lab, "beta"));
+
+    // Alpha goes on; beta picks that up without a merge by hand.
+    fs::write(alpha.join("src").join("a2.txt"), "second\n").unwrap();
+    lab.commit_all(&alpha, "a2");
+    fs::write(beta.join("src").join("b1.txt"), "beta\n").unwrap();
+    lab.commit_all(&beta, "b1");
+    let out = lab.ok(&beta, &["sync", "--from", "alpha"]);
+    assert!(out.contains("Merged alpha into this wire"), "{out}");
+    assert!(beta.join("src").join("a2.txt").is_file() && beta.join("src").join("b1.txt").is_file());
+    assert_eq!(lab.git(&beta, &["status", "--porcelain"]), "");
+    assert!(lab.ok(&beta, &["sync", "--from", "alpha"]).contains("up to date with alpha"));
+    assert!(lab.ok(&beta, &["sync"]).contains("up to date with trunk"));
+
+    // A branch works as well as a wire; nonsense is refused.
+    lab.ok(&lab.repo, &["wire", "new", "gamma", "--from", "wire/alpha", "--verify"]);
+    assert!(lab.repo.join(".claude").join("worktrees").join("gamma").join("src").join("a2.txt").is_file());
+    let bad = lab.xt(&beta, &["sync", "--from", "no-such-wire"]);
+    assert!(!bad.status.success() && text(&bad).contains("neither a wire nor a branch"), "{}", text(&bad));
+
+    // Landing the stack: alpha first, then beta, which already holds alpha.
+    assert!(lab.ok(&alpha, &["plug", "--keep-wire"]).contains("Landed"));
+    assert!(lab.ok(&beta, &["plug", "--keep-wire"]).contains("Landed"));
+    assert!(lab.repo.join("src").join("b1.txt").is_file() && lab.repo.join("src").join("a2.txt").is_file());
+}
+
+#[cfg(windows)]
+#[test]
+fn builds_are_served_in_the_order_they_asked() {
+    let lab = Lab::new("line");
+    lab.ok(&lab.repo, &["init", "--build-slots", "1"]);
+    let start = |label: &str, then: &str| {
+        Command::new(env!("CARGO_BIN_EXE_xt"))
+            .current_dir(&lab.repo)
+            .args(["build", "--", "cmd", "/C", &format!("echo {label}>>order.txt{then}")])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    // Wait for the line to look a certain way: the machine may be busy.
+    let until = |wanted: &str| -> String {
+        let mut line = String::new();
+        let mut seen: Vec<String> = Vec::new();
+        let began = std::time::Instant::now();
+        for _ in 0..150 {
+            line = lab.ok(&lab.repo, &["build", "--queue"]);
+            if seen.last() != Some(&line) {
+                eprintln!("[{} ms] {}", began.elapsed().as_millis(), line.lines().collect::<Vec<_>>().join(" | "));
+                seen.push(line.clone());
+            }
+            if line.contains(wanted) {
+                return line;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        panic!("the build line never showed `{wanted}`: {line}");
+    };
+    assert!(lab.ok(&lab.repo, &["build", "--queue"]).contains("all 1 free"));
+
+    // One build holds the only slot until it is told to go on; three more
+    // arrive one after another.
+    let hold = "Add-Content order.txt first; while (-not (Test-Path go.txt)) { Start-Sleep -Milliseconds 100 }";
+    let mut jobs = vec![Command::new(env!("CARGO_BIN_EXE_xt"))
+        .current_dir(&lab.repo)
+        .args(["build", "--", "powershell", "-NoProfile", "-Command", hold])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap()];
+    until("1 of 1 in use, 0 waiting");
+    for (n, label) in ["second", "third", "fourth"].into_iter().enumerate() {
+        jobs.push(start(label, ""));
+        until(&format!("{} waiting", n + 1));
+    }
+    let line = until("1 of 1 in use, 3 waiting");
+    let at = |what: &str| line.find(what).unwrap_or_else(|| panic!("{what} is not in the line: {line}"));
+    assert!(at("running") < at("waiting 1") && at("echo second") < at("echo third") && at("echo third") < at("echo fourth"), "{line}");
+    assert!(lab.ok(&lab.repo, &["status"]).contains("Build slots: 1 of 1 in use"));
+    fs::write(lab.repo.join("go.txt"), "go\n").unwrap();
+
+    for mut job in jobs {
+        assert!(job.wait().unwrap().success());
+    }
+    let order: Vec<String> = fs::read_to_string(lab.repo.join("order.txt")).unwrap().lines().map(|l| l.trim().to_string()).collect();
+    assert_eq!(order, ["first", "second", "third", "fourth"], "served in the order of asking");
+    assert!(lab.ok(&lab.repo, &["build", "--queue"]).contains("all 1 free"));
+}
+
+#[cfg(windows)]
+#[test]
+fn a_program_running_from_inside_a_wire_keeps_it() {
+    let lab = Lab::new("inuse-exe");
+    fs::write(lab.repo.join(".gitignore"), "target/\n").unwrap();
+    lab.commit_all(&lab.repo, "ignore build output");
+    lab.ok(&lab.repo, &["init"]);
+    let wire = lab.wire("alpha");
+    // A build server, say: a program in the wire's build folder, started
+    // from somewhere else.
+    fs::create_dir_all(wire.join("target")).unwrap();
+    let tool = wire.join("target").join("tool.exe");
+    fs::copy(std::env::var("SystemRoot").map(|r| format!("{r}\\System32\\PING.EXE")).unwrap(), &tool).unwrap();
+    let mut server = Command::new(&tool)
+        .args(["-n", "40", "127.0.0.1"])
+        .current_dir(&lab.root)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+
+    assert!(status_line(&lab, "alpha").contains("IN USE"), "{}", status_line(&lab, "alpha"));
+    let plan = lab.xt(&lab.repo, &["wire", "drop", "alpha", "--dry-run"]);
+    assert_eq!(plan.status.code(), Some(4));
+    assert!(text(&plan).contains("running from a program inside it"), "{}", text(&plan));
+    let refused = lab.xt(&lab.repo, &["wire", "drop", "alpha", "--force"]);
+    assert!(!refused.status.success(), "{}", text(&refused));
+    assert!(wire.join("src").join("lib.txt").is_file(), "nothing was removed");
+    assert!(lab.ok(&lab.repo, &["wire", "list"]).contains("alpha"), "and the wire is still registered");
+
+    server.kill().unwrap();
+    server.wait().unwrap();
+    lab.ok(&lab.repo, &["wire", "drop", "alpha"]);
+    assert!(!wire.exists());
+}
+
+#[test]
+fn a_check_limited_to_paths_runs_only_when_they_change() {
+    let lab = Lab::new("limited");
+    lab.ok(&lab.repo, &["init", "--check", "git --version", "--check-when", "src/**,README.md", "git status --short"]);
+    let config = fs::read_to_string(lab.repo.join(".git").join("crosstalk").join("config.json")).unwrap();
+    assert!(config.contains("\"git --version\"") && config.contains("\"paths\""), "{config}");
+
+    // A change to the documents: the check for `src` has nothing to say.
+    let docs = lab.wire("docs");
+    append(&docs.join("docs").join("d0.md"), "more\n").unwrap();
+    lab.commit_all(&docs, "docs");
+    let out = lab.ok(&docs, &["plug", "--keep-wire"]);
+    assert!(out.contains("Passed on the merged result: `git --version`"), "{out}");
+    assert!(
+        out.contains("Not run, because the merge changes nothing they cover: `git status --short` (when src/**, README.md changes)"),
+        "{out}"
+    );
+
+    // A change under `src`: both run.
+    let code = lab.wire("code");
+    append(&code.join("src").join("lib.txt"), "two\n").unwrap();
+    lab.commit_all(&code, "code");
+    let out = lab.ok(&code, &["plug", "--keep-wire"]);
+    assert!(out.contains("`git --version` (") && out.contains("`git status --short` (") && !out.contains("Not run"), "{out}");
+
+    // The record says what the last plug ran, to people and to programs.
+    let status = lab.ok(&lab.repo, &["status"]);
+    assert!(status.contains("Last plug: wire code landed as") && status.contains("Passed: `git --version`"), "{status}");
+    let doctor = lab.ok(&lab.repo, &["doctor"]);
+    assert!(doctor.contains("`git status --short` (when src/**, README.md changes)  [last run"), "{doctor}");
+    assert!(doctor.contains("passed in") && doctor.contains("A landing proves only what they test"), "{doctor}");
+
+    // Only a limited check, and a merge it does not cover: it lands, and says
+    // that nothing was run.
+    lab.ok(&lab.repo, &["init", "--check-when", "src", "exit 1"]);
+    let more = lab.wire("more-docs");
+    append(&more.join("docs").join("d1.md"), "more\n").unwrap();
+    lab.commit_all(&more, "docs again");
+    let out = lab.ok(&more, &["plug", "--keep-wire"]);
+    assert!(out.contains("No check covers what this merge changes") && out.contains("`exit 1` (when src changes)"), "{out}");
+    assert!(lab.ok(&lab.repo, &["doctor"]).contains("ran no check"));
+
+    // The same check stops a merge it does cover, and that is on record too.
+    let bad = lab.wire("bad");
+    append(&bad.join("src").join("other.txt"), "x\n").unwrap();
+    lab.commit_all(&bad, "code again");
+    assert_eq!(lab.xt(&bad, &["plug", "--keep-wire"]).status.code(), Some(3));
+    let status = lab.ok(&lab.repo, &["status"]);
+    assert!(status.contains("Last plug: wire bad did not land") && status.contains("Failed: `exit 1`"), "{status}");
+    let json: serde_json::Value = serde_json::from_str(&lab.ok(&lab.repo, &["status", "--json"])).unwrap();
+    assert_eq!(json["last_plug"]["state"], "failed", "{json}");
+    assert_eq!(json["last_plug"]["checks"][0]["passed"], false, "{json}");
+    assert!(Path::new(json["last_plug"]["checks"][0]["log"].as_str().unwrap()).is_file(), "the log is where the record says");
+}
+
+#[test]
+fn paths_the_repository_owns_are_writable_in_every_wire_and_in_the_gate_lane() {
+    let lab = Lab::new("owned");
+    // A program's output beside its input: ignored by Git, inside a folder
+    // that is about to be linked.
+    fs::write(lab.repo.join(".gitignore"), "out/\n").unwrap();
+    lab.commit_all(&lab.repo, "ignore output");
+    let out_in = |root: &Path| root.join("docs").join("guide").join("out");
+    fs::create_dir_all(out_in(&lab.repo)).unwrap();
+    fs::write(out_in(&lab.repo).join("result.txt"), "made by a test\n").unwrap();
+
+    // Setting up says that this will be refused in a wire, and how to fix it.
+    let said = lab.ok(&lab.repo, &["init", "--link", "docs"]);
+    assert!(said.contains("programs write inside the linked folder `docs`"), "{said}");
+    assert!(said.contains("docs/guide/out") && said.contains("--own \"docs/*/out\""), "{said}");
+    assert!(lab.ok(&lab.repo, &["doctor"]).contains("programs write inside the linked folder `docs`"));
+    let before = lab.wire("before");
+    assert!(fs::create_dir(out_in(&before)).is_err(), "a linked folder refuses the write");
+
+    // Owned: real in every new wire, with the base as it was.
+    let said = lab.ok(&lab.repo, &["init", "--own", "docs/*/out"]);
+    assert!(said.contains("owned        docs/*/out") && !said.contains("programs write inside"), "{said}");
+    assert!(lab.ok(&lab.repo, &["doctor"]).contains("Owned paths  docs/*/out"));
+    let after = lab.wire("after");
+    fs::create_dir(out_in(&after)).unwrap();
+    fs::write(out_in(&after).join("result.txt"), "made in a wire\n").unwrap();
+    assert!(!out_in(&lab.base_tree()).exists(), "nothing reached the base");
+    assert_eq!(lab.git(&after, &["status", "--porcelain"]), "", "and the wire is still clean");
+
+    // A check that writes there passes in the gate lane.
+    let write = if cfg!(windows) { "mkdir docs\\guide\\out" } else { "mkdir docs/guide/out" };
+    lab.ok(&lab.repo, &["init", "--check", write]);
+    append(&after.join("src").join("lib.txt"), "two\n").unwrap();
+    lab.commit_all(&after, "add two");
+    let out = lab.ok(&after, &["plug", "--keep-wire"]);
+    assert!(out.contains("Landed"), "{out}");
+
+    // Without the list, the same check is refused there.
+    lab.ok(&lab.repo, &["init", "--own", "none"]);
+    append(&after.join("src").join("lib.txt"), "three\n").unwrap();
+    lab.commit_all(&after, "add three");
+    assert_eq!(lab.xt(&after, &["plug", "--keep-wire"]).status.code(), Some(3));
+}
+
+/// The times recorded with the gate lane's saved build output, by file.
+fn saved_file_times(lab: &Lab) -> std::collections::BTreeMap<String, String> {
+    let gold = lab.root.join("repo.xt").join("gold").join("cargo");
+    let lanes: Vec<PathBuf> = fs::read_dir(&gold)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_none_or(|e| e != "wire"))
+        .collect();
+    assert_eq!(lanes.len(), 1, "one saved output from the lane: {lanes:?}");
+    fs::read_to_string(lanes[0].join("xt-file-times.txt"))
+        .unwrap()
+        .lines()
+        .filter_map(|l| l.split_once('\t'))
+        .map(|(when, file)| (file.to_string(), when.to_string()))
+        .collect()
+}
+
+#[test]
+fn the_gate_lane_rebuilds_only_what_changed_since_its_build_output_was_saved() {
+    let lab = Lab::new("warm");
+    fs::write(lab.repo.join("Cargo.lock"), "version = 3\n\n[[package]]\nname = \"demo\"\nversion = \"0.1.0\"\n").unwrap();
+    fs::write(lab.repo.join(".gitignore"), "target/\n").unwrap();
+    fs::create_dir_all(lab.repo.join("lib")).unwrap();
+    fs::write(lab.repo.join("lib").join("a.txt"), "a\n").unwrap();
+    lab.commit_all(&lab.repo, "a workspace");
+    // The check stands in for a build: it leaves a `target` folder. It only
+    // covers `src`.
+    let build = if cfg!(windows) { "if not exist target mkdir target" } else { "mkdir -p target" };
+    lab.ok(&lab.repo, &["init", "--check-when", "src", build]);
+    let plug = |wire: &Path| -> serde_json::Value { serde_json::from_str(&lab.ok(wire, &["plug", "--json", "--keep-wire"])).unwrap() };
+
+    // 1. The first lane has no saved output; what it built is saved.
+    let one = lab.wire("one");
+    append(&one.join("src").join("lib.txt"), "two\n").unwrap();
+    fs::write(one.join("lib").join("a.txt"), "changed\n").unwrap();
+    lab.commit_all(&one, "one");
+    assert_eq!(plug(&one)["build_output"], "");
+    let first = saved_file_times(&lab);
+    assert_eq!(first.keys().collect::<Vec<_>>(), ["lib/a.txt", "src/lib.txt"], "the files the lane wrote itself");
+
+    // Output saved by hand from a wire goes beside the lane's, not over it.
+    let two = lab.wire("two");
+    fs::create_dir_all(two.join("target")).unwrap();
+    fs::write(two.join("target").join("by-hand.txt"), "x\n").unwrap();
+    lab.ok(&two, &["golden", "save"]);
+    let doctor = lab.ok(&lab.repo, &["doctor"]);
+    assert!(doctor.contains("by a plug, from the gate lane") && doctor.contains("by hand, from"), "{doctor}");
+
+    // 2. Trunk still differs from the base in the same two files, so the
+    //    next lane writes them again. Their content is what the output was
+    //    built from, so they get their old times back and nothing that
+    //    depends on them is rebuilt.
+    append(&two.join("src").join("other.txt"), "more\n").unwrap();
+    lab.commit_all(&two, "two");
+    let landed = plug(&two);
+    let note = landed["build_output"].as_str().unwrap();
+    assert!(note.contains("2 unchanged file(s) kept their build time, 0 changed file(s) were marked new"), "{note}");
+    // The lane made its folders anew; they are given an old time, so a build
+    // script that watches a folder does not run again. Only `src`, where a
+    // file was added, counts as changed.
+    assert!(!note.contains(" 0 folder(s) the lane made"), "{note}");
+    assert!(note.contains("1 that gained or lost a file"), "{note}");
+    let second = saved_file_times(&lab);
+    for file in ["lib/a.txt", "src/lib.txt"] {
+        assert_eq!(second[file], first[file], "{file} has the time it had when the output was built");
+    }
+    assert!(second["src/other.txt"] > first["src/lib.txt"], "what the plug changed is new");
+
+    // 3. A file goes back to what the base has, in a plug no check covers:
+    //    nothing is built or saved.
+    let three = lab.wire("three");
+    fs::write(three.join("lib").join("a.txt"), "a\n").unwrap();
+    lab.commit_all(&three, "back to the first text");
+    assert_eq!(plug(&three)["checks_run"], 0);
+
+    // 4. In the next lane that file is a clone of the base, with an old
+    //    time, but the saved output was built from other content: it must
+    //    count as changed, or a check would pass on code that is not there.
+    let four = lab.wire("four");
+    append(&four.join("src").join("lib.txt"), "three\n").unwrap();
+    lab.commit_all(&four, "four");
+    let landed = plug(&four);
+    let note = landed["build_output"].as_str().unwrap();
+    assert!(note.contains("1 unchanged file(s) kept their build time, 1 changed file(s) were marked new"), "{note}");
+    assert!(lab.ok(&lab.repo, &["status"]).contains("Last plug: wire four landed"));
+}
+
+#[test]
+fn a_build_can_be_given_a_limit_on_how_long_it_holds_its_slot() {
+    let lab = Lab::new("max-hold");
+    lab.ok(&lab.repo, &["init", "--build-slots", "1"]);
+    let slow: &[&str] = if cfg!(windows) { &["ping", "-n", "30", "127.0.0.1"] } else { &["sleep", "30"] };
+    let started = std::time::Instant::now();
+    let out = Command::new(env!("CARGO_BIN_EXE_xt"))
+        .current_dir(&lab.repo)
+        .args(["build", "--max-hold", "1s", "--"])
+        .args(slow)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(124), "{}", text(&out));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--max-hold"), "{}", text(&out));
+    assert!(started.elapsed().as_secs() < 20, "the command was not stopped promptly");
+    assert!(lab.ok(&lab.repo, &["build", "--queue"]).contains("all 1 free"), "and its slot is free again");
+    let bad = lab.xt(&lab.repo, &["build", "--max-hold", "soon", "--", "git", "--version"]);
+    assert!(!bad.status.success() && String::from_utf8_lossy(&bad.stderr).contains("not a length of time"));
+}
+
+#[cfg(windows)]
+#[test]
+fn an_exclusive_build_takes_every_slot_when_its_turn_comes() {
+    let lab = Lab::new("exclusive");
+    lab.ok(&lab.repo, &["init", "--build-slots", "2"]);
+    let build = |options: &[&str], command: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_xt"))
+            .current_dir(&lab.repo)
+            .arg("build")
+            .args(options)
+            .arg("--")
+            .args(command)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    // A command that says it started, then waits to be told to go on.
+    let hold = |label: &str, go: &str| {
+        format!("Add-Content order.txt {label}; while (-not (Test-Path {go})) {{ Start-Sleep -Milliseconds 100 }}")
+    };
+    let until = |wanted: &str| -> String {
+        let mut line = String::new();
+        for _ in 0..150 {
+            line = lab.ok(&lab.repo, &["build", "--queue"]);
+            if line.contains(wanted) {
+                return line;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        panic!("the build line never showed `{wanted}`: {line}");
+    };
+    let order = || -> Vec<String> {
+        fs::read_to_string(lab.repo.join("order.txt")).unwrap_or_default().lines().map(|l| l.trim().to_string()).collect()
+    };
+
+    // An ordinary build is running in one of the two slots.
+    let mut jobs = vec![build(&[], &["powershell", "-NoProfile", "-Command", &hold("first", "go1.txt")])];
+    let line = until("1 of 2 in use, 0 waiting");
+    assert!(line.contains("(pid "), "the line names each process: {line}");
+    // Holding the slot comes before PowerShell has started and said so.
+    for _ in 0..150 {
+        if !order().is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+
+    // An exclusive run takes the free slot and waits for the other. A build
+    // that arrives later waits behind it, although a slot was free a moment ago.
+    jobs.push(build(&["--exclusive"], &["powershell", "-NoProfile", "-Command", &hold("alone", "go2.txt")]));
+    until("[exclusive: holds 1 of 2 slots]");
+    jobs.push(build(&[], &["cmd", "/C", "echo late>>order.txt"]));
+    let line = until("2 waiting");
+    assert!(line.contains("2 of 2 in use") && line.find("waiting 1").unwrap() < line.find("echo late").unwrap(), "{line}");
+    assert_eq!(order(), ["first"], "nothing else has started");
+
+    // One exclusive run at a time from one place.
+    let again = lab.xt(&lab.repo, &["build", "--exclusive", "--", "cmd", "/C", "echo no"]);
+    assert!(!again.status.success(), "{}", text(&again));
+    assert!(String::from_utf8_lossy(&again.stderr).contains("already has an exclusive run"), "{}", text(&again));
+
+    // The first build ends: the exclusive run has every slot and starts.
+    fs::write(lab.repo.join("go1.txt"), "go\n").unwrap();
+    let line = until("  exclusive ");
+    assert!(line.contains("2 of 2 in use, 1 waiting"), "{line}");
+    for _ in 0..100 {
+        if order().len() == 2 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert_eq!(order(), ["first", "alone"], "the late build is still waiting");
+
+    fs::write(lab.repo.join("go2.txt"), "go\n").unwrap();
+    for mut job in jobs {
+        assert!(job.wait().unwrap().success());
+    }
+    assert_eq!(order(), ["first", "alone", "late"]);
+    assert!(lab.ok(&lab.repo, &["build", "--queue"]).contains("all 2 free"));
+}
+
+#[test]
+fn a_plugged_wire_ends_level_with_trunk_and_its_tasks_say_that_it_landed() {
+    let lab = Lab::new("follow");
+    lab.ok(&lab.repo, &["init", "--check", "git --version"]);
+    let (alpha, beta) = (lab.wire("alpha"), lab.wire("beta"));
+    lab.ok(&alpha, &["task", "add", "Add a second line"]);
+    lab.ok(&alpha, &["task", "claim", "t1"]);
+    assert!(!lab.ok(&lab.repo, &["task", "list"]).contains('['), "nothing to remark on yet");
+
+    // Another wire lands first, so trunk is ahead of alpha when it plugs.
+    append(&beta.join("src").join("other.txt"), "more\n").unwrap();
+    lab.commit_all(&beta, "more");
+    lab.ok(&beta, &["plug", "--keep-wire"]);
+    append(&alpha.join("src").join("lib.txt"), "two\n").unwrap();
+    lab.commit_all(&alpha, "add two");
+    let out = lab.ok(&alpha, &["plug", "--keep-wire"]);
+    assert!(out.contains("This wire is level with trunk."), "{out}");
+
+    // The wire holds the commit that landed, the other wire's work included.
+    let trunk = lab.git(&lab.repo, &["rev-parse", "refs/crosstalk/trunk"]);
+    assert_eq!(lab.git(&alpha, &["rev-parse", "HEAD"]), trunk);
+    assert_eq!(fs::read_to_string(alpha.join("src").join("other.txt")).unwrap(), "other\nmore\n");
+    assert_eq!(lab.git(&alpha, &["status", "--porcelain"]), "");
+    assert!(status_line(&lab, "alpha").contains("level with trunk"), "{}", status_line(&lab, "alpha"));
+
+    assert!(status_line(&lab, "alpha").contains("landed"), "{}", status_line(&lab, "alpha"));
+
+    // Its task moved to landed, with a line saying where.
+    let shown = lab.ok(&lab.repo, &["task", "show", "t1"]);
+    assert!(shown.contains("wire landed on trunk as") && shown.contains("status landed"), "{shown}");
+    assert!(lab.ok(&lab.repo, &["task", "list"]).contains("landed"));
+    // Taken up again, the list says the wire has landed with nothing since.
+    lab.ok(&alpha, &["task", "claim", "t1"]);
+    let listed = lab.ok(&lab.repo, &["task", "list"]);
+    assert!(listed.contains("[its wire landed") && listed.contains("has no commits since]"), "{listed}");
+    assert!(lab.ok(&lab.repo, &["task", "list", "--json"]).contains("\"standing\""));
+
+    // New work in the wire: the task is plainly being worked on again.
+    append(&alpha.join("src").join("lib.txt"), "three\n").unwrap();
+    lab.commit_all(&alpha, "add three");
+    assert!(!lab.ok(&lab.repo, &["task", "list"]).contains("[its wire"), "{}", lab.ok(&lab.repo, &["task", "list"]));
+
+    // The wire goes, the task stays "doing": the list says why to doubt it.
+    lab.ok(&lab.repo, &["wire", "drop", "alpha"]);
+    let listed = lab.ok(&lab.repo, &["task", "list"]);
+    assert!(listed.contains("[its wire landed") && listed.contains("ago and is gone]"), "{listed}");
+}
+
+#[test]
+fn a_branch_whose_commits_are_in_another_wire_goes_with_its_wire() {
+    let lab = Lab::new("lanes");
+    lab.ok(&lab.repo, &["init"]);
+    let (int, one, two) = (lab.wire("int"), lab.wire("one"), lab.wire("two"));
+    append(&one.join("src").join("lib.txt"), "one\n").unwrap();
+    lab.commit_all(&one, "lane one");
+    append(&two.join("src").join("other.txt"), "two\n").unwrap();
+    lab.commit_all(&two, "lane two");
+
+    // Lane one is merged into the integration wire, then removed: nothing of
+    // it is on trunk, but all of it is in `int`, so its branch is not needed.
+    lab.ok(&int, &["sync", "--from", "one"]);
+    let plan = lab.ok(&lab.repo, &["wire", "drop", "one", "--dry-run"]);
+    assert!(plan.contains("deleted. Its 1 commit(s) that are not on trunk are all on branch wire/int"), "{plan}");
+    let out = lab.ok(&lab.repo, &["wire", "drop", "one"]);
+    assert!(out.contains("was deleted: its 1 commit(s) that are not on trunk are all on branch wire/int"), "{out}");
+    assert_eq!(lab.git(&lab.repo, &["branch", "--list", "wire/one"]), "");
+
+    // Lane two is removed before anything holds its commit: its branch stays.
+    let out = lab.ok(&lab.repo, &["wire", "drop", "two"]);
+    assert!(out.contains("is kept: 1 commit"), "{out}");
+    assert!(!lab.ok(&lab.repo, &["gc"]).contains("wire/two"), "not while trunk lacks its commit");
+
+    // It reaches trunk by way of the integration wire; clean-up then deletes it.
+    lab.ok(&int, &["sync", "--from", "wire/two"]);
+    lab.ok(&int, &["plug", "--keep-wire"]);
+    let out = lab.ok(&lab.repo, &["gc"]);
+    assert!(out.contains("Deleted branch(es) of removed wires") && out.contains("wire/two"), "{out}");
+    assert_eq!(lab.git(&lab.repo, &["branch", "--list", "wire/two"]), "");
+    assert_eq!(lab.git(&lab.repo, &["branch", "--list", "wire/int"]).trim_start_matches(['+', '*', ' ']), "wire/int");
+}
+
+#[test]
+fn ignored_files_on_the_keep_list_are_moved_out_before_a_wire_is_removed() {
+    let lab = Lab::new("keep");
+    fs::write(lab.repo.join(".gitignore"), "target/\nshots/\n*.log\n").unwrap();
+    lab.commit_all(&lab.repo, "ignore output");
+    let said = lab.ok(&lab.repo, &["init", "--keep", "shots"]);
+    assert!(said.contains("kept         shots"), "{said}");
+    assert!(lab.ok(&lab.repo, &["doctor"]).contains("Kept paths   shots"));
+
+    let wire = lab.wire("alpha");
+    for (file, text) in [
+        ("shots/a.png", "picture"),
+        ("target/report-1.txt", "report"),
+        ("target/deep/report-2.txt", "report"),
+        ("target/deep/big.bin", "build output"),
+        ("run.log", "log"),
+    ] {
+        fs::create_dir_all(wire.join(file).parent().unwrap()).unwrap();
+        fs::write(wire.join(file), text).unwrap();
+    }
+
+    // The repository's list keeps the folder; this removal also keeps the reports.
+    let keep = ["--keep", "target/**/report*.txt"];
+    let plan = lab.ok(&lab.repo, &[&["wire", "drop", "alpha", "--dry-run"], &keep[..]].concat());
+    assert!(plan.contains("Kept, moved to") && plan.contains("shots/") && plan.contains("target/report-1.txt"), "{plan}");
+    assert!(plan.contains("NOT saved") && plan.contains("target/") && plan.contains("run.log"), "{plan}");
+    assert!(wire.join("shots").join("a.png").is_file(), "a preview moves nothing");
+
+    let out = lab.ok(&lab.repo, &[&["wire", "drop", "alpha"], &keep[..]].concat());
+    assert!(out.contains("Kept, moved to"), "{out}");
+    assert!(!wire.exists());
+    let kept = lab.root.join("repo.xt").join("kept");
+    let folder = fs::read_dir(&kept).unwrap().flatten().next().unwrap().path();
+    assert!(folder.file_name().unwrap().to_string_lossy().starts_with("alpha-"), "{}", folder.display());
+    assert_eq!(fs::read_to_string(folder.join("shots").join("a.png")).unwrap(), "picture");
+    assert!(folder.join("target").join("report-1.txt").is_file());
+    assert!(folder.join("target").join("deep").join("report-2.txt").is_file());
+    assert!(!folder.join("target").join("deep").join("big.bin").exists(), "only what the list names");
+    assert!(!folder.join("run.log").exists());
+}
+
+#[test]
+fn whoever_waits_for_a_lock_is_told_who_holds_it() {
+    let lab = Lab::new("lock-holder");
+    lab.ok(&lab.repo, &["init"]);
+    // The holder keeps the lock until it is told to go on, however busy the
+    // machine is.
+    let hold: &[&str] = if cfg!(windows) {
+        &["powershell", "-NoProfile", "-Command", "while (-not (Test-Path go.txt)) { Start-Sleep -Milliseconds 100 }"]
+    } else {
+        &["sh", "-c", "while [ ! -f go.txt ]; do sleep 0.1; done"]
+    };
+    let mut holder = Command::new(env!("CARGO_BIN_EXE_xt"))
+        .current_dir(&lab.repo)
+        .args(["lock", "gpu", "--"])
+        .args(hold)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut status = String::new();
+    for _ in 0..300 {
+        status = lab.ok(&lab.repo, &["status"]);
+        if status.contains("Lock `gpu`:") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(status.contains("Lock `gpu`: main (") && status.contains(hold[0]), "{status}");
+
+    // Someone else asks for it, and is told who is ahead.
+    let mut waiter = Command::new(env!("CARGO_BIN_EXE_xt"))
+        .current_dir(&lab.repo)
+        .args(["lock", "gpu", "--", "git", "--version"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (tell, told) = std::sync::mpsc::channel();
+    let stderr = waiter.stderr.take().unwrap();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        for line in std::io::BufReader::new(stderr).lines().map_while(Result::ok) {
+            let _ = tell.send(line);
+        }
+    });
+    let said = told.recv_timeout(std::time::Duration::from_secs(60)).expect("the waiter says why it waits");
+    assert!(said.contains("lock `gpu` is held by main (") && said.contains("pid "), "{said}");
+
+    fs::write(lab.repo.join("go.txt"), "go\n").unwrap();
+    assert!(holder.wait().unwrap().success());
+    assert!(waiter.wait().unwrap().success());
+    assert!(!lab.ok(&lab.repo, &["status"]).contains("Lock `gpu`"), "and it is free again");
+}
+
+#[cfg(windows)]
+#[test]
+fn processes_nobody_waits_for_are_named_and_can_be_stopped_with_the_wire() {
+    let lab = Lab::new("orphans");
+    lab.ok(&lab.repo, &["init"]);
+    let wire = lab.wire("alpha");
+    // A watcher left behind: started by a shell that has ended since.
+    let started = Command::new("cmd")
+        .args(["/C", "start", "/B", "ping", "-n", "60", "127.0.0.1"])
+        .current_dir(&wire)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(started.success());
+    // And somebody's live work: its starter, this test, is still here.
+    let live = idle_in(&wire);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+
+    let plan = lab.xt(&lab.repo, &["wire", "drop", "alpha", "--dry-run"]);
+    assert_eq!(plan.status.code(), Some(4));
+    let plan = text(&plan);
+    assert!(plan.contains("-n 60 127.0.0.1") && plan.contains("started "), "each process with its command: {plan}");
+    assert!(plan.contains("1 process(es) inside it were started by something that has ended"), "{plan}");
+    assert!(plan.contains("`--stop-orphans` stops them first"), "{plan}");
+
+    let refused = lab.xt(&lab.repo, &["wire", "drop", "alpha"]);
+    assert!(!refused.status.success() && text(&refused).contains("`--stop-orphans` stops those"), "{}", text(&refused));
+
+    // Stopping the orphan is not enough while the live process is there, and
+    // the live one is left alone.
+    let refused = lab.xt(&lab.repo, &["wire", "drop", "alpha", "--stop-orphans"]);
+    assert!(!refused.status.success(), "{}", text(&refused));
+    assert!(text(&refused).contains("-n 40 127.0.0.1") && !text(&refused).contains("-n 60"), "{}", text(&refused));
+    assert!(wire.join("src").join("lib.txt").is_file(), "nothing was removed");
+
+    stop(live);
+    let out = lab.ok(&lab.repo, &["wire", "drop", "alpha"]);
+    assert!(out.contains("Removed"), "{out}");
+    assert!(!wire.exists());
+}
+
+/// Wait up to `seconds` for `done` to hold.
+fn wait_for(seconds: u64, done: impl Fn() -> bool) -> bool {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+    while std::time::Instant::now() < until {
+        if done() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    done()
+}
+
+#[cfg(windows)]
+#[test]
+fn a_landed_wire_is_removed_at_once_or_as_soon_as_nothing_uses_it() {
+    let lab = Lab::new("ephemeral");
+    let said = lab.ok(&lab.repo, &["init"]);
+    assert!(said.contains("after a plug the wire is removed"), "new repositories remove landed wires: {said}");
+
+    // Nothing uses it: it goes with the plug, branch and all.
+    let alpha = lab.wire("alpha");
+    append(&alpha.join("src").join("lib.txt"), "two\n").unwrap();
+    lab.commit_all(&alpha, "two");
+    let out = lab.ok(&alpha, &["plug"]);
+    assert!(out.contains("Landed") && out.contains("This wire was removed"), "{out}");
+    assert!(!alpha.exists());
+    assert_eq!(lab.git(&lab.repo, &["branch", "--list", "wire/alpha"]), "");
+
+    // A session is still in it: it goes once that ends.
+    let beta = lab.wire("beta");
+    append(&beta.join("src").join("other.txt"), "more\n").unwrap();
+    lab.commit_all(&beta, "more");
+    let session = idle_in(&beta);
+    let out = lab.ok(&beta, &["plug"]);
+    assert!(out.contains("removed as soon as nothing uses it"), "{out}");
+    assert!(beta.is_dir(), "{out}");
+    assert!(status_line(&lab, "beta").contains("goes when nothing uses it"), "{}", status_line(&lab, "beta"));
+    stop(session);
+    assert!(wait_for(30, || !beta.exists()), "the wire is removed once nothing uses it");
+
+    // New work after the landing keeps it.
+    let gamma = lab.wire("gamma");
+    append(&gamma.join("README.md"), "g\n").unwrap();
+    lab.commit_all(&gamma, "g");
+    let session = idle_in(&gamma);
+    assert!(lab.ok(&gamma, &["plug"]).contains("removed as soon as nothing uses it"));
+    append(&gamma.join("README.md"), "more work\n").unwrap();
+    lab.commit_all(&gamma, "more work");
+    stop(session);
+    assert!(wait_for(30, || !status_line(&lab, "gamma").contains("goes when")), "{}", status_line(&lab, "gamma"));
+    assert!(gamma.join("README.md").is_file(), "work after the landing is never removed");
+
+    // Kept on request, and listed as landed and removable.
+    let delta = lab.wire("delta");
+    append(&delta.join("src").join("lib.txt"), "d\n").unwrap();
+    lab.commit_all(&delta, "d");
+    assert!(lab.ok(&delta, &["plug", "--keep-wire"]).contains("It was kept: --keep-wire"));
+    assert!(status_line(&lab, "delta").contains("landed, removable"), "{}", status_line(&lab, "delta"));
+    assert!(lab.ok(&lab.repo, &["status"]).contains("`xt gc --landed` removes them"));
+
+    // A repository can keep them all.
+    lab.ok(&lab.repo, &["init", "--drop-after-plug", "off"]);
+    append(&delta.join("src").join("lib.txt"), "e\n").unwrap();
+    lab.commit_all(&delta, "e");
+    assert!(lab.ok(&delta, &["plug"]).contains("this repository keeps landed wires"));
+    assert!(delta.is_dir());
+}
+
+#[test]
+fn several_wires_are_dropped_in_one_call() {
+    let lab = Lab::new("drop-many");
+    lab.ok(&lab.repo, &["init"]);
+    let (a, b, c) = (lab.wire("a"), lab.wire("b"), lab.wire("c"));
+    append(&c.join("README.md"), "unsaved\n").unwrap();
+    let plan = lab.xt(&lab.repo, &["wire", "drop", "a", "b", "c", "--dry-run"]);
+    assert_eq!(plan.status.code(), Some(4), "one of them would be refused");
+    assert_eq!(text(&plan).matches("Would remove the folder").count(), 3, "{}", text(&plan));
+    let json: serde_json::Value =
+        serde_json::from_slice(&lab.xt(&lab.repo, &["wire", "drop", "a", "b", "--dry-run", "--json"]).stdout).unwrap();
+    assert_eq!(json.as_array().map(|a| a.len()), Some(2));
+
+    let out = lab.xt(&lab.repo, &["wire", "drop", "a", "b", "c"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(text(&out).contains("Not removed: c") && text(&out).matches("Removed ").count() == 2, "{}", text(&out));
+    assert!(!a.exists() && !b.exists() && c.is_dir());
+}
+
+#[test]
+fn trimming_removes_incremental_state_and_replaced_test_programs() {
+    let lab = Lab::new("trim");
+    fs::write(lab.repo.join(".gitignore"), "target/\n").unwrap();
+    lab.commit_all(&lab.repo, "ignore target");
+    lab.ok(&lab.repo, &["init"]);
+    let wire = lab.wire("alpha");
+    let profile = wire.join("target").join("debug");
+    fs::create_dir_all(profile.join("incremental").join("flow-abc")).unwrap();
+    fs::write(profile.join("incremental").join("flow-abc").join("query-cache.bin"), vec![7u8; 50_000]).unwrap();
+    fs::create_dir_all(profile.join("deps")).unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    for (name, when) in [("flow-1cc49f716b509d94", old), ("flow-f773edb879ccd715", std::time::SystemTime::now())] {
+        for ext in ["exe", "pdb"] {
+            let f = fs::File::create(profile.join("deps").join(format!("{name}.{ext}"))).unwrap();
+            f.set_len(10_000).unwrap();
+            f.set_modified(when).unwrap();
+        }
+    }
+    fs::write(profile.join("deps").join("libcore-1111111111111111.rlib"), "lib").unwrap();
+
+    let out = lab.ok(&wire, &["wire", "trim"]);
+    assert!(out.contains("alpha: removed 3 file(s)"), "{out}");
+    assert!(!profile.join("incremental").exists());
+    assert!(!profile.join("deps").join("flow-1cc49f716b509d94.exe").exists());
+    assert!(!profile.join("deps").join("flow-1cc49f716b509d94.pdb").exists());
+    assert!(profile.join("deps").join("flow-f773edb879ccd715.exe").is_file(), "the newest build stays");
+    assert!(profile.join("deps").join("libcore-1111111111111111.rlib").is_file(), "libraries stay");
+
+    // A build running there holds Cargo's lock: the folder is left alone.
+    fs::create_dir_all(profile.join("incremental")).unwrap();
+    let lock = fs::File::create(profile.join(".cargo-lock")).unwrap();
+    lock.lock().unwrap();
+    let out = lab.ok(&lab.repo, &["wire", "trim", "alpha"]);
+    assert!(out.contains("a build is running there") && profile.join("incremental").exists(), "{out}");
+}
+
+#[test]
+fn a_written_plan_becomes_tasks_and_status_says_when_none_are_open() {
+    let lab = Lab::new("plan");
+    lab.ok(&lab.repo, &["init"]);
+    assert!(lab.ok(&lab.repo, &["status"]).contains("No open tasks"), "a reminder while nothing is filed");
+    let plan = lab.root.join("plan.md");
+    fs::write(
+        &plan,
+        "# Plan\n\n| # | Package | Status |\n|---|---|---|\n| 1 | Vehicle physics | done |\n| 2 | Net replication | |\n\n- [ ] Release notes\n",
+    )
+    .unwrap();
+    let preview = lab.ok(&lab.repo, &["task", "import", plan.to_str().unwrap(), "--dry-run"]);
+    assert!(preview.contains("Would file 2 task(s)") && preview.contains("Net replication"), "{preview}");
+    assert!(!lab.ok(&lab.repo, &["task", "list"]).contains("Net replication"), "a preview files nothing");
+    lab.ok(&lab.repo, &["task", "import", plan.to_str().unwrap()]);
+    let listed = lab.ok(&lab.repo, &["task", "list"]);
+    assert!(listed.contains("Net replication") && listed.contains("Release notes") && !listed.contains("Vehicle"), "{listed}");
+    assert!(lab.ok(&lab.repo, &["task", "import", plan.to_str().unwrap()]).contains("Nothing to file"), "no task twice");
+    assert!(!lab.ok(&lab.repo, &["status"]).contains("No open tasks"));
+}
+
+#[test]
+fn trunk_checks_run_against_trunk_and_are_reported() {
+    let lab = Lab::new("trunk-check");
+    lab.ok(&lab.repo, &["init"]);
+    assert!(lab.ok(&lab.repo, &["doctor"]).contains("No trunk checks"), "doctor says nothing builds what ships");
+    let refused = lab.xt(&lab.repo, &["check"]);
+    assert!(!refused.status.success() && text(&refused).contains("--trunk-check"), "{}", text(&refused));
+
+    lab.ok(&lab.repo, &["init", "--trunk-check", "git --version", "--trunk-check-every", "1"]);
+    let out = lab.ok(&lab.repo, &["check"]);
+    assert!(out.contains("Trunk checks passed") && out.contains("`git --version`"), "{out}");
+    assert!(lab.ok(&lab.repo, &["status"]).contains("Trunk checks passed"));
+    assert!(lab.ok(&lab.repo, &["check", "--if-due"]).contains("Nothing run"), "trunk has not moved");
+    assert!(lab.ok(&lab.repo, &["note", "show", "trunk-checks"]).contains("passed"));
+    assert!(!lab.ok(&lab.repo, &["status"]).contains("other worktree"), "its folder is Crosstalk's own");
+    let doctor = lab.ok(&lab.repo, &["doctor"]);
+    assert!(doctor.contains("Trunk checks (after every 1 landing(s))") && doctor.contains("passed in"), "{doctor}");
+
+    // After a landing it runs by itself, in the background.
+    let wire = lab.wire("alpha");
+    append(&wire.join("README.md"), "x\n").unwrap();
+    lab.commit_all(&wire, "x");
+    let out = lab.ok(&wire, &["plug"]);
+    assert!(out.contains("trunk checks are due and were started"), "{out}");
+    let runs = || fs::read_to_string(lab.repo.join(".git").join("crosstalk").join("trunk-checks.jsonl")).unwrap_or_default();
+    assert!(wait_for(60, || runs().lines().count() == 2), "{}", runs());
+    // It holds its lock until it has written its note.
+    assert!(wait_for(30, || !lab.ok(&lab.repo, &["status"]).contains("Lock `trunk-check`")));
+
+    // A failure is news for every agent.
+    lab.ok(&lab.repo, &["init", "--trunk-check", "git no-such-command"]);
+    let failed = lab.xt(&lab.repo, &["check"]);
+    assert_eq!(failed.status.code(), Some(3), "{}", text(&failed));
+    assert!(lab.ok(&lab.repo, &["note", "show", "trunk-checks"]).contains("FAILED"));
+    assert!(lab.ok(&lab.repo, &["doctor"]).contains("The last trunk check FAILED"));
+}
+
+#[test]
+fn an_adopted_worktree_moves_onto_the_wires_volume_with_its_work() {
+    let lab = Lab::new("migrate");
+    fs::write(lab.repo.join(".gitignore"), "shots/\n").unwrap();
+    lab.commit_all(&lab.repo, "ignore shots");
+    lab.ok(&lab.repo, &["init", "--keep", "shots"]);
+    // A worktree another tool made, in that tool's own folder.
+    let old = lab.root.join(".codex").join("worktrees").join("side");
+    lab.git(&lab.repo, &["worktree", "add", "-q", "-b", "side", old.to_str().unwrap()]);
+    append(&old.join("src").join("lib.txt"), "work in progress\n").unwrap();
+    fs::create_dir_all(old.join("shots")).unwrap();
+    fs::write(old.join("shots").join("a.png"), "picture").unwrap();
+    let said = lab.ok(&lab.repo, &["adopt", old.to_str().unwrap()]);
+    assert!(said.contains("Warning") && said.contains("Codex") && said.contains("xt wire migrate side"), "{said}");
+
+    let preview = lab.ok(&lab.repo, &["wire", "migrate", "side", "--dry-run"]);
+    assert!(preview.contains("Would move") && preview.contains("1 uncommitted file(s) would be carried"), "{preview}");
+    assert!(old.join("src").join("lib.txt").is_file(), "a preview moves nothing");
+
+    let out = lab.ok(&lab.repo, &["wire", "migrate", "side"]);
+    assert!(out.contains("The old folder was removed"), "{out}");
+    let new = lab.repo.join(".claude").join("worktrees").join("side");
+    assert!(!old.exists());
+    assert_eq!(lab.git(&new, &["branch", "--show-current"]), "side");
+    assert!(fs::read_to_string(new.join("src").join("lib.txt")).unwrap().contains("work in progress"));
+    assert_eq!(lab.git(&new, &["status", "--porcelain"]), "M src/lib.txt");
+    assert_eq!(fs::read_to_string(new.join("shots").join("a.png")).unwrap(), "picture");
+    let listed = lab.ok(&lab.repo, &["wire", "list"]);
+    assert!(listed.lines().any(|l| l.starts_with("wire") && l.contains("side")), "{listed}");
+}
+
+/// Run a Claude Code hook with `input` on stdin; returns what it printed.
+fn hook(lab: &Lab, name: &str, input: serde_json::Value) -> String {
+    use std::io::Write;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_xt"))
+        .current_dir(&lab.repo)
+        .args(["hook", name])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input.to_string().as_bytes()).unwrap();
+    String::from_utf8_lossy(&child.wait_with_output().unwrap().stdout).to_string()
+}
+
+#[test]
+fn shell_hooks_keep_builds_in_the_wire_and_explain_a_refused_write() {
+    use serde_json::json;
+    let lab = Lab::new("shell-hooks");
+    lab.ok(&lab.repo, &["init", "--link", "docs"]);
+    let wire = lab.wire("alpha");
+    let cwd = wire.to_str().unwrap();
+    let shell = |command: &str| json!({ "tool_name": "Bash", "cwd": cwd, "tool_input": { "command": command } });
+
+    let outside = format!("CARGO_TARGET_DIR={} cargo build", lab.root.join("shared-target").display());
+    let said = hook(&lab, "pre-tool-use", shell(&outside));
+    assert!(said.contains("\"deny\"") && said.contains("own `target`"), "{said}");
+    assert!(hook(&lab, "pre-tool-use", shell("cargo build --target-dir target/other")).is_empty(), "inside the wire is fine");
+    assert!(hook(&lab, "pre-tool-use", shell("cargo build")).is_empty());
+
+    let mut refused = shell("echo x > docs/guide/new.md");
+    refused["tool_response"] = json!({ "stdout": "", "stderr": "bash: docs/guide/new.md: Permission denied" });
+    let said = hook(&lab, "post-tool-use", refused);
+    assert!(said.contains("additionalContext") && said.contains("xt own --deep docs/guide"), "{said}");
+    let mut fine = shell("ls");
+    fine["tool_response"] = json!({ "stdout": "README.md", "stderr": "" });
+    assert!(hook(&lab, "post-tool-use", fine).is_empty());
+}
+
+#[cfg(windows)]
+#[test]
+fn a_tail_left_by_an_agent_that_ended_is_named_and_stopped() {
+    // Git's own `tail`, as agents run it from Git Bash. Git may be on PATH as
+    // `Git\cmd\git.exe` or `Git\mingw64\bin\git.exe`.
+    let git = Command::new("where").arg("git").output().unwrap();
+    let tail = String::from_utf8_lossy(&git.stdout)
+        .lines()
+        .flat_map(|g| Path::new(g.trim()).ancestors().skip(2).take(2).map(|a| a.join("usr").join("bin").join("tail.exe")).collect::<Vec<_>>())
+        .find(|t| t.is_file());
+    let Some(tail) = tail else { return };
+    let lab = Lab::new("tail");
+    lab.ok(&lab.repo, &["init"]);
+    let wire = lab.wire("alpha");
+    // A log the build writes and Git ignores: not work, so the drop may delete it.
+    let exclude = lab.repo.join(".git").join("info").join("exclude");
+    let mut ignored = fs::read_to_string(&exclude).unwrap_or_default();
+    ignored.push_str("\nrun.log\n");
+    fs::write(&exclude, ignored).unwrap();
+    let log = wire.join("run.log");
+    fs::write(&log, "started\n").unwrap();
+    // Started elsewhere, by a shell that has ended since: only the open file
+    // and the command line lead to the wire.
+    let msys = format!("/{}", log.display().to_string().replacen(':', "", 1).replace('\\', "/"));
+    // `start` takes its first quoted argument as a window title, and a path
+    // with a space (C:\Program Files) is quoted: give it an empty title.
+    let started = Command::new("cmd")
+        .args(["/C", "start", "", "/B", tail.to_str().unwrap(), "-f", &msys])
+        .current_dir(&lab.root)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(started.success());
+    let plan = || text(&lab.xt(&lab.repo, &["wire", "drop", "alpha", "--dry-run"]));
+    assert!(wait_for(10, || plan().contains("tail.exe")), "{}", plan());
+    let shown = plan();
+    assert!(shown.contains("holds run.log open") || shown.contains("names the wire"), "{shown}");
+    assert!(shown.contains("which has ended") && shown.contains("`--stop-orphans` stops them first"), "{shown}");
+    let out = lab.ok(&lab.repo, &["wire", "drop", "alpha", "--stop-orphans"]);
+    assert!(out.contains("Stopped first") && out.contains("tail.exe"), "{out}");
+    assert!(!wire.exists());
+}
+
+/// Run `xt` with extra environment variables; returns its output.
+fn xt_with(cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_xt"));
+    cmd.current_dir(cwd).args(args).env_remove("XT_MODEL").env_remove("XT_SESSION").env_remove("XT_TRANSCRIPT");
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    cmd.output().unwrap()
+}
+
+#[test]
+fn wires_say_what_they_are_for_and_every_writer_says_who_it_is() {
+    let lab = Lab::new("ident");
+    lab.ok(&lab.repo, &["init"]);
+    let about = "Port the atlas loader to the new texture format and keep the old one working";
+
+    // A description is 8 to 32 words, or none at all.
+    let short = xt_with(&lab.repo, &["wire", "new", "alpha", "--description", "too short"], &[]);
+    assert!(!short.status.success() && text(&short).contains("8 to 32 words"), "{}", text(&short));
+    let made = xt_with(
+        &lab.repo,
+        &["wire", "new", "alpha", "--description", about, "--model", "m-1", "--session", "s-1", "--transcript", "T-1"],
+        &[],
+    );
+    assert!(made.status.success(), "{}", text(&made));
+    assert!(!text(&made).contains("not given"), "nothing to remind about: {}", text(&made));
+    let record = fs::read_to_string(lab.repo.join(".git").join("crosstalk").join("wires").join("alpha.json")).unwrap();
+    assert!(record.contains(about) && record.contains("\"model\": \"m-1\"") && record.contains("\"transcript\": \"T-1\""), "{record}");
+    assert!(lab.ok(&lab.repo, &["wire", "list"]).contains(about));
+
+    // None: a stand-in is recorded, and the maker is asked for one.
+    let bare = xt_with(&lab.repo, &["wire", "new", "beta"], &[]);
+    assert!(bare.status.success() && text(&bare).contains("has no description"), "{}", text(&bare));
+    assert!(text(&bare).contains("not given") && text(&bare).contains("xt whoami"), "who is missing is said: {}", text(&bare));
+    assert!(lab.ok(&lab.repo, &["wire", "list"]).contains("Not described yet"));
+    let beta = lab.repo.join(".claude").join("worktrees").join("beta");
+    lab.ok(&beta, &["wire", "describe", "Measure how long a cold build of the editor takes on this machine"]);
+    assert!(lab.ok(&lab.repo, &["wire", "list"]).contains("Measure how long a cold build"));
+
+    // Notes and tasks carry the model, session and transcript, from the
+    // variables or from what `xt whoami` kept for the session.
+    let env = [("XT_MODEL", "m-2"), ("XT_SESSION", "s-2"), ("XT_TRANSCRIPT", "T-2")];
+    assert!(xt_with(&beta, &["note", "add", "glossary", "atlas means texture sheet"], &env).status.success());
+    let note = lab.ok(&lab.repo, &["note", "show", "glossary"]);
+    assert!(note.contains(" UTC by beta") && note.contains("*model m-2 · session s-2 · transcript T-2*"), "{note}");
+    let kept = xt_with(&beta, &["whoami", "--model", "m-3", "--session", "s-3", "--transcript", "T-3"], &[]);
+    assert!(text(&kept).contains("Kept for session s-3"), "{}", text(&kept));
+    let added = xt_with(&beta, &["task", "add", "Time the cold build"], &[("XT_SESSION", "s-3")]);
+    assert!(added.status.success() && !text(&added).contains("not given"), "{}", text(&added));
+    let shown = lab.ok(&lab.repo, &["task", "show", "t1"]);
+    assert!(shown.contains("made by beta · model m-3 · session s-3 · transcript T-3"), "{shown}");
+    assert!(shown.contains("UTC beta [model m-3 · session s-3 · transcript T-3]: created"), "{shown}");
+    // In the wire where `xt whoami` was told, a command given nothing at all,
+    // as from a tool that starts every command afresh, is still signed.
+    let bare = xt_with(&beta, &["task", "update", "t1", "--progress", "10"], &[]);
+    assert!(bare.status.success() && !text(&bare).contains("not given"), "{}", text(&bare));
+    assert!(lab.ok(&lab.repo, &["task", "show", "t1"]).contains("beta [model m-3 · session s-3 · transcript T-3]: 10%"));
+    // A session that says who it is is not taken for the wire's last one.
+    let other = xt_with(&beta, &["task", "update", "t1", "--progress", "15"], &[("XT_SESSION", "s-9")]);
+    assert!(text(&other).contains("not given"), "{}", text(&other));
+    // The main folder is shared, so nothing is taken from a wire there.
+    let nobody = xt_with(&lab.repo, &["task", "update", "t1", "--progress", "20"], &[]);
+    assert!(text(&nobody).contains("not given"), "{}", text(&nobody));
+    assert!(lab.ok(&lab.repo, &["task", "show", "t1"]).contains("main [model not given · session not given]: 20%"));
+
+    // The page has the wires, with what they are for and who made them.
+    let page = fs::read_to_string(lab.ok(&lab.repo, &["web"]).trim()).unwrap();
+    assert!(page.contains("\"wires\":[") && page.contains(about) && page.contains("\"m-1\""), "the page lists the wires");
+    assert!(page.contains("tab-wires") && page.contains("\"created_unix\""));
+}
+
+/// The names of every file below `dir`.
+fn walk_names(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry.path().is_dir() {
+            out.extend(walk_names(&entry.path()));
+        } else {
+            out.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    out
+}
+
+/// Run Cargo in `cwd` the way an agent's shell would, with nothing of xt's in
+/// its environment: the settings Crosstalk wrote above the wires are what
+/// send it through the cache.
+fn cargo(cwd: &Path, args: &[&str]) -> Output {
+    let out = Command::new("cargo")
+        .current_dir(cwd)
+        .args(args)
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("XT_RUST_CACHE")
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_TARGET_DIR")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "cargo {args:?}: {}", text(&out));
+    out
+}
+
+#[test]
+fn wires_share_what_they_compile_through_the_rust_cache() {
+    let lab = Lab::new("rust-cache");
+    let r = &lab.repo;
+    fs::write(r.join("Cargo.toml"), "[workspace]\nmembers = [\"core\", \"paths\", \"app\"]\nresolver = \"2\"\n").unwrap();
+    fs::create_dir_all(r.join("core").join("src")).unwrap();
+    fs::create_dir_all(r.join("paths").join("src")).unwrap();
+    fs::create_dir_all(r.join("app").join("src")).unwrap();
+    fs::write(r.join("core").join("Cargo.toml"), "[package]\nname = \"core-lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+    fs::write(r.join("core").join("src").join("lib.rs"), "pub fn answer() -> u32 { 42 }\n").unwrap();
+    // A library that puts its own folder into what it makes: a wire must
+    // never be given another wire's copy of it.
+    fs::write(r.join("paths").join("Cargo.toml"), "[package]\nname = \"paths\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+    fs::write(r.join("paths").join("src").join("lib.rs"), "pub fn here() -> &'static str { env!(\"CARGO_MANIFEST_DIR\") }\n").unwrap();
+    fs::write(
+        r.join("app").join("Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ncore-lib = { path = \"../core\" }\npaths = { path = \"../paths\" }\n",
+    )
+    .unwrap();
+    fs::write(r.join("app").join("src").join("main.rs"), "fn main() { println!(\"{} {}\", core_lib::answer(), paths::here()); }\n").unwrap();
+    fs::write(r.join(".gitignore"), "target/\n").unwrap();
+    lab.commit_all(r, "a workspace");
+    let said = lab.ok(r, &["init", "--rust-cache", "on", "--check", "cargo build --offline"]);
+    assert!(said.contains("rust cache   wrote") && said.contains(".cargo"), "{said}");
+    assert!(lab.ok(r, &["doctor"]).contains("Rust cache   on"));
+
+    // The first wire compiles everything and keeps it.
+    let alpha = lab.wire("alpha");
+    cargo(&alpha, &["build", "--offline"]);
+    let first = lab.ok(r, &["cache", "--json"]);
+    let report: serde_json::Value = serde_json::from_str(&first).unwrap();
+    assert!(report["entries"].as_u64().unwrap() >= 2 && report["hits"] == 0, "{first}");
+
+    // The second gets the library from the cache, and its own program.
+    let beta = lab.wire("beta");
+    cargo(&beta, &["build", "--offline"]);
+    let after: serde_json::Value = serde_json::from_str(&lab.ok(r, &["cache", "--json"])).unwrap();
+    assert!(after["hits"].as_u64().unwrap() >= 1, "{after}");
+    assert!(after["own"].as_u64().unwrap() >= 1, "the library names its wire, so it is kept for that wire: {after}");
+    let exe = |w: &Path| w.join("target").join("debug").join(if cfg!(windows) { "app.exe" } else { "app" });
+    let ran = Command::new(exe(&beta)).output().unwrap();
+    let printed = String::from_utf8_lossy(&ran.stdout).to_string();
+    assert!(printed.starts_with("42 ") && printed.trim_end().ends_with(&format!("beta{}paths", std::path::MAIN_SEPARATOR)), "{printed}");
+    assert!(lab.ok(r, &["cache"]).contains("came from the cache"));
+    // Programs are compiled, never kept: one is served again only when
+    // everything it links is the same.
+    let kept_files = walk_names(&lab.root.join("repo.xt").join("cache").join("rust").join("o"));
+    assert!(kept_files.iter().any(|n| n.ends_with(".rlib")), "{kept_files:?}");
+    assert!(!kept_files.iter().any(|n| n.ends_with(".exe") || n == "app"), "{kept_files:?}");
+
+    // Cargo finds everything fresh afterwards, and an edit is compiled.
+    let again = cargo(&beta, &["build", "--offline", "-v"]);
+    assert!(!text(&again).contains("Compiling"), "{}", text(&again));
+    fs::write(beta.join("core").join("src").join("lib.rs"), "pub fn answer() -> u32 { 43 }\n").unwrap();
+    cargo(&beta, &["build", "--offline"]);
+    assert!(String::from_utf8_lossy(&Command::new(exe(&beta)).output().unwrap().stdout).starts_with("43 "));
+
+    // The gate lane compiles for real while it has no incremental state of
+    // its own, and keeps that state with what it saves for the next plug.
+    append(&alpha.join("README.md"), "more\n").unwrap();
+    lab.commit_all(&alpha, "more");
+    let misses = |v: &serde_json::Value| v["misses"].as_u64().unwrap();
+    let before = misses(&serde_json::from_str(&lab.ok(r, &["cache", "--json"])).unwrap());
+    let out = lab.ok(&alpha, &["plug", "--keep-wire"]);
+    assert!(out.contains("Landed"), "{out}");
+    let lane: serde_json::Value = serde_json::from_str(&lab.ok(r, &["cache", "--json"])).unwrap();
+    assert!(misses(&lane) > before, "the lane compiled for its own incremental state: {lane}");
+    let gold = lab.root.join("repo.xt").join("gold").join("cargo");
+    let kept_state = walkdir_has(&gold, "incremental");
+    assert!(kept_state, "the lane's saved output keeps its incremental state");
+
+    // Compiles kept for one wire alone go when that wire is removed.
+    let kept_for = |name: &str| -> usize {
+        let o = lab.root.join("repo.xt").join("cache").join("rust").join("o");
+        fs::read_dir(o)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| fs::read_to_string(e.path().join("meta.json")).ok())
+            .filter_map(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .filter(|m| m["owner"].as_str().is_some_and(|o| o.ends_with(name)))
+            .count()
+    };
+    assert!(kept_for("beta") >= 1 && kept_for("alpha") >= 1);
+    lab.commit_all(&beta, "an edit");
+    lab.ok(r, &["wire", "drop", "beta"]);
+    assert_eq!(kept_for("beta"), 0, "beta's own compiles went with it");
+    assert!(kept_for("alpha") >= 1, "alpha's stay while alpha is there");
+    let trim = lab.ok(r, &["cache", "--trim"]);
+    assert!(trim.contains("can still be used"), "{trim}");
+    // A program an older xt kept goes at the next trim.
+    let old = lab.root.join("repo.xt").join("cache").join("rust").join("o").join("0123456789abcdef0123456789abcdef");
+    fs::create_dir_all(&old).unwrap();
+    fs::write(old.join("app-1.exe"), b"MZ").unwrap();
+    fs::write(
+        old.join("meta.json"),
+        r#"{"outputs":[{"name":"app-1.exe","hash":"x"}],"stdout":"","stderr":"","compile_ms":5,"crate_name":"app"}"#,
+    )
+    .unwrap();
+    let trim = lab.ok(r, &["cache", "--trim"]);
+    assert!(trim.contains("removed 1 kept compile(s)") && !old.exists(), "{trim}");
+
+    // Older versions of one output: the newest two stay, and so does one used
+    // in the last hour; an older one idle for longer goes.
+    let o = lab.root.join("repo.xt").join("cache").join("rust").join("o");
+    let now = std::time::SystemTime::now();
+    let minutes = |m: u64| now - std::time::Duration::from_secs(m * 60);
+    let versions: Vec<PathBuf> = [0u64, 5, 10, 180]
+        .iter()
+        .enumerate()
+        .map(|(i, &age)| {
+            let entry = o.join(format!("fedcba98765432100123456789abcde{i}"));
+            fs::create_dir_all(&entry).unwrap();
+            fs::write(entry.join("libdemo-0011223344556677.rlib"), b"!<arch>").unwrap();
+            let meta = entry.join("meta.json");
+            fs::write(
+                &meta,
+                r#"{"outputs":[{"name":"libdemo-0011223344556677.rlib","hash":"x"},{"name":"demo-0011223344556677.d","hash":""}],"stdout":"","stderr":"","compile_ms":5,"crate_name":"demo"}"#,
+            )
+            .unwrap();
+            fs::OpenOptions::new().write(true).open(&meta).unwrap().set_modified(minutes(age)).unwrap();
+            entry
+        })
+        .collect();
+    let trim = lab.ok(r, &["cache", "--trim"]);
+    assert!(trim.contains("1 older kept compile(s) that newer ones replaced"), "{trim}");
+    assert!(versions[..3].iter().all(|v| v.exists()) && !versions[3].exists(), "{trim}");
+
+    lab.ok(r, &["cache", "--clear"]);
+    assert!(lab.ok(r, &["cache"]).contains("0 compile(s) kept"));
+    let off = lab.ok(r, &["init", "--rust-cache", "off"]);
+    assert!(off.contains("removed"), "{off}");
+}
+
+#[test]
+fn cargo_through_xt_build_runs_in_a_warm_folder_per_slot() {
+    let lab = Lab::new("warm");
+    let r = &lab.repo;
+    fs::write(r.join("Cargo.toml"), "[package]\nname = \"tool\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+    fs::create_dir_all(r.join("src")).unwrap();
+    // A program that writes beside its sources, as tests and generators do.
+    fs::write(
+        r.join("src").join("main.rs"),
+        "fn main() { std::fs::write(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/made.txt\"), \"made\").unwrap(); }\n",
+    )
+    .unwrap();
+    fs::write(r.join(".gitignore"), "target/\n").unwrap();
+    lab.commit_all(r, "a crate");
+    assert!(lab.ok(r, &["init", "--warm-builds", "on"]).contains("warm builds  on"));
+    let (alpha, beta) = (lab.wire("alpha"), lab.wire("beta"));
+    let slot = lab.root.join("repo.xt").join("slots").join("0");
+
+    // Built in slot 0's folder, not in the wire.
+    let out = lab.xt(&alpha, &["build", "--", "cargo", "build", "--offline"]);
+    assert!(out.status.success() && text(&out).contains("warm folder"), "{}", text(&out));
+    assert!(slot.join("target").is_dir() && !alpha.join("target").exists());
+
+    // Another wire with the same files: Cargo finds it all built already.
+    let out = lab.xt(&beta, &["build", "--", "cargo", "build", "--offline"]);
+    assert!(out.status.success() && !text(&out).contains("Compiling tool"), "{}", text(&out));
+    // Its own edit is built there too.
+    append(&beta.join("src").join("main.rs"), "fn unused() {}\n").unwrap();
+    let out = lab.xt(&beta, &["build", "--", "cargo", "build", "--offline"]);
+    assert!(out.status.success() && text(&out).contains("Compiling tool"), "{}", text(&out));
+    assert!(fs::read_to_string(slot.join("src").join("main.rs")).unwrap().contains("fn unused"), "the folder has beta's files");
+
+    // What the command makes comes back into the wire.
+    let out = lab.xt(&beta, &["build", "--", "cargo", "run", "--offline"]);
+    assert!(out.status.success() && text(&out).contains("copied back"), "{}", text(&out));
+    assert_eq!(fs::read_to_string(beta.join("made.txt")).unwrap(), "made");
+    assert!(!alpha.join("made.txt").exists());
+
+    // A warm-up compiles once in every slot's folder, keeping the state.
+    let warmed = lab.ok(r, &["build", "--warm-up", "--", "cargo", "build", "--offline"]);
+    assert!(warmed.contains("slot 0: exit 0"), "{warmed}");
+    for entry in fs::read_dir(slot.parent().unwrap()).unwrap().flatten() {
+        assert!(entry.path().join("target").join("debug").join("incremental").is_dir(), "{}", entry.path().display());
+    }
+
+    // Trimming takes what rustc never reads again: a session older than the
+    // newest in a crate folder, and a folder of a shape nothing compiles now.
+    // The state the next build starts from stays.
+    let incremental = slot.join("target").join("debug").join("incremental");
+    let live = fs::read_dir(&incremental).unwrap().flatten().map(|e| e.path()).find(|p| p.is_dir()).unwrap();
+    let newest: Vec<PathBuf> = fs::read_dir(&live).unwrap().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    assert_eq!(newest.len(), 1, "each build trims its own slot: {newest:?}");
+    // `1000000000` in base 36 is a moment in 1973.
+    let older = live.join("s-1000000000-abc-0old");
+    let dormant = incremental.join("tool-0dormant").join("s-1000000000-abc-0old");
+    for dir in [&older, &dormant] {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("dep-graph.bin"), vec![0u8; 4096]).unwrap();
+    }
+    let trimmed = lab.ok(r, &["build", "--trim"]);
+    assert!(trimmed.contains("older incremental session(s)") && trimmed.contains("crate folder(s)"), "{trimmed}");
+    assert!(!older.exists() && !dormant.parent().unwrap().exists() && newest[0].exists());
+    let all = lab.ok(r, &["build", "--trim-all"]);
+    assert!(all.contains("crate folder(s)") && !incremental.exists(), "{all}");
+    let out = lab.xt(&beta, &["build", "--", "cargo", "build", "--offline"]);
+    assert!(out.status.success(), "a slot builds again without its state: {}", text(&out));
+
+    // `--here` builds in the wire itself; turning the setting off removes the folders.
+    lab.ok(&alpha, &["build", "--here", "--", "cargo", "build", "--offline"]);
+    assert!(alpha.join("target").is_dir());
+    assert!(lab.ok(r, &["init", "--warm-builds", "off"]).contains("warm build folder(s)"));
+    assert!(!slot.exists());
+}
+
+#[test]
+fn a_warm_folder_rewrites_only_what_differs_and_still_matches_the_wire() {
+    let lab = Lab::new("warm-quick");
+    let r = &lab.repo;
+    fs::write(r.join("Cargo.toml"), "[package]\nname = \"tool\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+    fs::create_dir_all(r.join("src")).unwrap();
+    fs::create_dir_all(r.join("data")).unwrap();
+    // A program that makes a new file and changes a tracked one, as
+    // generators and snapshot tests do.
+    fs::write(
+        r.join("src").join("main.rs"),
+        "fn main() {\n    let d = env!(\"CARGO_MANIFEST_DIR\");\n    std::fs::write(format!(\"{d}/made.txt\"), \"made\").unwrap();\n    std::fs::write(format!(\"{d}/data/stamp.txt\"), \"run\").unwrap();\n    let _ = std::fs::remove_file(format!(\"{d}/data/gone.txt\"));\n}\n",
+    )
+    .unwrap();
+    fs::write(r.join("data").join("stamp.txt"), "fresh").unwrap();
+    fs::write(r.join("data").join("gone.txt"), "kept").unwrap();
+    fs::write(r.join("data").join("old.txt"), "old").unwrap();
+    fs::write(r.join(".gitignore"), "target/\n").unwrap();
+    lab.commit_all(r, "a crate");
+    lab.ok(r, &["init", "--warm-builds", "on"]);
+    let slot = lab.root.join("repo.xt").join("slots").join("0");
+    let traced = |w: &Path, args: &[&str]| -> String {
+        let out = xt_with(w, args, &[("XT_TRACE", "1")]);
+        assert!(out.status.success(), "{}", text(&out));
+        text(&out)
+    };
+    let slot_status = || lab.git(&slot, &["status", "--porcelain", "--untracked-files=all"]);
+
+    // The first build makes the folder; the command changes two files there.
+    let alpha = lab.wire("alpha");
+    let said = traced(&alpha, &["build", "--", "cargo", "run", "--offline"]);
+    assert!(said.contains("every file"), "{said}");
+    assert_eq!(fs::read_to_string(alpha.join("made.txt")).unwrap(), "made");
+    assert_eq!(fs::read_to_string(alpha.join("data").join("stamp.txt")).unwrap(), "run");
+
+    // Another wire with a commit of its own, a deleted file, a new one and a
+    // renamed one: only those paths, and what the command changed, are
+    // rewritten, and the folder then holds exactly that wire's files.
+    let beta = lab.wire("beta");
+    fs::write(beta.join("data").join("committed.txt"), "committed").unwrap();
+    lab.commit_all(&beta, "a file");
+    fs::remove_file(beta.join("data").join("old.txt")).unwrap();
+    fs::write(beta.join("data").join("new.txt"), "new").unwrap();
+    fs::rename(beta.join("Cargo.toml"), beta.join("Cargo.toml.bak")).unwrap();
+    fs::copy(beta.join("Cargo.toml.bak"), beta.join("Cargo.toml")).unwrap();
+    let said = traced(&beta, &["build", "--", "cargo", "--version"]);
+    assert!(said.contains("changed paths only") && !said.contains("every file"), "{said}");
+    assert_eq!(slot_status(), "", "the folder matches its commit");
+    assert!(!slot.join("made.txt").exists() && !slot.join("data").join("old.txt").exists());
+    assert_eq!(fs::read_to_string(slot.join("data").join("stamp.txt")).unwrap(), "fresh");
+    assert!(alpha.join("data").join("gone.txt").exists(), "a deletion is not copied back");
+    for (rel, body) in [("data/new.txt", "new"), ("data/committed.txt", "committed"), ("Cargo.toml.bak", "[package]"), ("data/gone.txt", "kept")] {
+        assert!(fs::read_to_string(slot.join(rel)).unwrap().starts_with(body), "{rel}");
+    }
+
+    // Back to the first wire, whose uncommitted files include what its own
+    // command made: the folder follows it again.
+    let said = traced(&alpha, &["build", "--", "cargo", "--version"]);
+    assert!(said.contains("changed paths only"), "{said}");
+    assert_eq!(slot_status(), "");
+    assert_eq!(fs::read_to_string(slot.join("made.txt")).unwrap(), "made");
+    assert!(slot.join("data").join("old.txt").exists() && !slot.join("data").join("new.txt").exists());
+
+    // A record that does not match the folder is not trusted.
+    let record = lab.repo.join(".git").join("crosstalk").join("slots").join("held").join("0.json");
+    let mut held: serde_json::Value = serde_json::from_str(&fs::read_to_string(&record).unwrap()).unwrap();
+    held["head"] = serde_json::json!("0000000000000000000000000000000000000000");
+    fs::write(&record, held.to_string()).unwrap();
+    let said = traced(&beta, &["build", "--", "cargo", "--version"]);
+    assert!(said.contains("every file"), "{said}");
+    assert_eq!(slot_status(), "");
+
+    // New attributes change how files are written: the whole folder then.
+    fs::write(beta.join(".gitattributes"), "*.txt text eol=lf\n").unwrap();
+    let said = traced(&beta, &["build", "--", "cargo", "--version"]);
+    assert!(said.contains("the attributes changed") && said.contains("every file"), "{said}");
+    assert_eq!(slot_status(), "");
+}
+
+/// Whether a folder named `name` is anywhere under `root`.
+fn walkdir_has(root: &Path, name: &str) -> bool {
+    let Ok(list) = fs::read_dir(root) else { return false };
+    list.flatten().any(|e| {
+        let p = e.path();
+        p.is_dir() && (e.file_name() == name || walkdir_has(&p, name))
+    })
+}
+
+#[test]
+fn a_landing_names_what_no_limited_check_covered_runs_wire_checks_and_keeps_evidence() {
+    let lab = Lab::new("evidence");
+    lab.ok(&lab.repo, &["init", "--check", "git --version", "--check-when", "src/**", "git status --short"]);
+    let wire = lab.wire("ev");
+    append(&wire.join("docs").join("d0.md"), "more\n").unwrap();
+    lab.commit_all(&wire, "docs");
+
+    // A check for every plug of this wire, one for this plug, and a log kept as evidence.
+    let checks = lab.ok(&wire, &["wire", "checks", "--add", "git rev-parse HEAD"]);
+    assert!(checks.contains("git rev-parse HEAD"), "{checks}");
+    let log = lab.root.join("soak.log");
+    fs::write(&log, "ran for an hour, no stalls\n").unwrap();
+    let out = lab.ok(&wire, &["plug", "--keep-wire", "--check", "git log -1 --format=%H", "--evidence", log.to_str().unwrap()]);
+    assert!(out.contains("`git rev-parse HEAD` (") && out.contains("this wire's own check"), "{out}");
+    assert!(out.contains("`git log -1 --format=%H` ("), "{out}");
+    assert!(out.contains("No check limited to paths covers `docs/d0.md`"), "{out}");
+    assert!(out.contains("Kept with the landing as evidence") && out.contains("soak.log"), "{out}");
+
+    // Status and the evidence list point to it; more can be added afterwards.
+    let status = lab.ok(&lab.repo, &["status"]);
+    assert!(status.contains("soak.log"), "{status}");
+    fs::write(lab.root.join("timings.csv"), "before,after\n10,8\n").unwrap();
+    lab.ok(&lab.repo, &["evidence", "add", lab.root.join("timings.csv").to_str().unwrap(), "--landing", "ev"]);
+    let listed = lab.ok(&lab.repo, &["evidence", "list"]);
+    assert!(listed.contains("soak.log") && listed.contains("timings.csv") && listed.contains("Wire ev"), "{listed}");
+    assert!(!lab.xt(&lab.repo, &["evidence", "add", "no-such-file.txt"]).status.success());
+
+    // Removed again, the wire's plug runs the repository's checks only.
+    let checks = lab.ok(&wire, &["wire", "checks", "--remove", "all"]);
+    assert!(checks.contains("repository's checks only"), "{checks}");
+}
+
+#[test]
+fn a_flaky_check_is_told_from_a_failing_one_and_still_does_not_land() {
+    let lab = Lab::new("flaky");
+    let flag = lab.root.join("flag");
+    let flaky = if cfg!(windows) {
+        format!("if exist {0} (exit 0) else (type nul > {0} & exit 1)", flag.display())
+    } else {
+        format!("if [ -f {0} ]; then exit 0; else touch {0}; exit 1; fi", flag.display())
+    };
+    lab.ok(&lab.repo, &["init", "--check", &flaky]);
+    let wire = lab.wire("racy");
+    append(&wire.join("src").join("lib.txt"), "two\n").unwrap();
+    lab.commit_all(&wire, "two");
+    let out = lab.xt(&wire, &["plug", "--keep-wire", "--retries", "2"]);
+    assert_eq!(out.status.code(), Some(3), "{}", text(&out));
+    let said = text(&out);
+    assert!(said.contains("Flaky: it failed 1 of 3 runs"), "{said}");
+
+    // Without retries a second failure says how often the check failed before.
+    let _ = fs::remove_file(&flag);
+    let again = text(&lab.xt(&wire, &["plug", "--keep-wire"]));
+    assert!(again.contains("failed in 2 of the last 2 plugs"), "{again}");
+    assert!(lab.ok(&lab.repo, &["doctor"]).contains("failed in 2 of the last 2 plugs"));
+}
+
+#[cfg(windows)]
+#[test]
+fn removing_a_wire_unlinks_a_junction_and_never_follows_it() {
+    let lab = Lab::new("junction");
+    lab.ok(&lab.repo, &["init"]);
+    let wire = lab.wire("alpha");
+    let precious = lab.root.join("precious");
+    fs::create_dir_all(precious.join("node_modules")).unwrap();
+    fs::write(precious.join("node_modules").join("lib.js"), "keep me\n").unwrap();
+    let link = wire.join("shared");
+    let made = Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(&precious).output().unwrap();
+    assert!(made.status.success(), "{}", text(&made));
+    fs::write(lab.repo.join(".git").join("info").join("exclude"), "shared\n").unwrap();
+
+    let plan = lab.ok(&lab.repo, &["wire", "drop", "alpha", "--dry-run"]);
+    assert!(plan.contains("shared") && plan.contains("unlinked, not followed"), "{plan}");
+    lab.ok(&lab.repo, &["wire", "drop", "alpha"]);
+    assert!(!wire.exists());
+    assert_eq!(fs::read_to_string(precious.join("node_modules").join("lib.js")).unwrap(), "keep me\n");
+}
+
+#[test]
+fn a_keep_list_that_would_move_too_much_is_refused_until_allowed() {
+    let lab = Lab::new("keep-limit");
+    fs::write(lab.repo.join(".gitignore"), "shots/\n").unwrap();
+    lab.commit_all(&lab.repo, "ignore shots");
+    lab.ok(&lab.repo, &["init", "--keep", "shots", "--keep-limit-gb", "0"]);
+    let wire = lab.wire("alpha");
+    fs::create_dir_all(wire.join("shots")).unwrap();
+    fs::write(wire.join("shots").join("a.png"), "picture").unwrap();
+
+    let plan = lab.xt(&lab.repo, &["wire", "drop", "alpha", "--dry-run"]);
+    assert_eq!(plan.status.code(), Some(4), "{}", text(&plan));
+    assert!(text(&plan).contains("BLOCKED") && text(&plan).contains("--allow-large-keep"), "{}", text(&plan));
+    assert!(!lab.xt(&lab.repo, &["wire", "drop", "alpha"]).status.success());
+    assert!(wire.join("shots").join("a.png").is_file(), "a refused removal moves nothing");
+    lab.ok(&lab.repo, &["wire", "drop", "alpha", "--allow-large-keep"]);
+    assert!(!wire.exists());
+}
+
+#[test]
+fn scratch_folders_are_counted_with_their_wire_and_decided_on_removal() {
+    let lab = Lab::new("scratch");
+    lab.ok(&lab.repo, &["init"]);
+    let (alpha, beta) = (lab.wire("alpha"), lab.wire("beta"));
+    let (runs_a, runs_b) = (lab.root.join("runs-a"), lab.root.join("runs-b"));
+    for dir in [&runs_a, &runs_b] {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("video.bin"), vec![7u8; 4096]).unwrap();
+    }
+    lab.ok(&alpha, &["scratch", "add", runs_a.to_str().unwrap()]);
+    lab.ok(&beta, &["scratch", "add", runs_b.to_str().unwrap()]);
+    // Never the repository itself, nor a folder holding it.
+    assert!(!lab.xt(&alpha, &["scratch", "add", lab.root.to_str().unwrap()]).status.success());
+    assert!(lab.ok(&lab.repo, &["status"]).contains("scratch"), "status counts it");
+    assert!(lab.ok(&lab.repo, &["scratch", "list"]).contains("runs-a"));
+
+    // Removal waits for a decision.
+    let plan = lab.xt(&lab.repo, &["wire", "drop", "alpha", "--dry-run"]);
+    assert_eq!(plan.status.code(), Some(4), "{}", text(&plan));
+    assert!(text(&plan).contains("runs-a") && text(&plan).contains("--scratch"), "{}", text(&plan));
+    assert!(!lab.xt(&lab.repo, &["wire", "drop", "alpha"]).status.success());
+    lab.ok(&lab.repo, &["wire", "drop", "alpha", "--scratch", "keep"]);
+    assert!(runs_a.join("video.bin").is_file(), "kept");
+    lab.ok(&lab.repo, &["wire", "drop", "beta", "--scratch", "delete"]);
+    assert!(!runs_b.exists(), "deleted");
+}
+
+#[test]
+fn lanes_land_with_their_integration_wire_and_go_as_a_group() {
+    let lab = Lab::new("group");
+    lab.ok(&lab.repo, &["init"]);
+    let int = lab.wire("int");
+    lab.ok(&lab.repo, &["wire", "new", "lane-a", "--from", "int"]);
+    lab.ok(&lab.repo, &["wire", "new", "lane-b", "--from", "int"]);
+    let worktrees = lab.repo.join(".claude").join("worktrees");
+    let (a, b) = (worktrees.join("lane-a"), worktrees.join("lane-b"));
+    lab.ok(&a, &["task", "add", "Lane a's half"]);
+    lab.ok(&a, &["task", "claim", "t1"]);
+    lab.ok(&a, &["task", "update", "t1", "--progress", "100"]);
+    lab.ok(&b, &["task", "add", "Lane b's half"]);
+    lab.ok(&b, &["task", "claim", "t2"]);
+    lab.ok(&b, &["task", "update", "t2", "--progress", "60"]);
+    append(&a.join("src").join("lib.txt"), "a\n").unwrap();
+    lab.commit_all(&a, "lane a");
+    append(&b.join("src").join("other.txt"), "b\n").unwrap();
+    lab.commit_all(&b, "lane b");
+
+    // Status shows the lanes under the wire they came from.
+    let status = lab.ok(&lab.repo, &["status"]);
+    assert!(status.contains("
+    lane-a ") && status.contains("Lane groups: int"), "{status}");
+    assert!(status_line(&lab, "lane-b").contains("(from int)"), "{status}");
+
+    lab.ok(&int, &["sync", "--from", "lane-a"]);
+    lab.ok(&int, &["sync", "--from", "lane-b"]);
+    lab.ok(&int, &["plug", "--keep-wire"]);
+    let one = lab.ok(&lab.repo, &["task", "show", "t1"]);
+    assert!(one.contains("status done") && one.contains("with wire int"), "{one}");
+    let two = lab.ok(&lab.repo, &["task", "show", "t2"]);
+    assert!(two.contains("status landed"), "{two}");
+
+    let out = lab.ok(&lab.repo, &["wire", "drop", "int", "--group"]);
+    assert!(out.contains("lane-a") && out.contains("lane-b"), "{out}");
+    assert!(!int.exists() && !a.exists() && !b.exists());
+}
+
+#[test]
+fn seeded_files_come_into_every_new_wire() {
+    let lab = Lab::new("seed");
+    fs::write(lab.repo.join(".gitignore"), "assets/\nlocal.cfg\n").unwrap();
+    lab.commit_all(&lab.repo, "ignore assets");
+    fs::create_dir_all(lab.repo.join("assets").join("sounds")).unwrap();
+    fs::write(lab.repo.join("assets").join("sounds").join("shot.wav"), "licensed").unwrap();
+    fs::write(lab.repo.join("local.cfg"), "port=1\n").unwrap();
+    lab.ok(&lab.repo, &["init", "--seed", "assets/**", "--seed", "local.cfg"]);
+    let out = lab.ok(&lab.repo, &["wire", "new", "alpha"]);
+    assert!(out.contains("seeded from the main folder: 2 files"), "{out}");
+    let wire = lab.repo.join(".claude").join("worktrees").join("alpha");
+    assert_eq!(fs::read_to_string(wire.join("assets").join("sounds").join("shot.wav")).unwrap(), "licensed");
+    assert_eq!(fs::read_to_string(wire.join("local.cfg")).unwrap(), "port=1\n");
+    assert_eq!(lab.git(&wire, &["status", "--porcelain"]), "", "seeded files stay ignored");
+    lab.ok(&lab.repo, &["init", "--seed", "none"]);
+    assert!(!lab.ok(&lab.repo, &["wire", "new", "beta"]).contains("seeded"));
+}
+
+#[test]
+fn a_note_says_when_the_files_it_mentions_have_changed() {
+    let lab = Lab::new("stale-note");
+    lab.ok(&lab.repo, &["init"]);
+    lab.ok(&lab.repo, &["note", "add", "loader", "src/lib.txt reads one line; docs/guide holds the how-to."]);
+    let shown = lab.ok(&lab.repo, &["note", "show", "loader"]);
+    assert!(shown.contains("Written against trunk") && shown.contains("`src/lib.txt`") && shown.contains("`docs/guide`"), "{shown}");
+    assert!(!shown.contains("Possibly stale"), "{shown}");
+
+    let wire = lab.wire("alpha");
+    append(&wire.join("src").join("lib.txt"), "two\n").unwrap();
+    lab.commit_all(&wire, "two lines");
+    lab.ok(&wire, &["plug"]);
+    let shown = lab.ok(&lab.repo, &["note", "show", "loader"]);
+    assert!(shown.contains("Possibly stale: trunk has changed `src/lib.txt`"), "{shown}");
+    assert!(!shown.contains("`docs/guide` since"), "{shown}");
+}
+
+#[test]
+fn build_from_outside_a_repository_names_the_fix_and_exclusive_runs_report_load() {
+    let lab = Lab::new("build-outside");
+    lab.ok(&lab.repo, &["init"]);
+    let outside = lab.root.join("elsewhere");
+    fs::create_dir_all(&outside).unwrap();
+    let refused = lab.xt(&outside, &["build", "--", "git", "--version"]);
+    assert!(!refused.status.success() && text(&refused).contains("--repo"), "{}", text(&refused));
+    let ran = lab.xt(&outside, &["build", "--repo", lab.repo.to_str().unwrap(), "--", "git", "--version"]);
+    assert!(ran.status.success(), "{}", text(&ran));
+
+    let timed = lab.xt(&lab.repo, &["build", "--exclusive", "--", "git", "--version"]);
+    let said = text(&timed);
+    assert!(said.contains("clean:") || said.contains("contaminated:"), "{said}");
+    // The queue learns how long a build takes.
+    let history = fs::read_to_string(lab.repo.join(".git").join("crosstalk").join("builds.jsonl")).unwrap();
+    assert!(history.lines().count() >= 2 && history.contains("git --version"), "{history}");
+}

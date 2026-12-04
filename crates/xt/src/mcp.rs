@@ -1,0 +1,656 @@
+//! A small MCP server over stdio (JSON-RPC 2.0, one message per line). It
+//! runs outside an agent's sandbox, so it can do what a sandboxed shell cannot.
+
+use anyhow::{Context, Result};
+use serde_json::{json, Value};
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+
+use crate::hook;
+use crate::notes;
+use crate::plug;
+use crate::repo::{human, Repo};
+use crate::wire;
+
+/// Adds who is writing to a tool's properties.
+fn signed(mut properties: Value) -> Value {
+    properties["model"] = json!({ "type": "string", "description": "Your model's identifier, as you know it. Recorded with what you write" });
+    properties["session"] = json!({ "type": "string", "description": "Your conversation's session id. Recorded with what you write" });
+    properties["transcript"] = json!({ "type": "string", "description": "Where your conversation's transcript is. Recorded with what you write" });
+    properties
+}
+
+fn tools() -> Value {
+    // Tools that act on one wire take its name, so they also work when the
+    // server was started in the main folder.
+    let wire = json!({ "type": "string", "description": "The wire to act on, by name. Default: the wire the session folder is in" });
+    json!([
+        {
+            "name": "status",
+            "description": "Where you are (main folder or a wire), the rules for this repository, open tasks and note topics, and each wire's state: uncommitted files, commits ahead of or behind trunk, age, what it was started from, whether it has landed, and whether a process is using it (working anywhere in it, or holding a file in it open), with each such process named: its number, program, command, start and whether what started it has ended. Also what is running in the build slots and who is waiting, the last plug and trunk check, and a warning when the wires' disk is low. Call this first.",
+            "inputSchema": { "type": "object", "properties": {
+                "all": { "type": "boolean", "description": "Also list worktrees that Crosstalk does not manage" }
+            } }
+        },
+        {
+            "name": "wire_new",
+            "description": "Create a wire: an isolated Git worktree on its own branch, filled from trunk without copying data. Returns its folder. Do your work there and commit as usual. Give a description of 8 to 32 words saying what the wire is for and what done looks like, and say who you are (model, session, transcript): both are recorded with the wire.",
+            "inputSchema": { "type": "object", "required": ["name", "description"], "properties": signed(json!({
+                "name": { "type": "string", "description": "Letters, digits, . _ - and /" },
+                "description": { "type": "string", "description": "What the wire is for and what done looks like, in 8 to 32 words" },
+                "from": { "type": "string", "description": "What to start from instead of trunk: another wire's name (to stack on its unlanded work), a branch or a commit" },
+                "full": { "type": "boolean", "description": "Make every folder a real, writable copy instead of linking any to the shared base. Slower" }
+            })) }
+        },
+        {
+            "name": "plug",
+            "description": "Merge a wire onto trunk, run the project's checks on the merged result, and land it only if they pass. Commit first: uncommitted work is not plugged. Returns landed (with the commit, exactly which checks were run on the merged result, which were left out because the merge changes nothing they cover, and whether the main folder followed) or nothing to plug. After a landing the wire is removed, or, while a session or other process uses it, removed as soon as nothing does, unless it gets new work first (and unless the repository keeps landed wires, or keep_wire is true). Start the next piece of work in a new wire with wire_new. A landing proves only what those checks test; with none configured it proves only that the merge was clean. A conflict (with the files; call sync, resolve, commit, plug again) and a failed or timed-out check (with the last lines of the log) come back as error results; trunk is unchanged in both. A result saying the wires' volume filled up is not a failed check: the work is not at fault, so plug again once there is room. Trunk is a fixed branch, whatever the main folder has checked out.",
+            "inputSchema": { "type": "object", "properties": {
+                "wire": wire.clone(),
+                "keep_wire": { "type": "boolean", "description": "Keep the wire after it lands, to carry on in it" },
+                "checks": { "type": "array", "items": { "type": "string" }, "description": "Commands to run for this plug only, beside the repository's checks and the wire's own (wire_checks), such as a soak test only this work needs; recorded with the landing" },
+                "retries": { "type": "integer", "minimum": 0, "description": "Run a failed check up to this many times more, to tell a flaky check from a failing one. A check that failed once still fails the plug" },
+                "evidence": { "type": "array", "items": { "type": "string" }, "description": "Files to keep with the landing as evidence of what was verified outside the checks: a long run's log, timings, picture diffs (200 MB each at most)" }
+            } }
+        },
+        {
+            "name": "sync",
+            "description": "Merge the latest trunk into a wire. Use after plug reports a conflict, or to pick up work other agents have landed. On a conflict it leaves an ordinary Git merge in the wire and returns an error result that lists the files to resolve.",
+            "inputSchema": { "type": "object", "properties": {
+                "from": { "type": "string", "description": "Merge this instead of trunk: another wire's name, a branch or a commit. For a wire stacked on work that has not landed" },
+                "wire": wire.clone()
+            } }
+        },
+        {
+            "name": "own",
+            "description": "Make read-only linked paths in a wire editable: folders linked to the shared base, and files that are protected links to it. Call before a shell command writes there (formatters, code generators, in-place edits), or after `Permission denied`, `Access is denied` or an edit refused as a shared-checkout path. Give `paths`, or `for` before a manual merge or checkout.",
+            "inputSchema": { "type": "object", "properties": {
+                "paths": { "type": "array", "items": { "type": "string" }, "description": "Files or folders, absolute or relative to the session folder" },
+                "deep": { "type": "boolean", "description": "Also make everything below a folder editable" },
+                "for": { "type": "string", "description": "A commit or branch: make editable everything a merge or checkout of it would write. sync and plug do this themselves" },
+                "wire": wire.clone()
+            } }
+        },
+        {
+            "name": "checkpoint",
+            "description": "Save a wire's uncommitted work as a Git commit outside its branch, so it survives a crash or a discarded change and other agents' search can see it. Files Git ignores are not saved. With restore, put the files of the latest checkpoint back into the wire instead; nothing is staged.",
+            "inputSchema": { "type": "object", "properties": {
+                "restore": { "type": "boolean", "description": "Bring back the latest checkpoint's files instead of saving" },
+                "wire": wire.clone()
+            } }
+        },
+        {
+            "name": "note_add",
+            "description": "Leave a finding for other agents and future sessions. Notes live outside every wire, keep their history, and are found by search.",
+            "inputSchema": { "type": "object", "required": ["topic", "text"], "properties": signed(json!({
+                "topic": { "type": "string", "description": "Lower-case letters, digits, - _ ." },
+                "text": { "type": "string" },
+                "wire": { "type": "string", "description": "The wire to sign the entry as. Default: the wire the session folder is in" }
+            })) }
+        },
+        {
+            "name": "note_search",
+            "description": "Read shared notes. With no arguments, lists topics. With `topic`, returns that note in full. With `query`, returns the lines that mention it.",
+            "inputSchema": { "type": "object", "properties": {
+                "query": { "type": "string" },
+                "topic": { "type": "string" }
+            } }
+        },
+        {
+            "name": "search",
+            "description": "Search the whole repository at once: trunk, every other wire's changes (including uncommitted work that has been checkpointed) and the shared notes and tasks. Finds declared names (functions, types, headings) first, then file paths, then words in files, with the matching lines. Text with punctuation in it, such as `foo::bar(`, is looked for exactly as typed; so is any text when no whole word matches, which also finds fragments of words. It starts no other program and answers in tens of milliseconds, so prefer it to grep; it also sees inside linked folders. Binary and Git LFS files are not searched, nor are very large text files such as encoded data: when any of those exist, the result ends with a `Not searched` line, so `Nothing found` does not prove absence. Pass skipped to list them.",
+            "inputSchema": { "type": "object", "properties": {
+                "query": { "type": "string", "description": "Words that must all appear. load_atlas and LoadAtlas both work" },
+                "what": { "type": "string", "enum": ["all", "text", "symbols", "files"], "description": "text = words in files; symbols = declared names; files = paths. Default all" },
+                "exact": { "type": "boolean", "description": "Look for the text exactly as typed, not word by word. Capital letters in it make the case matter" },
+                "in": { "type": "string", "description": "all (default), trunk, wires, notes, or one wire's name" },
+                "limit": { "type": "integer", "description": "Most results per kind. Default 20" },
+                "skipped": { "type": "boolean", "description": "Instead of searching, list the large text files that are not in the index" }
+            } }
+        },
+        {
+            "name": "task_list",
+            "description": "List open tasks with their status, owner and progress. Tasks are shared by every agent and wire. A task whose owner's wire has landed with nothing new since, or is gone, says so in brackets: it is probably finished or abandoned.",
+            "inputSchema": { "type": "object", "properties": {
+                "all": { "type": "boolean", "description": "Include finished tasks" },
+                "id": { "type": "string", "description": "Show one task with its full log instead" }
+            } }
+        },
+        {
+            "name": "task_add",
+            "description": "Create a task so that your work can be tracked and reported. Returns its id, such as t3. It starts as todo with no owner.",
+            "inputSchema": { "type": "object", "required": ["title"], "properties": signed(json!({
+                "title": { "type": "string" },
+                "note": { "type": "string", "description": "A first log line" },
+                "wire": { "type": "string", "description": "The wire to sign the entry as. Default: the wire the session folder is in" }
+            })) }
+        },
+        {
+            "name": "task_update",
+            "description": "Record progress on a task: a status (todo, doing, blocked, landed, done), a progress figure from 0 to 100, and a note saying what changed. Each call adds a dated line to the task's log. To claim a task, set status to doing: you become its owner if it has none. Progress above 0 moves a todo task to doing. Status done sets progress to 100. A plug moves its wire's tasks to landed by itself: set done when that finished the task, or doing to carry on.",
+            "inputSchema": { "type": "object", "required": ["id"], "properties": signed(json!({
+                "id": { "type": "string" },
+                "status": { "type": "string", "enum": ["todo", "doing", "blocked", "landed", "done"] },
+                "progress": { "type": "integer", "minimum": 0, "maximum": 100 },
+                "note": { "type": "string" },
+                "owner": { "type": "string", "description": "Who is working on it; an empty string clears it" },
+                "wire": { "type": "string", "description": "The wire to sign the entry as. Default: the wire the session folder is in" }
+            })) }
+        },
+        {
+            "name": "wire_drop",
+            "description": "Remove a wire: its folder, and its branch only when every commit on it is already on trunk or on another branch (otherwise the branch is kept). Refuses while a process is using the wire: a session, terminal or editor working anywhere in it, including in a linked folder, a program run from it, or a file open in it. The refusal names each process: its number, program, command, how it uses the wire, when it started and whether what started it has ended. Refuses while it has uncommitted work unless force is true; force saves that work as a checkpoint commit first. Files Git ignores (build output, local settings) are deleted with the wire and never saved, except those on the repository's keep list or in keep, which are moved out first; the reply names both. Call with dry_run first to see exactly what would be removed and kept: a line starting BLOCKED means the removal would be refused.",
+            "inputSchema": { "type": "object", "required": ["name"], "properties": {
+                "name": { "type": "string" },
+                "dry_run": { "type": "boolean", "description": "Report what would happen and change nothing" },
+                "force": { "type": "boolean", "description": "Remove even with uncommitted work, after saving it as a checkpoint" },
+                "stop_orphans": { "type": "boolean", "description": "First stop the processes holding the wire whose starter has ended and that work in the wire or only read (tail -f, grep, sleep loops): watchers a finished agent left. A process whose starter is still running is never stopped" },
+                "keep": { "type": "array", "items": { "type": "string" }, "description": "Ignored files to move out first, beside the keep list, such as **/report*.txt" },
+                "allow_large_keep": { "type": "boolean", "description": "Move the kept files out even when they come to more than the repository's limit (1 GB unless set); without it such a removal is refused" },
+                "scratch": { "type": "string", "enum": ["keep", "delete"], "description": "What to do with the wire's scratch folders (scratch_add): needed when it has any. delete never follows a link" },
+                "group": { "type": "boolean", "description": "Also remove every wire started from this one, and from those: a lane group, lanes first" }
+            } }
+        },
+        {
+            "name": "wire_checks",
+            "description": "Set the checks a wire's plug runs beside the repository's, such as a soak test or benchmark only this work needs. They run on every plug of the wire and are recorded with the landing. With neither add nor remove, lists them.",
+            "inputSchema": { "type": "object", "properties": {
+                "add": { "type": "array", "items": { "type": "string" }, "description": "Commands to add" },
+                "remove": { "type": "array", "items": { "type": "string" }, "description": "Commands to remove, or `all`" },
+                "wire": wire.clone()
+            } }
+        },
+        {
+            "name": "scratch_add",
+            "description": "Record a folder outside the wire that holds the wire's output, such as a game's screenshots or a long run's logs. Status counts it with the wire, and removing the wire asks whether to keep or delete it, instead of leaving it behind unseen.",
+            "inputSchema": { "type": "object", "required": ["path"], "properties": {
+                "path": { "type": "string", "description": "The folder, absolute or relative to the session folder" },
+                "wire": wire.clone()
+            } }
+        },
+        {
+            "name": "evidence_add",
+            "description": "Keep files with a landing that has already happened, as evidence of what was verified outside its checks (plug's evidence does this while plugging). Status and the notes page point to them.",
+            "inputSchema": { "type": "object", "required": ["files"], "properties": {
+                "files": { "type": "array", "items": { "type": "string" }, "description": "Files, absolute or relative to the session folder, 200 MB each at most" },
+                "landing": { "type": "string", "description": "`last` (the default), a landed commit, or the wire that landed" }
+            } }
+        },
+        {
+            "name": "wire_describe",
+            "description": "Say what a wire is for and what done looks like, in 8 to 32 words. Recorded with the wire and shown by status and on the notes page. Call it first in a wire that was made for you without one.",
+            "inputSchema": { "type": "object", "required": ["description"], "properties": signed(json!({
+                "description": { "type": "string", "description": "8 to 32 words" },
+                "wire": wire.clone()
+            })) }
+        }
+    ])
+}
+
+/// What the server tells a client when it connects.
+pub(crate) const INSTRUCTIONS: &str = "Crosstalk gives each agent an isolated Git worktree (a wire) that shares disk space \
+with the others, and a queue that merges finished wires onto trunk after the project's checks pass. Call `status` \
+first: it says where you are and what the rules are. Work in a wire (`wire_new`), commit with Git as usual, then \
+`plug`; after a conflict, `sync`, resolve, commit and plug again. A wire is for one piece of work: after a landing \
+it is removed, or once nothing uses it, so start the next piece with `wire_new`. Give each wire a description of 8 to \
+32 words (`wire_new`'s `description`, or `wire_describe`), and pass `model`, `session` and `transcript` to the first \
+tool that writes (`wire_new`, `wire_describe`, `note_add`, `task_add`, `task_update`): the server keeps them for the \
+connection and records them with what you write, so that readers can find your conversation. A landing proves only \
+what its checks test: give `plug` the `checks` your change needs beside the repository's (or set them for every plug \
+of the wire with `wire_checks`), and the `evidence` files of what you verified by hand. `scratch_add` records a folder \
+outside the wire that holds its output. `search` looks through trunk, every wire and the \
+shared notes and tasks. `note_add` and the `task_*` tools record findings and progress for other agents. \
+`checkpoint` saves uncommitted work. These tools act on the wire the server was started in; pass `wire` to name \
+another. Heavy builds and anything only one agent may use at a time are not tools: run them in a shell as \
+`xt build -- <command>` and `xt lock <name> -- <command>`. A timing that needs the machine to itself is \
+`xt build --exclusive -- <command>`: every other build waits for it, so keep it short, and it says whether other \
+processes loaded the machine meanwhile.";
+
+fn resolve(cwd: &Path, p: &str) -> PathBuf {
+    if Path::new(p).is_absolute() {
+        PathBuf::from(p)
+    } else {
+        cwd.join(p)
+    }
+}
+
+/// The wire the session is in, and its name.
+fn here(repo: &Repo, cwd: &Path) -> Result<(PathBuf, String)> {
+    let (root, _) = wire::locate(repo, cwd).context("the session folder is not inside a wire")?;
+    let name = repo
+        .records()
+        .into_iter()
+        .find(|r| r.path == root)
+        .map(|r| r.name)
+        .context("this wire is not registered")?;
+    Ok((root, name))
+}
+
+/// The wire a call is about: the one it names, or the one the session is in.
+fn target(repo: &Repo, cwd: &Path, args: &Value) -> Result<(PathBuf, String)> {
+    match args["wire"].as_str().map(str::trim).filter(|w| !w.is_empty()) {
+        Some(wanted) => {
+            let rec = repo
+                .records()
+                .into_iter()
+                .find(|r| r.name == wanted || crate::repo::same_path(&r.path, Path::new(wanted)))
+                .with_context(|| format!("there is no wire named `{wanted}`; `status` lists them"))?;
+            if !rec.path.is_dir() {
+                anyhow::bail!("the folder of wire `{}` is missing: {}", rec.name, rec.path.display());
+            }
+            Ok((rec.path, rec.name))
+        }
+        None => here(repo, cwd).context("pass `wire` to say which wire, or start the session inside one"),
+    }
+}
+
+/// The client that connected, as it named itself: the stand-in for a model
+/// nobody gave.
+static CLIENT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// What a caller on this connection last said about who it is: one
+/// connection is one session, so saying it once is enough.
+static CONNECTION: std::sync::Mutex<crate::ident::Given> =
+    std::sync::Mutex::new(crate::ident::Given { model: None, session: None, transcript: None, fallback_model: None });
+
+/// The strings of a JSON array; nothing for anything else.
+fn strings(v: &Value) -> Vec<String> {
+    v.as_array().map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect()).unwrap_or_default()
+}
+
+/// Who an entry is signed with: the wire, and the model, session and
+/// transcript the call gives, else the server's variables, else what was
+/// saved for the session.
+fn author(repo: &Repo, cwd: &Path, args: &Value) -> crate::ident::Author {
+    let wire = target(repo, cwd, args).map(|(_, n)| n).unwrap_or_else(|_| "main".into());
+    let text = |key: &str| args[key].as_str().map(String::from).filter(|v| !v.trim().is_empty());
+    let given = {
+        let mut known = CONNECTION.lock().unwrap_or_else(|e| e.into_inner());
+        let known = &mut *known;
+        for (key, slot) in [("model", &mut known.model), ("session", &mut known.session), ("transcript", &mut known.transcript)] {
+            if let Some(v) = text(key) {
+                *slot = Some(v);
+            }
+        }
+        crate::ident::Given {
+            model: known.model.clone(),
+            session: known.session.clone(),
+            transcript: known.transcript.clone(),
+            fallback_model: CLIENT.get().cloned(),
+        }
+    };
+    crate::ident::Author::with(Some(repo), &wire, &given)
+}
+
+/// A line to add to a reply when the caller did not say who it is.
+fn ask_who(a: &crate::ident::Author) -> String {
+    match a.missing().as_slice() {
+        [] => String::new(),
+        missing => format!(
+            "\nRecorded as written by {}. Pass {} next time, so that readers can find your conversation.",
+            a.line(),
+            missing.iter().map(|m| format!("`{m}`")).collect::<Vec<_>>().join(", ")
+        ),
+    }
+}
+
+fn call(name: &str, args: &Value, cwd: &Path) -> Result<String> {
+    let cwd = cwd.to_path_buf();
+    let repo = Repo::open(&cwd)?;
+    match name {
+        "status" => {
+            let all = args["all"].as_bool().unwrap_or(false);
+            let mut text = crate::status::render(&crate::status::gather(&repo, &cwd)?, all);
+            text.push_str(&crate::slots::describe(&repo));
+            if let Some(ctx) = hook::context_for(&cwd) {
+                text.push_str(&ctx);
+            }
+            Ok(text)
+        }
+        "wire_new" => {
+            let wire_name = args["name"].as_str().context("`name` is required")?;
+            let full = args["full"].as_bool().unwrap_or(false);
+            let by = author(&repo, &cwd, &json!({ "model": args["model"], "session": args["session"], "transcript": args["transcript"] }));
+            let description = args["description"].as_str().filter(|d| !d.trim().is_empty()).map(String::from);
+            let asked = description.is_none();
+            let purpose = wire::Purpose { description, author: Some(by.clone()) };
+            let made = wire::create(&repo, wire_name, args["from"].as_str(), false, full, purpose)?;
+            let s = made.record.stats.clone().unwrap_or_default();
+            let mut text = format!(
+                "Wire {} is ready at {}\nbranch {}, {} files in {} ms",
+                made.record.name,
+                made.record.path.display(),
+                made.record.branch,
+                s.files,
+                made.record.create_ms.unwrap_or(0)
+            );
+            if !made.record.linked.is_empty() {
+                text.push_str(&format!(
+                    "\nRead-only linked folders: {}. Call `own` before a shell command writes there.",
+                    made.record.linked.join(", ")
+                ));
+            }
+            if let Some(c) = made.cargo {
+                text.push_str(&format!(
+                    "\nBuild output restored ({}); {} workspace crates will rebuild.",
+                    human(c.stats.bytes),
+                    c.reset
+                ));
+            }
+            if asked {
+                text.push_str("\nIt has no description: call `wire_describe` with 8 to 32 words saying what it is for.");
+            }
+            text.push_str(&ask_who(&by));
+            Ok(text)
+        }
+        "plug" => {
+            let (root, wire_name) = target(&repo, &cwd, args)?;
+            let options = plug::PlugOptions {
+                keep_wire: args["keep_wire"].as_bool().unwrap_or(false),
+                checks: strings(&args["checks"]),
+                retries: args["retries"].as_u64().unwrap_or(0).min(10) as u32,
+                evidence: strings(&args["evidence"]).iter().map(|p| resolve(&cwd, p)).collect(),
+            };
+            let outcome = plug::plug(&repo, &root, &wire_name, &options)?;
+            let text = plug::describe(&outcome);
+            // Work that did not land is reported as an error result, as the
+            // command reports it with its exit code.
+            match outcome {
+                plug::Outcome::Landed { .. } | plug::Outcome::UpToDate => Ok(text),
+                _ => anyhow::bail!(text),
+            }
+        }
+        "sync" => {
+            let (root, _) = target(&repo, &cwd, args)?;
+            let s = wire::sync(&repo, &root, args["from"].as_str().filter(|f| !f.trim().is_empty()))?;
+            if s.up_to_date {
+                Ok(format!("Already up to date with {}.", s.source))
+            } else if s.conflicts.is_empty() {
+                Ok(format!("Merged {} into this wire.{}", s.source, wire::owned_note(s.owned)))
+            } else {
+                anyhow::bail!("Merge started, with conflicts.{} Resolve these files, then commit: {}", wire::owned_note(s.owned), s.conflicts.join(", "))
+            }
+        }
+        "own" => {
+            let deep = args["deep"].as_bool().unwrap_or(false);
+            let paths = args["paths"].as_array().map(|a| a.as_slice()).unwrap_or(&[]);
+            let reference = args["for"].as_str().filter(|r| !r.trim().is_empty());
+            if paths.is_empty() && reference.is_none() {
+                anyhow::bail!("give `paths`, or `for` with a commit or branch");
+            }
+            let mut total = wire::Owned::default();
+            if let Some(reference) = reference {
+                let (root, _) = target(&repo, &cwd, args)?;
+                let got = wire::own_for(&root, reference)?;
+                total.files += got.files;
+                total.folders.extend(got.folders);
+            }
+            // A relative path is read against the named wire, if one is named.
+            let base = match args["wire"].as_str() {
+                Some(_) => target(&repo, &cwd, args)?.0,
+                None => cwd.clone(),
+            };
+            for p in paths {
+                let Some(p) = p.as_str() else { continue };
+                let abs = resolve(&base, p);
+                let (r, rel) = wire::locate(&repo, &abs).with_context(|| format!("{p} is not inside a wire"))?;
+                let got = wire::own(&r, &rel, deep)?;
+                total.files += got.files;
+                total.folders.extend(got.folders);
+            }
+            Ok(format!(
+                "Now editable: {} linked folder(s) and {} file(s) given their own copy.",
+                total.folders.len(),
+                total.files
+            ))
+        }
+        "checkpoint" => {
+            let (root, wire_name) = target(&repo, &cwd, args)?;
+            if args["restore"].as_bool().unwrap_or(false) {
+                let c = crate::checkpoint::restore(&repo, &root, &wire_name)?;
+                return Ok(format!("Restored the files of checkpoint {} into wire {wire_name}.", &c[..c.len().min(10)]));
+            }
+            Ok(match crate::checkpoint::save(&repo, &root, &wire_name)? {
+                Some(c) => format!(
+                    "Saved the uncommitted work of wire {wire_name} as {} on {}.",
+                    &c[..c.len().min(10)],
+                    crate::checkpoint::ref_for(&wire_name)
+                ),
+                None => format!("Wire {wire_name} has nothing uncommitted to save."),
+            })
+        }
+        "note_add" => {
+            let topic = args["topic"].as_str().context("`topic` is required")?;
+            let text = args["text"].as_str().context("`text` is required")?;
+            let author = author(&repo, &cwd, args);
+            notes::add(&repo, topic, text, &author)?;
+            Ok(format!("Saved to note `{topic}`.{}", ask_who(&author)))
+        }
+        "note_search" => {
+            if let Some(topic) = args["topic"].as_str() {
+                return notes::show(&repo, topic);
+            }
+            match args["query"].as_str() {
+                Some(q) => {
+                    let hits = notes::search(&repo, q)?;
+                    if hits.is_empty() {
+                        return Ok(format!("No note mentions `{q}`."));
+                    }
+                    Ok(hits.iter().take(20).map(|(t, l)| format!("{t}: {l}")).collect::<Vec<_>>().join("\n"))
+                }
+                None => Ok(notes::list(&repo)?
+                    .iter()
+                    .map(|n| format!("{} ({} entries)", n.topic, n.entries))
+                    .collect::<Vec<_>>()
+                    .join("\n")),
+            }
+        }
+        "search" => {
+            if args["skipped"].as_bool().unwrap_or(false) {
+                crate::index::update(&repo)?;
+                let left_out = crate::index::unsearched(&repo)?;
+                if left_out.is_empty() {
+                    return Ok("No text file is left out of the index for its size.".to_string());
+                }
+                let mut text = String::from("Large text files that search cannot see inside:\n");
+                for f in &left_out {
+                    text.push_str(&format!("  {:>10}  {}  ({})\n", human(f.bytes), f.path, f.place));
+                }
+                return Ok(text);
+            }
+            let query = args["query"].as_str().context("`query` is required")?;
+            let found = crate::index::search(
+                &repo,
+                &crate::index::Query {
+                    text: query,
+                    what: args["what"].as_str().unwrap_or("all"),
+                    place: args["in"].as_str().unwrap_or("all"),
+                    limit: args["limit"].as_u64().unwrap_or(20) as usize,
+                    exact: args["exact"].as_bool().unwrap_or(false),
+                },
+            )?;
+            Ok(crate::index::render(&found, "Call `search` with `skipped: true` to list them."))
+        }
+        "task_list" => {
+            if let Some(id) = args["id"].as_str() {
+                let mut one = vec![crate::tasks::get(&repo, id)?];
+                crate::tasks::note_standing(&repo, &mut one);
+                return Ok(crate::tasks::render_one(&one[0]));
+            }
+            let mut all = crate::tasks::list(&repo)?;
+            crate::tasks::note_standing(&repo, &mut all);
+            Ok(crate::tasks::render(&all, args["all"].as_bool().unwrap_or(false)))
+        }
+        "task_add" => {
+            let title = args["title"].as_str().context("`title` is required")?;
+            let author = author(&repo, &cwd, args);
+            let t = crate::tasks::add(&repo, title, args["note"].as_str(), &author)?;
+            Ok(format!("Created {}: {}{}", t.id, t.title, ask_who(&author)))
+        }
+        "task_update" => {
+            let id = args["id"].as_str().context("`id` is required")?;
+            let author = author(&repo, &cwd, args);
+            let change = crate::tasks::Change {
+                status: args["status"].as_str(),
+                progress: args["progress"].as_u64().map(|p| p.min(255) as u8),
+                note: args["note"].as_str(),
+                owner: args["owner"].as_str(),
+            };
+            Ok(crate::tasks::render_one(&crate::tasks::update(&repo, id, &change, &author)?) + &ask_who(&author))
+        }
+        "wire_drop" => {
+            let wire_name = args["name"].as_str().context("`name` is required")?;
+            let force = args["force"].as_bool().unwrap_or(false);
+            let keep: Vec<String> = args["keep"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|k| k.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            let stop_orphans = args["stop_orphans"].as_bool().unwrap_or(false);
+            let scratch = match args["scratch"].as_str() {
+                None => None,
+                Some("keep") => Some(false),
+                Some("delete") => Some(true),
+                Some(other) => anyhow::bail!("`scratch` is `keep` or `delete`, not `{other}`"),
+            };
+            let dry_run = args["dry_run"].as_bool().unwrap_or(false);
+            let options = wire::DropOptions {
+                force,
+                keep,
+                stop_orphans,
+                allow_large_keep: args["allow_large_keep"].as_bool().unwrap_or(false),
+                scratch,
+                list_links: dry_run,
+            };
+            let names = match args["group"].as_bool().unwrap_or(false) {
+                true => wire::group_of(&repo, wire_name),
+                false => vec![wire_name.to_string()],
+            };
+            let mut text = String::new();
+            let mut refused = Vec::new();
+            for name in &names {
+                let one = match dry_run {
+                    true => wire::drop_plan(&repo, name, &options).map(|p| wire::describe_plan(&p, &options)),
+                    false => wire::drop_wire_with(&repo, name, &options).map(|d| wire::describe_drop(&d)),
+                };
+                match one {
+                    Ok(t) => text.push_str(&t),
+                    Err(e) => {
+                        text.push_str(&format!("Not removed: {name}: {e:#}\n"));
+                        refused.push(name.clone());
+                    }
+                }
+            }
+            match refused.is_empty() {
+                true => Ok(text),
+                false if names.len() == 1 => anyhow::bail!(text.trim_start_matches(&format!("Not removed: {wire_name}: ")).trim_end().to_string()),
+                false => anyhow::bail!(text),
+            }
+        }
+        "wire_checks" => {
+            let (_, wire_name) = target(&repo, &cwd, args)?;
+            let (add, remove) = (strings(&args["add"]), strings(&args["remove"]));
+            let rec = match add.is_empty() && remove.is_empty() {
+                true => repo.records().into_iter().find(|r| r.name == wire_name).context("this wire is not registered")?,
+                false => wire::set_checks(&repo, &wire_name, &add, &remove)?,
+            };
+            Ok(match rec.checks.is_empty() {
+                true => format!("Wire {}'s plug runs the repository's checks only.", rec.name),
+                false => format!("Wire {}'s plug also runs: {}.", rec.name, rec.checks.join("; ")),
+            })
+        }
+        "scratch_add" => {
+            let (_, wire_name) = target(&repo, &cwd, args)?;
+            let path = resolve(&cwd, args["path"].as_str().context("`path` is required")?);
+            let rec = wire::set_scratch(&repo, &wire_name, Some(&path), None)?;
+            Ok(format!(
+                "Wire {} keeps output in {} folder(s) outside it; removing the wire asks whether to keep or delete them.",
+                rec.name,
+                rec.scratch.len()
+            ))
+        }
+        "evidence_add" => {
+            let record = crate::evidence::landing(&repo, args["landing"].as_str())?;
+            let files: Vec<PathBuf> = strings(&args["files"]).iter().map(|p| resolve(&cwd, p)).collect();
+            let kept = crate::evidence::add(&repo, &record.commit, &files)?;
+            Ok(format!(
+                "Kept with the landing of wire {} ({}): {}",
+                record.wire,
+                &record.commit[..record.commit.len().min(10)],
+                kept.iter().map(|k| k.display().to_string()).collect::<Vec<_>>().join(", ")
+            ))
+        }
+        "wire_describe" => {
+            let text = args["description"].as_str().context("`description` is required")?;
+            let (_, wire_name) = target(&repo, &cwd, args)?;
+            let rec = wire::describe(&repo, &wire_name, text)?;
+            Ok(format!("Wire {}: {}", rec.name, rec.description))
+        }
+        other => anyhow::bail!("unknown tool `{other}`"),
+    }
+}
+
+/// The folder tools act from: the one the server was started in, unless
+/// `repo` names a repository that folder is not inside. Then the repository's
+/// main folder, and tools name their wire.
+fn session_folder(repo: Option<&Path>) -> Result<PathBuf> {
+    let here = crate::procs::long_name(&std::env::current_dir()?).into_owned();
+    let Some(wanted) = repo else { return Ok(here) };
+    let wanted_main = Repo::discover(wanted)
+        .with_context(|| format!("--repo {}: not a repository", wanted.display()))?
+        .main;
+    let same = |a: &Path, b: &Path| a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase();
+    match Repo::discover(&here) {
+        Ok(r) if same(&r.main, &wanted_main) => Ok(here),
+        _ => Ok(wanted_main),
+    }
+}
+
+pub fn serve(repo: Option<&Path>) -> Result<()> {
+    // Checks started by `plug` must not outlive a server that is killed.
+    let _tie = crate::procs::Tie::new();
+    let cwd = session_folder(repo)?;
+    let stdin = std::io::stdin();
+    let mut out = std::io::stdout();
+    for line in stdin.lock().lines() {
+        let line = line?;
+        let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
+        let id = msg.get("id").cloned();
+        let method = msg["method"].as_str().unwrap_or("");
+        let reply: Option<std::result::Result<Value, (i64, String)>> = match method {
+            "initialize" => Some(Ok({
+                let client = &msg["params"]["clientInfo"];
+                if let Some(name) = client["name"].as_str() {
+                    let version = client["version"].as_str().map(|v| format!(" {v}")).unwrap_or_default();
+                    let _ = CLIENT.set(format!("via {name}{version}"));
+                }
+                json!({
+                "protocolVersion": msg["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "crosstalk", "version": env!("CARGO_PKG_VERSION") },
+                "instructions": INSTRUCTIONS
+            })
+            })),
+            "ping" => Some(Ok(json!({}))),
+            "tools/list" => Some(Ok(json!({ "tools": tools() }))),
+            "tools/call" => {
+                let name = msg["params"]["name"].as_str().unwrap_or("");
+                let args = msg["params"].get("arguments").cloned().unwrap_or(json!({}));
+                Some(Ok(match call(name, &args, &cwd) {
+                    Ok(text) => json!({ "content": [{ "type": "text", "text": text }], "isError": false }),
+                    Err(e) => json!({ "content": [{ "type": "text", "text": format!("{e:#}") }], "isError": true }),
+                }))
+            }
+            _ if id.is_some() => Some(Err((-32601, format!("method not found: {method}")))),
+            _ => None, // a notification: no reply
+        };
+        if let (Some(id), Some(reply)) = (id, reply) {
+            let body = match reply {
+                Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                Err((code, message)) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } }),
+            };
+            writeln!(out, "{body}")?;
+            out.flush()?;
+        }
+    }
+    Ok(())
+}

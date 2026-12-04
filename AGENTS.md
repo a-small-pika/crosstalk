@@ -1,0 +1,152 @@
+# Crosstalk
+
+Crosstalk (`xt`) is a Rust tool that lets many AI agents work on one Git repository at
+once. Each agent works in a "wire" (a copy-on-write Git worktree) and "plugs" it back
+through a merge queue that runs checks first.
+
+## Read first
+
+- `README.md` is the short description and quickstart; `docs/guide.md` describes
+  everything that is built and how to use it. Keep both current with the code.
+- `CHANGELOG.md` lists what changed in each version. Add to it with every change
+  users would notice.
+
+## Priorities, in order
+
+1. Copy-on-write and low storage use.
+2. Simple to install and use, and native with Claude Code.
+3. Safe merging: nothing lands unchecked, no work is lost.
+
+## Status
+
+One crate, `crates/xt`. Build with `cargo build --release`; test with
+`cargo test --release` (the end-to-end tests drive the real program on scratch
+repositories).
+
+Built:
+
+- **Wires:** `xt init` (folder links, hard links or real copies per folder, chosen by
+  hand or with `--link-auto`; `--own` lists paths made real in every wire, `--keep`
+  ignored files to move out when a wire is removed, `--kept-days` how long they stay,
+  `--keep-limit-gb` above which a removal is refused without `--allow-large-keep`,
+  `--seed` ignored files cloned from the main folder into every new wire),
+  `wire new|describe|list|drop|trim|migrate|checks` (each wire has an 8-to-32-word
+  description; new fills in Git LFS pointer files where it can, as does each new base,
+  and names any left; drop takes several names, `--group` for a wire and its lanes,
+  names each process using a wire, found
+  by working folder, program, open files from the handle table (`procs::open_under`)
+  and command line, with its agent session read from its environment
+  (`procs::session_of`), and can stop the orphaned ones; it unlinks links and never
+  follows them, listing each in the dry run (`links_in`), and asks about the wire's
+  scratch folders; trim removes incremental state
+  and replaced test programs; migrate moves an adopted worktree onto the volume),
+  `scratch add|list|remove` (folders outside a wire that hold its output),
+  `own`, `adopt` (warns about other tools' worktree folders), `status` (lanes under
+  the wire they came from, owned bytes as `xt du` last measured, `status::Measured`),
+  `du` (owned bytes per wire from ReFS reference counts, `fsclone::footprint`),
+  `doctor`, `gc`.
+- **Merging:** `xt plug` (the queue, checks with a time limit, checks limited to
+  paths with `--check-when`, a record of what each plug ran in `checks.rs`, trunk at
+  `refs/crosstalk/trunk` standing for one recorded branch, which follows it, as
+  does the plugged wire; then the wire is removed, or marked and removed by a
+  detached `xt wire drop --when-free` once nothing uses it, in `landed.rs`, unless
+  `--keep-wire` or `drop_after_plug` is off, as it is for configurations from before
+  0.4), `xt sync`, and trunk checks (`xt check`, `--trunk-check`, every n landings,
+  in `trunkcheck.rs`). A landing names the changed files no limited check covered;
+  a wire's own checks (`xt wire checks`, `plug --check`) run beside the repository's;
+  `--retries` tells a flaky check from a failing one, and every failure carries that
+  check's history (`checks::history`); `--evidence` and `xt evidence` keep files with
+  a landing (`evidence.rs`).
+- **Sharing the machine:** `xt build` (build slots, `--exclusive` for every slot,
+  with the load of other processes meanwhile from the job's CPU accounting
+  (`procs::contamination`), `--max-hold`, `--repo` from outside the repository,
+  build times kept for the queue's estimates in `slots::remember`), `xt lock` (named
+  locks), `golden save` (Cargo build output for new
+  wires). The gate lane keeps its own build output and puts file and folder times
+  back so that Cargo rebuilds only what a plug changed (`cargo::settle_times`,
+  `settle_folders`: build scripts that watch a folder see its newest time).
+- **Safety nets:** `xt checkpoint` and `--restore`.
+- **Shared knowledge:** `xt note` (an entry records the trunk commit and the paths it
+  mentions; `show` marks it possibly stale once trunk changes them), `xt task` (a
+  landing moves the wire's tasks to `landed`, and those of wires whose commits it
+  holds, and closes those at 100%; the list says when a task's wire has landed, is
+  gone or is idle; the session note shows the wire's own tasks and abandoned ones;
+  `import` files a plan's tables and checklists), `xt web` (tasks, wires and notes tabs),
+  `xt search` and `xt index` (SQLite index of words, declared names, paths and
+  compressed text across trunk, every wire and the notes). Every wire, note entry,
+  task change and plug is signed with the wire, model, session id and transcript
+  path (`ident.rs`, `xt whoami`, `--model`/`--session`/`--transcript`, `XT_*`; the
+  MCP server keeps what a connection said once).
+- **Agents:** `xt agents install|print|instructions`, Claude Code hooks (`xt hook`;
+  for Bash, one refuses a `CARGO_TARGET_DIR` outside the wire and one explains a write
+  refused by a read-only link), the MCP server (`xt mcp`), and an Antigravity plugin
+  that starts it (`xt agents install --antigravity`, in `.agents/plugins/crosstalk`).
+- **Caches:** `xt init --cache-dir` points package caches and `TEMP` at a folder on the
+  volume for every command xt runs and every Claude Code session, and `--incremental`
+  and `--sccache` set how they build (`cache.rs`).
+- **Shared Rust compile cache:** `xt init --rust-cache on` writes `.cargo/config.toml`
+  with `build.rustc-wrapper = xt` above the wires and Crosstalk's folder; `xt` started
+  as `xt <rustc> <args>` (`rustcache::is_wrapper_call`, checked first in `main`) keys
+  each compile by compiler, wire-free arguments, dependency contents and the reads in
+  its `.d`, restores hits as block clones, and keeps outputs that name their wire for
+  that wire only. `xt cache [--clear]`; `xt gc` evicts unused entries. Anything it
+  does not understand, and any fault of its own, goes straight to rustc.
+- **Warm builds:** rustc keeps incremental state only in the folder that made it, so
+  `xt init --warm-builds on` makes `xt build -- cargo ...` from a wire run in its build
+  slot's fixed folder (`warm.rs`, `xt_dir/slots/<n>`), brought to a snapshot commit of
+  the wire's files, with what the command changes copied back. A record of what each
+  folder holds (`state/slots/held/<n>.json`) lets the next build rewrite only the paths
+  that can differ, with `update-index --index-info` and `checkout-index`; without one,
+  `git checkout --force` and `git clean` bring the whole folder. The
+  gate lane keeps its incremental state with its saved output for the same reason.
+  `xt build --warm-up` compiles once in every slot's folder. The compile cache and
+  warm builds are on by default where the volume shares blocks (`Repo::rust_cache_on`,
+  `Repo::warm_builds_on`); a configuration says `Some(false)` to turn one off.
+- **Keeping build data in check:** `housekeep.rs`. After each build, a slot's warm
+  folder loses rustc's older incremental sessions (on Windows rustc cannot delete the
+  one it started from, so every crate folder held two), crate folders not written for a
+  day while the same crate was compiled since in another, and replaced test programs;
+  the plug does the same to the gate lane before saving it. The compile cache keeps
+  libraries only: programs (binaries, tests, build scripts) are compiled and not kept
+  (`rustcache::keeps_programs`, `XT_RUST_CACHE_PROGRAMS=1`), and ones kept earlier go
+  at the next trim. Of each output (same crate and shape, so each edit of a workspace
+  crate), the newest two versions are kept and older ones go once idle for an hour
+  (`rustcache::orphans`, `VERSIONS`). A dropped wire's own kept
+  compiles go with it (`rustcache::forget_owner`; owners in `meta.json` and the book's
+  `owners` table). Below the volume's warning level (`min_free_gb`), builds, plugs,
+  `xt gc` and `xt cache --trim` remove kept compiles and slot crate folders least
+  recently used first until 2 GB above it (`housekeep::make_room`). A check that stops
+  on a full disk is reported as that (`volume_full`), and run once more after making
+  room. `xt build --trim|--trim-all`.
+- **Storage:** `xt volume create|remove|status|grow|compact` (a ReFS Dev Drive in a
+  file; low-space warnings in `status` and `doctor`), and `xt unlock` (lifts the
+  write protection of bases so a folder can be deleted by hand).
+
+Not built or not verified: a guard that stops edits in the main folder; packaging;
+Codex, Gemini CLI and opencode; Antigravity's hooks, and its MCP server in a real
+Antigravity session; re-attaching the volume after a real reboot; `xt volume grow`
+and `compact` on a real volume; sccache; `xt wire migrate` and trunk checks on a real
+repository; batching plugs; a faster `xt status` in large repositories; Linux and macOS.
+
+### Text that agents read
+
+Three places tell agents how to use Crosstalk. When a command, option or MCP tool
+changes, change all three in the same piece of work, and the guide (and the README,
+where it names it) with them:
+
+- `hook::agents_md` in `crates/xt/src/hook.rs`: the section written into a
+  repository's `AGENTS.md`.
+- `hook::context_for` in the same file: the note given at session start and by the
+  MCP `status` tool.
+- `tools` and `INSTRUCTIONS` in `crates/xt/src/mcp.rs`: the MCP tool list and
+  descriptions.
+
+Tests check that every command named in the instructions exists, that the MCP tool
+list is the expected one, and that each tool answers.
+
+### Speed
+
+`XT_TRACE=1` prints every Git call and step of a command with its time. Starting Git
+costs 30 to 100 ms, so read refs and the worktree list from files (`git::ref_commit`,
+`git::worktrees`) and ask Git once for what only it can answer. "How it stays fast"
+in `docs/guide.md` has the design.

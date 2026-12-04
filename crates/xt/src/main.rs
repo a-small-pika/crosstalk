@@ -1,0 +1,2334 @@
+mod base;
+mod cache;
+mod cargo;
+mod checkpoint;
+mod checks;
+mod doctor;
+mod evidence;
+mod fsclone;
+mod gc;
+mod git;
+mod hook;
+mod housekeep;
+mod ident;
+mod index;
+mod landed;
+mod links;
+mod mcp;
+mod notes;
+mod plug;
+mod procs;
+mod repo;
+mod rustcache;
+mod setup;
+mod slots;
+mod status;
+mod symbols;
+mod tasks;
+mod trace;
+mod trunkcheck;
+mod volume;
+mod warm;
+mod web;
+mod wire;
+
+use anyhow::{bail, Context, Result};
+use clap::{Parser, Subcommand};
+use std::path::{Path, PathBuf};
+
+use repo::{human, Repo, Tier};
+
+#[derive(Parser)]
+#[command(name = "xt", version, about = "Crosstalk: copy-on-write wires for many agents on one Git repository")]
+struct Cli {
+    /// Print machine-readable JSON where the command supports it.
+    #[arg(long, global = true)]
+    json: bool,
+    /// The model writing, as the agent knows it: recorded with notes, tasks
+    /// and wires (else XT_MODEL, else what `xt whoami` saved).
+    #[arg(long, global = true, value_name = "ID")]
+    model: Option<String>,
+    /// The conversation's session id (else XT_SESSION).
+    #[arg(long, global = true, value_name = "ID")]
+    session: Option<String>,
+    /// Where the conversation's transcript is (else XT_TRANSCRIPT).
+    #[arg(long, global = true, value_name = "PATH")]
+    transcript: Option<String>,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Set Crosstalk up in this repository.
+    Init {
+        /// Where wires are created (default: .claude/worktrees in the repository).
+        #[arg(long)]
+        wires_root: Option<PathBuf>,
+        /// Where Crosstalk keeps bases and snapshots (default: beside the repository).
+        #[arg(long)]
+        xt_dir: Option<PathBuf>,
+        /// A folder wires link to the base instead of holding (repeatable).
+        #[arg(long)]
+        link: Vec<String>,
+        /// Link every top-level folder. Fastest; folders become real when edited.
+        #[arg(long)]
+        link_all: bool,
+        /// Choose from history: folder links for very large folders, real
+        /// folders where edits are frequent, hard links for the rest.
+        #[arg(long)]
+        link_auto: bool,
+        /// Hard-link files to the base instead of cloning them.
+        #[arg(long)]
+        hardlink: bool,
+        /// A folder to keep as real, writable clones under --hardlink (repeatable).
+        #[arg(long)]
+        real: Vec<String>,
+        /// A command every plug must pass, run in the merged tree (repeatable).
+        /// Given with or without --check-when, the checks named replace the
+        /// ones set before.
+        #[arg(long)]
+        check: Vec<String>,
+        /// A check that runs only when a plug changes files under the paths:
+        /// a comma-separated list, then the command (repeatable). `*` stands
+        /// for part of a name and `**` for any folders, as in
+        /// --check-when "crates/**,Cargo.lock" "cargo test".
+        #[arg(long, num_args = 2, value_names = ["PATHS", "COMMAND"])]
+        check_when: Vec<String>,
+        /// A path programs write to inside a linked folder, made real in every
+        /// new wire and in the gate lane (repeatable; `none` clears the list).
+        /// `*` stands for every folder at that place, as in "projects/*/.cache";
+        /// end with `/**` to include everything below.
+        #[arg(long)]
+        own: Vec<String>,
+        /// Files Git ignores that are worth keeping when a wire is removed,
+        /// such as "**/report*.txt" (repeatable; `none` clears the list). They
+        /// are moved to a folder under `kept` in Crosstalk's own folder.
+        #[arg(long)]
+        keep: Vec<String>,
+        /// How many heavy builds may run at once (default: from the CPU count).
+        #[arg(long)]
+        build_slots: Option<usize>,
+        /// Seconds one check may run before it is stopped (default: 1800).
+        #[arg(long)]
+        check_timeout: Option<u64>,
+        /// The virtual disk file holding the wires; re-attached when missing.
+        #[arg(long)]
+        volume_file: Option<PathBuf>,
+        /// The branch plugs land on (default: the branch the main folder is
+        /// on when Crosstalk is first set up).
+        #[arg(long)]
+        trunk_branch: Option<String>,
+        /// Where package caches and temporary files go for commands xt runs and
+        /// for agent sessions, or `none` (default on a volume: `cache` at its root).
+        #[arg(long)]
+        cache_dir: Option<String>,
+        /// Remove a wire once it has landed, or as soon as nothing uses it:
+        /// `on` (the default for repositories set up from 0.4 on) or `off`.
+        #[arg(long, value_name = "on|off")]
+        drop_after_plug: Option<String>,
+        /// How many saved build outputs of each kind to keep (default 1).
+        #[arg(long)]
+        keep_goldens: Option<usize>,
+        /// Days a folder of kept files stays before `xt gc` removes it
+        /// (default 14; 0 keeps them for good).
+        #[arg(long)]
+        kept_days: Option<u64>,
+        /// Refuse to remove a wire whose kept files come to more than this
+        /// many GB unless `--allow-large-keep` is given (default 1).
+        #[arg(long)]
+        keep_limit_gb: Option<u64>,
+        /// Files Git ignores that every new wire gets from the main folder,
+        /// such as licensed assets or local settings: patterns as for --keep
+        /// (repeatable; `none` clears the list).
+        #[arg(long)]
+        seed: Vec<String>,
+        /// Warn when the wires' volume has less than this many GB free, and
+        /// have builds and plugs give back room from build data below it
+        /// (default: 15% of a volume of their own, else 10 GB).
+        #[arg(long)]
+        min_free_gb: Option<u64>,
+        /// Incremental state in wires' builds: `off` (no `incremental` folder,
+        /// a full rebuild of each changed crate), `on`, or `default` (as the
+        /// project's profiles say).
+        #[arg(long, value_name = "on|off|default")]
+        incremental: Option<String>,
+        /// Compile through sccache when it is installed, so that wires share
+        /// compiled crates: `on` or `off`. Turns incremental state off.
+        #[arg(long, value_name = "on|off")]
+        sccache: Option<String>,
+        /// Compile Rust through xt's own cache shared by every wire: a crate
+        /// one wire compiled, another gets without compiling it, as clones
+        /// that take no disk. `on` or `off`.
+        #[arg(long, value_name = "on|off")]
+        rust_cache: Option<String>,
+        /// Days a kept compile stays unused before `xt gc` removes it (default 14).
+        #[arg(long)]
+        rust_cache_days: Option<u64>,
+        /// Run `xt build -- cargo ...` from a wire in its build slot's own
+        /// folder, which keeps its build output and incremental state from
+        /// build to build, with the wire's files: `on` or `off`.
+        #[arg(long, value_name = "on|off")]
+        warm_builds: Option<String>,
+        /// A slower check run against trunk itself by `xt check`, such as a
+        /// release build of what ships (repeatable; `none` clears the list).
+        #[arg(long)]
+        trunk_check: Vec<String>,
+        /// Start `xt check` in the background after every this many landings
+        /// (0: only when asked).
+        #[arg(long)]
+        trunk_check_every: Option<u32>,
+        /// Seconds one trunk check may run (default: 7200).
+        #[arg(long)]
+        trunk_check_timeout: Option<u64>,
+        /// Hours after which `xt doctor` calls the last trunk check old (default 24).
+        #[arg(long)]
+        trunk_check_max_age: Option<u64>,
+    },
+    /// Report the storage tier and anything that limits it.
+    Doctor,
+    /// Where you are, and the state of every wire.
+    Status {
+        /// Also list worktrees that Crosstalk does not manage.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Create, list or remove wires.
+    Wire {
+        #[command(subcommand)]
+        cmd: WireCmd,
+    },
+    /// Merge this wire onto trunk, run the checks, and land it if they pass.
+    /// A wire that landed is then removed, or as soon as nothing uses it.
+    Plug {
+        /// Keep the wire after it lands.
+        #[arg(long)]
+        keep_wire: bool,
+        /// A check for this plug only, run beside the repository's and the
+        /// wire's own (`xt wire checks`), and recorded with the landing
+        /// (repeatable).
+        #[arg(long = "check", value_name = "COMMAND")]
+        checks: Vec<String>,
+        /// Run a failed check up to this many times more, to tell a flaky
+        /// check from a failing one. A check that failed once still fails
+        /// the plug.
+        #[arg(long, default_value_t = 0)]
+        retries: u32,
+        /// A file to keep with the landing as evidence of what was verified
+        /// outside the checks: a long run's log, timings, picture diffs
+        /// (repeatable).
+        #[arg(long)]
+        evidence: Vec<PathBuf>,
+    },
+    /// Keep files with a landing as evidence of what was verified outside
+    /// the plug's checks, or list what is kept.
+    Evidence {
+        #[command(subcommand)]
+        cmd: EvidenceCmd,
+    },
+    /// Folders outside a wire that hold its output, such as a game's
+    /// screenshots: counted with the wire, and named when it is removed.
+    Scratch {
+        #[command(subcommand)]
+        cmd: ScratchCmd,
+    },
+    /// How the shared Rust compile cache stands: what it holds, and how often
+    /// it saved a compile.
+    Cache {
+        /// Remove everything it holds.
+        #[arg(long)]
+        clear: bool,
+        /// Remove what no wire can use any more (compiles kept for one wire
+        /// that is gone), and, when the volume is short, the least recently
+        /// used until it is above its warning level.
+        #[arg(long, conflicts_with = "clear")]
+        trim: bool,
+    },
+    /// Say who is writing: the model, the conversation's session id and its
+    /// transcript, recorded with every note, task change and wire. Given
+    /// once with the session id, they are kept for the session.
+    Whoami,
+    /// Run the trunk checks against trunk now: slower checks, such as a
+    /// release build, that plugs do not run.
+    Check {
+        /// Only when trunk has moved since the last run.
+        #[arg(long)]
+        if_due: bool,
+    },
+    /// Merge the latest trunk into this wire, or another wire or branch.
+    Sync {
+        /// Merge this instead of trunk: another wire's name, a branch or a
+        /// commit. For a wire stacked on work that has not landed yet.
+        #[arg(long)]
+        from: Option<String>,
+    },
+    /// Make linked paths in a wire editable.
+    Own {
+        /// Files or folders inside a wire.
+        paths: Vec<PathBuf>,
+        /// Own everything a merge or checkout of this ref would write.
+        #[arg(long = "for")]
+        for_ref: Option<String>,
+        /// Also make everything below a folder editable.
+        #[arg(long)]
+        deep: bool,
+    },
+    /// Run a heavy command in a build slot, so agents take turns. Slots are
+    /// given out in the order they were asked for.
+    Build {
+        /// Show what is running in the slots and who is waiting, in order.
+        #[arg(long)]
+        queue: bool,
+        /// Take every slot, so that nothing else builds while the command
+        /// runs: for timings. It waits its turn, then for running builds to end.
+        #[arg(long)]
+        exclusive: bool,
+        /// Stop the command if it is still running after this long, as 90s,
+        /// 10m or 2h. It then exits with 124.
+        #[arg(long, value_name = "TIME")]
+        max_hold: Option<String>,
+        /// Run in this wire itself, not in the build slot's warm folder.
+        #[arg(long, conflicts_with = "warm")]
+        here: bool,
+        /// Run in the build slot's warm folder with this wire's files, even
+        /// where the repository does not do so by itself.
+        #[arg(long)]
+        warm: bool,
+        /// Run the command once in every slot's warm folder, with trunk's
+        /// files, so that each keeps incremental state for every crate it
+        /// builds: as `xt build --warm-up -- cargo build`. Each slot is taken
+        /// in turn as it comes free.
+        #[arg(long, conflicts_with_all = ["here", "warm", "exclusive"])]
+        warm_up: bool,
+        /// Trim every warm folder nothing is building in: incremental
+        /// sessions rustc will not read again, crate folders nothing has
+        /// compiled for a day, test programs a newer build replaced. Builds
+        /// stay as fast. Each build does this for its own slot.
+        #[arg(long, conflicts_with_all = ["here", "warm", "exclusive", "warm_up"])]
+        trim: bool,
+        /// As --trim, and remove all incremental state too: each slot's next
+        /// build compiles each crate it edits in full once.
+        #[arg(long, conflicts_with_all = ["here", "warm", "exclusive", "warm_up"])]
+        trim_all: bool,
+        /// The repository whose build slots to use, when running from a
+        /// folder outside it: the command runs here, holding one of its
+        /// slots.
+        #[arg(long, value_name = "FOLDER")]
+        repo: Option<PathBuf>,
+        #[arg(trailing_var_arg = true, required_unless_present_any = ["queue", "trim", "trim_all"])]
+        command: Vec<String>,
+    },
+    /// Run a command while holding a named lock.
+    Lock {
+        name: String,
+        #[arg(trailing_var_arg = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Shared notes that live outside every wire.
+    Note {
+        #[command(subcommand)]
+        cmd: NoteCmd,
+    },
+    /// Save this wire's uncommitted work as a Git commit, or bring it back.
+    Checkpoint {
+        /// Put the latest checkpoint's files back into the wire.
+        #[arg(long)]
+        restore: bool,
+        /// Checkpoint every wire.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Saved build output that new wires start from.
+    Golden {
+        #[command(subcommand)]
+        cmd: GoldenCmd,
+    },
+    /// Connect agents to Crosstalk: Claude Code hooks, the MCP server, AGENTS.md.
+    Agents {
+        #[command(subcommand)]
+        cmd: AgentsCmd,
+    },
+    /// Register a worktree that something else created.
+    Adopt {
+        /// The worktree folder (default: the current folder).
+        path: Option<PathBuf>,
+    },
+    /// Disk space used by each wire.
+    Du {
+        /// Measure only this wire.
+        #[arg(long)]
+        wire: Option<String>,
+    },
+    /// Run the MCP server on stdin and stdout.
+    Mcp {
+        /// The repository to serve when the server is started outside it
+        /// (default: the current folder's).
+        #[arg(long)]
+        repo: Option<PathBuf>,
+    },
+    /// Entry points for agent hooks.
+    Hook {
+        #[command(subcommand)]
+        cmd: HookCmd,
+    },
+    /// Search trunk, every wire and the notes for words or declared names.
+    Search {
+        /// Words to find. Each must appear; `load_atlas` and `LoadAtlas` both work.
+        #[arg(required = true)]
+        query: Vec<String>,
+        /// What to look for: text, symbols (declared names), files (paths), or all.
+        #[arg(long, default_value = "all")]
+        what: String,
+        /// Look for the text exactly as typed, not word by word.
+        #[arg(long)]
+        exact: bool,
+        /// Where to look: all, trunk, wires, notes, or one wire's name.
+        #[arg(long = "in", default_value = "all")]
+        place: String,
+        /// Most results to return, per kind.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Bring the search index up to date and show what it holds.
+    Index {
+        /// Throw the index away and build it again.
+        #[arg(long)]
+        rebuild: bool,
+        /// List the text files left out for their size, which search cannot see inside.
+        #[arg(long)]
+        skipped: bool,
+    },
+    /// Tasks: notes with a status, an owner and progress.
+    Task {
+        #[command(subcommand)]
+        cmd: TaskCmd,
+    },
+    /// Write the read-only web page of notes and tasks and print where it is.
+    /// Every note or task change also writes it.
+    Web {
+        /// Also open it in the default browser.
+        #[arg(long)]
+        open: bool,
+    },
+    /// Create, remove or inspect the shared volume (a Dev Drive in a file).
+    Volume {
+        #[command(subcommand)]
+        cmd: VolumeCmd,
+    },
+    /// Lift the write protection of Crosstalk's bases under a folder, so that
+    /// the folder can be deleted with ordinary tools. Deletes nothing.
+    Unlock {
+        /// The folder: a base, Crosstalk's folder, or a whole volume folder.
+        path: PathBuf,
+        /// Unlock even a base that this repository's wires still link into.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Remove what crashed or finished work left behind.
+    Gc {
+        /// Also remove wires whose work is on trunk and that hold nothing uncommitted.
+        #[arg(long)]
+        landed: bool,
+    },
+    /// Clone one folder into another and report how (for experiments).
+    #[command(hide = true)]
+    CloneTree { src: PathBuf, dst: PathBuf },
+    /// Count files and bytes under each folder, in parallel (for experiments).
+    #[command(hide = true)]
+    Measure { paths: Vec<PathBuf> },
+}
+
+#[derive(Subcommand)]
+enum WireCmd {
+    /// Create a wire by cloning the base.
+    New {
+        name: String,
+        /// What the wire is for and what done looks like, in 8 to 32 words.
+        #[arg(long, visible_alias = "about", value_name = "WORDS")]
+        description: Option<String>,
+        /// Start from this commit or branch instead of trunk.
+        #[arg(long)]
+        from: Option<String>,
+        /// Check with `git status` that the wire matches its commit.
+        #[arg(long)]
+        verify: bool,
+        /// Clone every folder; link none.
+        #[arg(long)]
+        full: bool,
+    },
+    /// List every worktree of the repository.
+    List,
+    /// Remove wires. Refuses while a process is using one. Uncommitted work
+    /// blocks this unless --force is given; it is then saved as a checkpoint.
+    Drop {
+        /// One or more wires.
+        #[arg(required = true)]
+        names: Vec<String>,
+        #[arg(long)]
+        force: bool,
+        /// Files Git ignores to move out first, beside the repository's keep
+        /// list, such as ".test-tmp/**/*.png" (repeatable).
+        #[arg(long)]
+        keep: Vec<String>,
+        /// First stop the processes inside the wire that were started by
+        /// something that has ended: watchers a finished agent left behind.
+        #[arg(long)]
+        stop_orphans: bool,
+        /// Say what would be removed and kept, and change nothing. Exits with
+        /// 4 when the removal would be refused.
+        #[arg(long)]
+        dry_run: bool,
+        /// Wait until nothing uses the wire, then remove it: what a plug
+        /// starts for a wire that landed while in use.
+        #[arg(long, hide = true)]
+        when_free: bool,
+        /// Move the kept files out even when they come to more than the
+        /// repository's limit (`xt init --keep-limit-gb`, 1 GB by default).
+        #[arg(long)]
+        allow_large_keep: bool,
+        /// What to do with the wire's scratch folders (`xt scratch add`):
+        /// `keep` or `delete`. Needed when it has any.
+        #[arg(long, value_name = "keep|delete")]
+        scratch: Option<String>,
+        /// Also remove every wire started from these, and from those: a
+        /// lane group, lanes first.
+        #[arg(long)]
+        group: bool,
+    },
+    /// Set the checks this wire's plug runs beside the repository's, such
+    /// as a soak test only this work needs. Default: this wire.
+    Checks {
+        /// A command to add (repeatable).
+        #[arg(long)]
+        add: Vec<String>,
+        /// A command to remove, or `all` (repeatable).
+        #[arg(long)]
+        remove: Vec<String>,
+        /// The wire, by name.
+        #[arg(long)]
+        wire: Option<String>,
+    },
+    /// Say what a wire is for, in 8 to 32 words. Default: this wire.
+    Describe {
+        /// The description.
+        text: String,
+        /// The wire to describe, by name.
+        #[arg(long)]
+        wire: Option<String>,
+    },
+    /// Remove build output that is cheap to make again: incremental state,
+    /// and test programs a newer build replaced. Default: this wire.
+    Trim { names: Vec<String> },
+    /// Move an adopted worktree onto the wires' volume as a wire of its own,
+    /// so that it shares disk space: same branch, uncommitted work carried
+    /// over. The old folder is removed.
+    Migrate {
+        name: String,
+        /// Files Git ignores to copy over, beside the repository's keep list
+        /// (repeatable).
+        #[arg(long)]
+        keep: Vec<String>,
+        /// Say what would be moved and left, and change nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum TaskCmd {
+    /// Create a task.
+    Add {
+        title: String,
+        /// A first log line.
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// List open tasks. --all includes finished ones.
+    List {
+        #[arg(long)]
+        all: bool,
+    },
+    /// Show one task with its log.
+    Show { id: String },
+    /// Record progress, a status change or a note.
+    Update {
+        id: String,
+        /// todo, doing, blocked or done.
+        #[arg(long)]
+        status: Option<String>,
+        /// 0 to 100.
+        #[arg(long)]
+        progress: Option<u8>,
+        #[arg(long)]
+        note: Option<String>,
+        /// Who is working on it. An empty value clears it.
+        #[arg(long)]
+        owner: Option<String>,
+    },
+    /// Take a task: you become its owner and it is marked as being worked on.
+    Claim { id: String },
+    /// Mark a task finished.
+    Done {
+        id: String,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// File the pieces of a written plan as tasks: the rows of its tables
+    /// and the unchecked items of its checklists.
+    Import {
+        file: PathBuf,
+        /// List what would be filed, and file nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum VolumeCmd {
+    /// Create a ReFS Dev Drive in a new virtual disk file. Asks Windows for
+    /// administrator rights. Touches no existing disk.
+    Create {
+        /// Full path of the new .vhdx file.
+        #[arg(long)]
+        file: PathBuf,
+        /// Capacity in GB (Windows needs at least 50).
+        #[arg(long, default_value_t = 100)]
+        size_gb: u64,
+        /// Drive letter to give it.
+        #[arg(long, default_value_t = 'X')]
+        letter: char,
+        /// Reserve the whole size now instead of growing as used.
+        #[arg(long)]
+        fixed: bool,
+        /// Print the exact steps instead of doing them.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Detach the volume and delete its file, with everything on it.
+    Remove {
+        /// The .vhdx file (default: this repository's volume file).
+        #[arg(long, conflicts_with = "letter")]
+        file: Option<PathBuf>,
+        /// Remove the volume mounted at this drive letter, from anywhere.
+        /// Only a volume inside a virtual disk file is accepted.
+        #[arg(long)]
+        letter: Option<char>,
+        /// Confirm that everything on the volume may be deleted.
+        #[arg(long)]
+        yes: bool,
+        /// Print the exact steps instead of doing them.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Make the volume larger. Detaches it for a moment, so every wire must be
+    /// idle; asks Windows for administrator rights.
+    Grow {
+        /// The new capacity in GB.
+        #[arg(long)]
+        size_gb: u64,
+        /// Print the exact steps instead of doing them.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Give the host disk back the room freed inside the volume. Detaches it
+    /// for a moment, so every wire must be idle; asks for administrator rights.
+    Compact {
+        /// Print the exact steps instead of doing them.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Show how much room the volume file takes on the host disk.
+    Status {
+        /// The .vhdx file (default: this repository's volume file).
+        #[arg(long, conflicts_with = "letter")]
+        file: Option<PathBuf>,
+        /// The volume mounted at this drive letter.
+        #[arg(long)]
+        letter: Option<char>,
+    },
+}
+
+#[derive(Subcommand)]
+enum EvidenceCmd {
+    /// Copy files to keep with a landing (200 MB each at most).
+    Add {
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        /// The landing: `last` (the default), a landed commit, or the wire
+        /// that landed.
+        #[arg(long)]
+        landing: Option<String>,
+    },
+    /// List what is kept with a landing, or with every landing.
+    List {
+        /// The landing: `last` (the default), a landed commit, or the wire
+        /// that landed.
+        #[arg(long)]
+        landing: Option<String>,
+        /// Every landing that has evidence.
+        #[arg(long, conflicts_with = "landing")]
+        all: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ScratchCmd {
+    /// Say that a folder outside the wire holds its output.
+    Add {
+        path: PathBuf,
+        /// The wire, by name. Default: this wire.
+        #[arg(long)]
+        wire: Option<String>,
+    },
+    /// List the scratch folders of a wire, or of every wire, with their size.
+    List {
+        /// The wire, by name. Default: this wire, or every wire outside one.
+        #[arg(long)]
+        wire: Option<String>,
+    },
+    /// Stop counting a folder as the wire's. Nothing is deleted.
+    Remove {
+        path: PathBuf,
+        /// The wire, by name. Default: this wire.
+        #[arg(long)]
+        wire: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum NoteCmd {
+    /// Append an entry to a topic.
+    Add { topic: String, text: String },
+    /// List topics, most recently changed first.
+    List,
+    /// Print one topic.
+    Show { topic: String },
+    /// Find lines that mention a word or phrase.
+    Search { query: String },
+}
+
+#[derive(Subcommand)]
+enum GoldenCmd {
+    /// Save a folder's target/ as the build output new wires start from.
+    Save {
+        /// Folder that holds target/ (default: the current folder).
+        #[arg(long)]
+        from: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum AgentsCmd {
+    /// Write the Claude Code hooks. The session-start hook gives agents their
+    /// instructions, so nothing else is required.
+    Install {
+        /// Write hooks to .claude/settings.json (shared) instead of settings.local.json.
+        #[arg(long)]
+        shared: bool,
+        /// Also add the MCP server to .mcp.json, for agents whose shell is sandboxed.
+        #[arg(long)]
+        mcp: bool,
+        /// Also add an Antigravity plugin that starts the MCP server, in
+        /// .agents/plugins/crosstalk. Once it is there, every install updates it.
+        #[arg(long)]
+        antigravity: bool,
+        /// Also add a section to AGENTS.md, for agents that have no hooks. Once the
+        /// section is there, every install brings it up to date.
+        #[arg(long)]
+        instructions: bool,
+    },
+    /// Print the settings instead of writing them.
+    Print,
+    /// Print the AGENTS.md section.
+    Instructions,
+}
+
+#[derive(Subcommand)]
+enum HookCmd {
+    WorktreeCreate,
+    WorktreeRemove,
+    SessionStart,
+    PreToolUse,
+    PostToolUse,
+}
+
+fn main() {
+    // Started by Cargo as `RUSTC_WRAPPER`: compile through the cache, and
+    // say nothing of its own, since Cargo reads what rustc says.
+    let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if rustcache::is_wrapper_call(&argv) {
+        std::process::exit(rustcache::wrap(&argv));
+    }
+    // A closed pipe (`xt du | head`) is not an error worth a crash report.
+    std::panic::set_hook(Box::new(|info| {
+        let text = info.to_string();
+        if text.contains("failed printing to stdout") {
+            std::process::exit(0);
+        }
+        eprintln!("xt: internal error: {text}");
+    }));
+    let started = std::time::Instant::now();
+    let outcome = run();
+    trace::summary(started);
+    match outcome {
+        Ok(code) => std::process::exit(code),
+        Err(e) => {
+            eprintln!("xt: {e:#}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// The wire the current folder is in, and its name.
+fn here(repo: &Repo, cwd: &Path) -> Result<(PathBuf, String)> {
+    let (root, _) = wire::locate(repo, cwd).context("this command runs inside a wire")?;
+    let name = repo
+        .records()
+        .into_iter()
+        .find(|r| r.path == root)
+        .map(|r| r.name)
+        .context("this wire is not registered")?;
+    Ok((root, name))
+}
+
+fn run() -> Result<i32> {
+    let cli = Cli::parse();
+    let cwd = procs::long_name(&std::env::current_dir().context("no current folder")?).into_owned();
+    ident::set(ident::Given {
+        model: cli.model.clone(),
+        session: cli.session.clone(),
+        transcript: cli.transcript.clone(),
+        fallback_model: None,
+    });
+    // Who writes from here: the wire this runs in, or the main folder.
+    let author_here = |repo: &Repo| {
+        let place = here(repo, &cwd).map(|(_, n)| n).unwrap_or_else(|_| "main".into());
+        let a = ident::Author::here(Some(repo), &place);
+        a.remind();
+        a
+    };
+    match cli.cmd {
+        Cmd::Init {
+            wires_root,
+            xt_dir,
+            link,
+            link_all,
+            link_auto,
+            hardlink,
+            real,
+            check,
+            check_when,
+            own,
+            keep,
+            build_slots,
+            check_timeout,
+            volume_file,
+            trunk_branch,
+            cache_dir,
+            drop_after_plug,
+            keep_goldens,
+            kept_days,
+            keep_limit_gb,
+            seed,
+            min_free_gb,
+            incremental,
+            sccache,
+            rust_cache,
+            rust_cache_days,
+            warm_builds,
+            trunk_check,
+            trunk_check_every,
+            trunk_check_timeout,
+            trunk_check_max_age,
+        } => {
+            let mut repo = Repo::discover(&cwd)?;
+            let first = !repo.initialised;
+            let on_off = |value: &str, option: &str| -> Result<bool> {
+                match value {
+                    "on" => Ok(true),
+                    "off" => Ok(false),
+                    _ => bail!("--{option} is `on` or `off`"),
+                }
+            };
+            let mut changed = false;
+            if let Some(v) = &drop_after_plug {
+                repo.cfg.drop_after_plug = on_off(v, "drop-after-plug")?;
+                changed = true;
+            }
+            if let Some(v) = &sccache {
+                repo.cfg.sccache = on_off(v, "sccache")?;
+                changed = true;
+            }
+            if let Some(v) = &rust_cache {
+                repo.cfg.rust_cache = Some(on_off(v, "rust-cache")?);
+                changed = true;
+            }
+            if let Some(d) = rust_cache_days {
+                repo.cfg.rust_cache_days = d;
+                changed = true;
+            }
+            if let Some(v) = &warm_builds {
+                repo.cfg.warm_builds = Some(on_off(v, "warm-builds")?);
+                changed = true;
+            }
+            if let Some(v) = &incremental {
+                repo.cfg.cargo_incremental = match v.as_str() {
+                    "default" => None,
+                    other => Some(on_off(other, "incremental")?),
+                };
+                changed = true;
+            }
+            if let Some(n) = keep_goldens {
+                repo.cfg.keep_goldens = n.max(1);
+                changed = true;
+            }
+            if let Some(d) = kept_days {
+                repo.cfg.kept_days = Some(d);
+                changed = true;
+            }
+            if let Some(gb) = keep_limit_gb {
+                repo.cfg.keep_limit_gb = Some(gb);
+                changed = true;
+            }
+            if seed.iter().any(|p| p == "none") {
+                repo.cfg.seed = Vec::new();
+                changed = true;
+            } else if !seed.is_empty() {
+                repo.cfg.seed = seed.iter().map(|p| p.trim().replace('\\', "/").trim_matches('/').to_string()).collect();
+                changed = true;
+            }
+            if let Some(gb) = min_free_gb {
+                repo.cfg.min_free_gb = Some(gb);
+                changed = true;
+            }
+            if !trunk_check.is_empty() {
+                repo.cfg.trunk_checks = match trunk_check.iter().any(|c| c == "none") {
+                    true => Vec::new(),
+                    false => trunk_check.iter().map(|c| checks::Check::always(c)).collect(),
+                };
+                changed = true;
+            }
+            if let Some(n) = trunk_check_every {
+                repo.cfg.trunk_check_every = n;
+                changed = true;
+            }
+            if let Some(t) = trunk_check_timeout {
+                repo.cfg.trunk_check_timeout_secs = t;
+                changed = true;
+            }
+            if let Some(h) = trunk_check_max_age {
+                repo.cfg.trunk_check_max_hours = h;
+                changed = true;
+            }
+            if changed {
+                std::fs::create_dir_all(&repo.state)?;
+                repo.save_config()?;
+            }
+            match cache_dir.as_deref() {
+                Some("none") => repo.cfg.cache_dir = None,
+                Some(d) => {
+                    let p = PathBuf::from(d);
+                    repo.cfg.cache_dir = Some(if p.is_absolute() { p } else { cwd.join(p) });
+                }
+                None => {}
+            }
+            match trunk_branch {
+                Some(b) => {
+                    if !git::git_ok(&repo.main, ["rev-parse", "--verify", "--quiet", &format!("refs/heads/{b}^{{commit}}")]) {
+                        bail!("there is no branch `{b}` in this repository");
+                    }
+                    repo.cfg.trunk_branch = b;
+                }
+                None if repo.cfg.trunk_branch.is_empty() => {
+                    // Recorded once, so that a later checkout in the main
+                    // folder cannot change what trunk means.
+                    if let Ok(b) = git::git(&repo.main, ["symbolic-ref", "--short", "-q", "HEAD"]) {
+                        repo.cfg.trunk_branch = b;
+                    }
+                }
+                None => {}
+            }
+            if repo.initialised {
+                std::fs::create_dir_all(&repo.state)?;
+                repo.save_config()?;
+            }
+            let trunk_branch = repo.cfg.trunk_branch.clone();
+            if let Some(t) = check_timeout {
+                repo.cfg.check_timeout_secs = t;
+            }
+            if let Some(v) = volume_file {
+                repo.cfg.volume_file = Some(v);
+            }
+            if repo.initialised || check_timeout.is_some() || repo.cfg.volume_file.is_some() || cache_dir.is_some() {
+                std::fs::create_dir_all(&repo.state)?;
+                repo.save_config()?;
+            }
+            let default_cache = first && cache_dir.is_none();
+            let mut checks: Vec<checks::Check> = check.iter().map(|c| checks::Check::always(c)).collect();
+            for pair in check_when.chunks_exact(2) {
+                checks.push(checks::Check::limited(&pair[0], &pair[1])?);
+            }
+            init(&cwd, wires_root, xt_dir, link, link_all, link_auto, hardlink, real, checks, own, keep, build_slots, trunk_branch, default_cache)?;
+            if warm_builds.as_deref() == Some("off") {
+                let repo = Repo::discover(&cwd)?;
+                let removed = warm::remove_all(&repo);
+                if removed > 0 {
+                    println!("  warm builds  off: removed {removed} warm build folder(s)");
+                }
+            }
+            {
+                // On by default where the volume shares blocks: written now, so
+                // that every `cargo` in a wire goes through it.
+                let repo = Repo::discover(&cwd)?;
+                let on = repo.rust_cache_on();
+                if on || rust_cache.is_some() {
+                    for line in rustcache::install(&repo, on)? {
+                        println!("  rust cache   {line}");
+                    }
+                }
+            }
+        }
+        Cmd::Search { query, what, exact, place, limit } => {
+            let repo = Repo::open(&cwd)?;
+            if !["all", "text", "symbols", "files"].contains(&what.as_str()) {
+                bail!("--what is one of: all, text, symbols, files");
+            }
+            let text = query.join(" ");
+            let found = index::search(&repo, &index::Query { text: &text, what: &what, place: &place, limit, exact })?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&found)?);
+            } else {
+                print!("{}", index::render(&found, "`xt index --skipped` lists them."));
+            }
+        }
+        Cmd::Index { rebuild, skipped } => {
+            let repo = Repo::open(&cwd)?;
+            if rebuild {
+                index::reset(&repo)?;
+            }
+            let done = index::update(&repo)?;
+            let s = index::stats(&repo)?;
+            let left_out = index::unsearched(&repo)?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({ "updated": done, "index": s, "not_searched": left_out }))?
+                );
+            } else if skipped {
+                if left_out.is_empty() {
+                    println!("No text file is left out of the index for its size.");
+                }
+                for f in &left_out {
+                    println!("  {:>10}  {}  ({})", human(f.bytes), f.path, f.place);
+                }
+                println!(
+                    "Also not indexed: {} binary file(s) and {} Git LFS file(s).",
+                    s.skipped_binary, s.skipped_lfs
+                );
+            } else {
+                println!(
+                    "Index up to date in {} ms: {} new file(s) indexed, {} new file(s) skipped.",
+                    done.ms, done.indexed, done.skipped
+                );
+                println!(
+                    "It holds {} text files and {} declared names, in {}.",
+                    s.files_indexed,
+                    s.symbols,
+                    human(s.bytes_on_disk)
+                );
+                println!(
+                    "Not indexed: {} binary, {} Git LFS, {} large text file(s) (`xt index --skipped` lists the last).",
+                    s.skipped_binary, s.skipped_lfs, s.skipped_large
+                );
+                for (scope, files) in &s.scopes {
+                    let what = if scope.starts_with("wire:") { "changed file(s)" } else { "file(s)" };
+                    println!("  {:<34} {files} {what}", scope.replace("wire:", "wire "));
+                }
+            }
+        }
+        Cmd::Task { cmd } => {
+            let repo = Repo::open(&cwd)?;
+            let me = here(&repo, &cwd).map(|(_, n)| n).unwrap_or_else(|_| "main".into());
+            let writes = !matches!(cmd, TaskCmd::List { .. } | TaskCmd::Show { .. });
+            let author = match writes {
+                true => author_here(&repo),
+                false => ident::Author::here(Some(&repo), &me),
+            };
+            let none = tasks::Change { status: None, progress: None, note: None, owner: None };
+            match cmd {
+                TaskCmd::Add { title, note } => {
+                    let t = tasks::add(&repo, &title, note.as_deref(), &author)?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&t)?);
+                    } else {
+                        println!("Created {}: {}", t.id, t.title);
+                    }
+                }
+                TaskCmd::List { all } => {
+                    let mut list = tasks::list(&repo)?;
+                    tasks::note_standing(&repo, &mut list);
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&list)?);
+                    } else {
+                        print!("{}", tasks::render(&list, all));
+                    }
+                }
+                TaskCmd::Show { id } => {
+                    let mut t = vec![tasks::get(&repo, &id)?];
+                    tasks::note_standing(&repo, &mut t);
+                    let t = t.remove(0);
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&t)?);
+                    } else {
+                        print!("{}", tasks::render_one(&t));
+                    }
+                }
+                TaskCmd::Update { id, status, progress, note, owner } => {
+                    let change = tasks::Change {
+                        status: status.as_deref(),
+                        progress,
+                        note: note.as_deref(),
+                        owner: owner.as_deref(),
+                    };
+                    print!("{}", tasks::render_one(&tasks::update(&repo, &id, &change, &author)?));
+                }
+                TaskCmd::Claim { id } => {
+                    let change = tasks::Change { status: Some("doing"), owner: Some(&me), ..none };
+                    print!("{}", tasks::render_one(&tasks::update(&repo, &id, &change, &author)?));
+                }
+                TaskCmd::Done { id, note } => {
+                    let change = tasks::Change { status: Some("done"), note: note.as_deref(), ..none };
+                    print!("{}", tasks::render_one(&tasks::update(&repo, &id, &change, &author)?));
+                }
+                TaskCmd::Import { file, dry_run } => {
+                    let file = if file.is_absolute() { file } else { cwd.join(file) };
+                    let titles = tasks::import(&repo, &file, &author, dry_run)?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&titles)?);
+                    } else if titles.is_empty() {
+                        println!("Nothing to file: {} has no table rows or open checklist items that are not tasks already.", file.display());
+                    } else {
+                        println!("{} {} task(s):", if dry_run { "Would file" } else { "Filed" }, titles.len());
+                        for t in &titles {
+                            println!("  {t}");
+                        }
+                    }
+                }
+            }
+        }
+        Cmd::Volume { cmd } => {
+            // The repository's own volume file, read without attaching anything.
+            let configured = || Repo::discover(&cwd).ok().and_then(|r| r.cfg.volume_file);
+            match cmd {
+                VolumeCmd::Create { file, size_gb, letter, fixed, dry_run } => {
+                    let plan = volume::CreatePlan { file: file.clone(), size_gb, letter, fixed };
+                    println!("{}", volume::create(&plan, dry_run)?);
+                    if !dry_run {
+                        let l = letter.to_ascii_uppercase();
+                        println!("Next, in your repository:");
+                        println!(
+                            "  xt init --wires-root {l}:\\<name>\\w --xt-dir {l}:\\<name>\\xt --volume-file \"{}\" --link-auto",
+                            file.display()
+                        );
+                    }
+                }
+                VolumeCmd::Remove { file, letter, yes, dry_run } => {
+                    let by_letter = letter.is_some();
+                    let file = match letter {
+                        Some(l) => volume::file_for_letter(l)?,
+                        None => file
+                            .or_else(configured)
+                            .context("give --letter or --file: no volume file is configured here")?,
+                    };
+                    if by_letter {
+                        println!("Drive {}: is the volume in {}", letter.unwrap().to_ascii_uppercase(), file.display());
+                    }
+                    // Wires are only known for the repository this runs in.
+                    let same_volume = |repo: &Repo| repo.cfg.volume_file.as_deref() == Some(file.as_path());
+                    if let Some(repo) = Repo::discover(&cwd).ok().filter(same_volume) {
+                        let on_it: Vec<String> = repo
+                            .records()
+                            .into_iter()
+                            .filter(|r| !r.adopted && r.path.starts_with(repo.cfg.wires_root.ancestors().last().unwrap()))
+                            .map(|r| r.name)
+                            .collect();
+                        if !on_it.is_empty() {
+                            println!("Wires of this repository on the volume: {}", on_it.join(", "));
+                            println!("Their commits and checkpoints stay in the repository; anything else in them is lost.");
+                        }
+                    }
+                    if !yes && !dry_run {
+                        bail!(
+                            "this deletes {} and everything on the volume. Add --yes to confirm, or --dry-run to see the steps.",
+                            file.display()
+                        );
+                    }
+                    println!("{}", volume::remove(&file, dry_run)?);
+                }
+                VolumeCmd::Grow { size_gb, dry_run } => {
+                    println!("{}", volume::grow(&Repo::open(&cwd)?, size_gb, dry_run)?);
+                }
+                VolumeCmd::Compact { dry_run } => {
+                    println!("{}", volume::compact(&Repo::open(&cwd)?, dry_run)?);
+                }
+                VolumeCmd::Status { file, letter } => {
+                    let file = match letter {
+                        Some(l) => volume::file_for_letter(l)?,
+                        None => file
+                            .or_else(configured)
+                            .context("give --letter or --file: no volume file is configured here")?,
+                    };
+                    if !file.is_file() {
+                        println!("{} does not exist.", file.display());
+                    } else {
+                        let (on_host, capacity) = volume::sizes(&file)?;
+                        println!("{}", file.display());
+                        println!("  on the host disk  {}", human(on_host));
+                        println!("  capacity          {}", human(capacity));
+                    }
+                }
+            }
+        }
+        Cmd::Unlock { path, force } => {
+            let path = if path.is_absolute() { path } else { cwd.join(path) };
+            if !path.is_dir() {
+                bail!("{} is not a folder", path.display());
+            }
+            let bases = base::find(&path);
+            if bases.is_empty() {
+                println!("No Crosstalk base was found under {}. Nothing is protected there.", path.display());
+                return Ok(0);
+            }
+            // A base that wires still link into must stay protected: unlocked,
+            // those wires could change files every one of them shares.
+            if let Ok(repo) = Repo::discover(&cwd) {
+                if repo.initialised && !force {
+                    let ours = repo.cfg.xt_dir.join("base");
+                    for b in bases.iter().filter(|b| repo::same_path(b.parent().unwrap_or(b), &ours)) {
+                        let commit = base::commit_of(b);
+                        let users: Vec<String> = repo
+                            .records()
+                            .into_iter()
+                            .filter(|r| r.base == commit && r.path.is_dir())
+                            .map(|r| r.name)
+                            .collect();
+                        if !users.is_empty() {
+                            bail!(
+                                "wire(s) {} still link into the base {}. Remove them first with `xt wire drop`, or pass --force. Nothing was unlocked.",
+                                users.join(", "),
+                                b.display()
+                            );
+                        }
+                    }
+                }
+            }
+            let mut files = 0;
+            for b in &bases {
+                base::unlock(b)?;
+                files += fsclone::measure(&b.join("tree")).0;
+            }
+            println!(
+                "Unlocked {} base(s) under {}: {} file(s). They can now be deleted with ordinary tools.",
+                bases.len(),
+                path.display(),
+                files
+            );
+            println!("Nothing was deleted. A base that xt uses again is protected again.");
+        }
+        Cmd::Gc { landed } => {
+            let repo = Repo::open(&cwd)?;
+            let r = gc::run(&repo, landed)?;
+            println!(
+                "Removed {} stale gate lane(s), {} half-built base(s), {} unused base(s), {} old log(s), {} old build snapshot(s), {} dead record(s).",
+                r.lanes, r.staging, r.bases, r.logs, r.goldens, r.records
+            );
+            if !r.branches.is_empty() {
+                println!("Deleted branch(es) of removed wires, now that trunk has their commits: {}", r.branches.join(", "));
+            }
+            for w in &r.wires {
+                println!("Removed landed wire {w}");
+            }
+            if !r.marked.is_empty() {
+                println!(
+                    "In use, so removed as soon as nothing uses them: {}. `xt status` names what uses them.",
+                    r.marked.join(", ")
+                );
+            }
+            if r.kept > 0 {
+                println!("Removed {} folder(s) of kept files older than {} days.", r.kept, repo.cfg.kept_days());
+            }
+            if r.cache_evicted > 0 {
+                println!("Removed {} kept compile(s) nobody had used for {} days.", r.cache_evicted, r.cache_days);
+            }
+            if !r.trimmed.is_empty() {
+                println!(
+                    "Trimmed the build output of wires nobody has built in for 12 hours, {} in all: {}.",
+                    human(r.trimmed_bytes),
+                    r.trimmed.join(", ")
+                );
+            }
+            if !r.build_data.is_empty() {
+                println!("Build data no build will read again: {}.", r.build_data.describe());
+            }
+            if let Some(room) = &r.room {
+                println!("{}", room.describe());
+            }
+            if r.bytes > 0 {
+                println!("About {} of files removed.", human(r.bytes));
+            }
+        }
+        Cmd::Doctor => doctor::run(&Repo::discover(&cwd)?)?,
+        Cmd::Status { all } => status(&Repo::open(&cwd)?, &cwd, cli.json, all)?,
+        Cmd::Wire { cmd } => {
+            let repo = Repo::open(&cwd)?;
+            match cmd {
+                WireCmd::New { name, description, from, verify, full } => {
+                    // Landed wires that were waiting for their session to end.
+                    for gone in landed::sweep(&repo) {
+                        eprintln!("crosstalk: removed landed wire {gone}, which nothing uses any more");
+                    }
+                    let purpose = wire::Purpose { description: description.clone(), author: Some(author_here(&repo)) };
+                    let made = wire::create(&repo, &name, from.as_deref(), verify, full, purpose)?;
+                    if description.is_none() {
+                        eprintln!(
+                            "crosstalk: wire {name} has no description. Say what it is for in 8 to 32 words: \
+                             `xt wire describe \"<what this wire is for and what done looks like>\" --wire {name}`"
+                        );
+                    }
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&made.record)?);
+                        return Ok(0);
+                    }
+                    let s = made.record.stats.clone().unwrap_or_default();
+                    println!("Wire {} at {}", made.record.name, made.record.path.display());
+                    println!(
+                        "  {} files, {} in {} ms{}",
+                        s.files,
+                        human(s.bytes),
+                        made.record.create_ms.unwrap_or(0),
+                        if made.base_built { " (including a new base)" } else { "" }
+                    );
+                    if !made.record.linked.is_empty() {
+                        println!("  linked to the base: {}", made.record.linked.join(", "));
+                    }
+                    if made.seeded.files > 0 {
+                        println!("  seeded from the main folder: {} files, {}", made.seeded.files, human(made.seeded.bytes));
+                    }
+                    for failed in &made.seeded.failed {
+                        eprintln!("crosstalk: not seeded: {failed}");
+                    }
+                    if let Some(line) = wire::describe_lfs(&made.lfs_pointers) {
+                        eprintln!("crosstalk: {line}");
+                    }
+                    if let Some(c) = made.cargo {
+                        let from = match &c.built_from {
+                            Some(commit) => format!(" from commit {}", &commit[..commit.len().min(10)]),
+                            None => String::new(),
+                        };
+                        println!(
+                            "  build output restored: {} files, {}, saved {} ago{from}; {} workspace crates will rebuild",
+                            c.stats.files,
+                            human(c.stats.bytes),
+                            checks::ago(repo::now_unix().saturating_sub(c.saved_unix)),
+                            c.reset
+                        );
+                    }
+                }
+                WireCmd::List => {
+                    let all = wire::list(&repo)?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&all)?);
+                    } else {
+                        let records = repo.records();
+                        for w in all {
+                            println!("{:<13} {:<34} {}", w.kind, w.name, w.branch);
+                            if let Some(r) = records.iter().find(|r| r.name == w.name) {
+                                println!("{:<13} {}", "", r.about());
+                            }
+                        }
+                    }
+                }
+                WireCmd::Describe { text, wire: named } => {
+                    let name = match named {
+                        Some(n) => n,
+                        None => here(&repo, &cwd).context("name the wire with --wire, or run this inside it")?.1,
+                    };
+                    let rec = wire::describe(&repo, &name, &text)?;
+                    println!("Wire {}: {}", rec.name, rec.description);
+                }
+                WireCmd::Checks { add, remove, wire: named } => {
+                    let name = match named {
+                        Some(n) => n,
+                        None => here(&repo, &cwd).context("name the wire with --wire, or run this inside it")?.1,
+                    };
+                    let rec = match add.is_empty() && remove.is_empty() {
+                        true => repo
+                            .records()
+                            .into_iter()
+                            .find(|r| r.name == name)
+                            .with_context(|| format!("there is no wire called `{name}`"))?,
+                        false => wire::set_checks(&repo, &name, &add, &remove)?,
+                    };
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&rec.checks)?);
+                    } else if rec.checks.is_empty() {
+                        println!("Wire {}'s plug runs the repository's checks only.", rec.name);
+                    } else {
+                        println!("Wire {}'s plug also runs:", rec.name);
+                        for c in &rec.checks {
+                            println!("  {c}");
+                        }
+                    }
+                }
+                WireCmd::Drop {
+                    names,
+                    force,
+                    keep,
+                    stop_orphans,
+                    dry_run,
+                    when_free,
+                    allow_large_keep,
+                    scratch,
+                    group,
+                } => {
+                    if when_free {
+                        // Started by a plug: waits, so it must not hold the wire itself.
+                        let _ = std::env::set_current_dir(&repo.main);
+                        let mut code = 0;
+                        for name in &names {
+                            code = code.max(landed::wait_and_remove(&repo, name));
+                        }
+                        return Ok(code);
+                    }
+                    let names = match group {
+                        false => names,
+                        true => {
+                            let mut all = Vec::new();
+                            for name in &names {
+                                for member in wire::group_of(&repo, name) {
+                                    if !all.contains(&member) {
+                                        all.push(member);
+                                    }
+                                }
+                            }
+                            all
+                        }
+                    };
+                    let scratch = match scratch.as_deref() {
+                        None => None,
+                        Some("keep") => Some(false),
+                        Some("delete") => Some(true),
+                        Some(other) => bail!("--scratch is `keep` or `delete`, not `{other}`"),
+                    };
+                    let options = wire::DropOptions {
+                        force,
+                        keep,
+                        stop_orphans,
+                        allow_large_keep,
+                        scratch,
+                        list_links: dry_run,
+                    };
+                    if dry_run {
+                        let mut plans = Vec::new();
+                        for name in &names {
+                            plans.push(wire::drop_plan(&repo, name, &options)?);
+                        }
+                        let blocked = plans.iter().any(|p| p.blocked(force));
+                        if cli.json {
+                            let mut reports = Vec::new();
+                            for plan in &plans {
+                                let mut report = serde_json::to_value(plan)?;
+                                report["blocked"] = serde_json::json!(plan.blocked(force));
+                                reports.push(report);
+                            }
+                            // One wire keeps the shape it always had.
+                            let shown = match reports.len() {
+                                1 => reports.remove(0),
+                                _ => serde_json::Value::Array(reports),
+                            };
+                            println!("{}", serde_json::to_string_pretty(&shown)?);
+                        } else {
+                            for plan in &plans {
+                                print!("{}", wire::describe_plan(plan, &options));
+                            }
+                        }
+                        if blocked {
+                            // A preview of a removal that would be refused.
+                            return Ok(4);
+                        }
+                    } else if names.len() == 1 {
+                        print!("{}", wire::describe_drop(&wire::drop_wire_with(&repo, &names[0], &options)?));
+                    } else {
+                        // Each removal on its own: one that is refused stops none of the others.
+                        let mut refused = Vec::new();
+                        for name in &names {
+                            match wire::drop_wire_with(&repo, name, &options) {
+                                Ok(d) => print!("{}", wire::describe_drop(&d)),
+                                Err(e) => {
+                                    println!("Not removed: {name}: {e:#}");
+                                    refused.push(name.clone());
+                                }
+                            }
+                        }
+                        if !refused.is_empty() {
+                            eprintln!(
+                                "xt: {} of {} wire(s) were not removed: {}",
+                                refused.len(),
+                                names.len(),
+                                refused.join(", ")
+                            );
+                            return Ok(1);
+                        }
+                    }
+                }
+                WireCmd::Trim { names } => {
+                    let targets: Vec<(String, PathBuf)> = match names.is_empty() {
+                        true => {
+                            let (root, name) = here(&repo, &cwd).context("name the wires to trim, or run this inside one")?;
+                            vec![(name, root)]
+                        }
+                        false => {
+                            let records = repo.records();
+                            names
+                                .iter()
+                                .map(|n| {
+                                    records
+                                        .iter()
+                                        .find(|r| &r.name == n)
+                                        .map(|r| (r.name.clone(), r.path.clone()))
+                                        .with_context(|| format!("there is no wire called `{n}`"))
+                                })
+                                .collect::<Result<_>>()?
+                        }
+                    };
+                    for (name, root) in targets {
+                        let t = landed::trim(&root);
+                        println!("{name}: removed {} file(s), {}.", t.files, human(t.bytes));
+                        if !t.busy.is_empty() {
+                            println!("  Left alone, a build is running there: {}.", t.busy.join(", "));
+                        }
+                    }
+                }
+                WireCmd::Migrate { name, keep, dry_run } => {
+                    let moved = wire::migrate(&repo, &name, &keep, dry_run)?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&moved)?);
+                    } else {
+                        print!("{}", wire::describe_migrated(&moved));
+                    }
+                }
+            }
+        }
+        Cmd::Cache { clear, trim } => {
+            let repo = Repo::open(&cwd)?;
+            if clear {
+                rustcache::clear(&repo)?;
+                println!("Removed everything the Rust compile cache held.");
+                return Ok(0);
+            }
+            if trim {
+                let freed = housekeep::trim_cache(&repo);
+                let room = housekeep::make_room(&repo, None);
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "freed": freed, "room": room }))?);
+                } else {
+                    match freed.describe().as_str() {
+                        "" => println!("Every compile the cache keeps can still be used by a wire, a build slot or the gate lane."),
+                        line => println!(
+                            "Compiles no build will be given (kept for wires that are gone, programs, which are no longer kept, \
+                             and older versions of an output beyond the newest two): {line}."
+                        ),
+                    }
+                    match &room {
+                        Some(room) => println!("{}", room.describe()),
+                        None => println!("The volume has room, so nothing else was removed: the rest keeps builds fast."),
+                    }
+                }
+                return Ok(0);
+            }
+            let r = rustcache::report(&repo);
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&r)?);
+            } else {
+                print!("{}", rustcache::describe(&r));
+                if !repo.rust_cache_on() {
+                    println!("It is off for this repository: `xt init --rust-cache on` turns it on.");
+                }
+            }
+        }
+        Cmd::Whoami => {
+            let repo = Repo::discover(&cwd)?;
+            let place = here(&repo, &cwd).map(|(_, n)| n).unwrap_or_else(|_| "main".into());
+            let me = ident::Author::here(Some(&repo), &place);
+            let told = cli.model.is_some() || cli.transcript.is_some();
+            if told && repo.initialised {
+                let kept = me.save(&repo)?;
+                println!("Kept for session {}: {}", me.session, kept.display());
+            }
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&me)?);
+            } else {
+                println!("Writing as {}", me.line());
+            }
+            let missing = me.missing();
+            if !missing.is_empty() {
+                println!(
+                    "Not given: {}. `xt whoami --model <model id> --session <conversation id> --transcript <path>` keeps them for the session.",
+                    missing.join(", ")
+                );
+            }
+        }
+        Cmd::Check { if_due } => {
+            let repo = Repo::open(&cwd)?;
+            // Checks must not keep running if this process is killed.
+            let tie = procs::Tie::new();
+            let run = trunkcheck::run(&repo, if_due)?;
+            tie.finished();
+            match run {
+                Ok(run) => {
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&run)?);
+                    } else {
+                        print!("{}", trunkcheck::describe(&run, repo::now_unix()));
+                    }
+                    return Ok(if run.passed { 0 } else { 3 });
+                }
+                Err(why) => println!("Nothing run: {why}."),
+            }
+        }
+        Cmd::Plug { keep_wire, checks, retries, evidence } => {
+            let repo = Repo::open(&cwd)?;
+            let (root, name) = here(&repo, &cwd)?;
+            let evidence = evidence.into_iter().map(|p| if p.is_absolute() { p } else { cwd.join(p) }).collect();
+            let options = plug::PlugOptions { keep_wire, checks, retries, evidence };
+            // Checks must not keep running if this process is killed.
+            let tie = procs::Tie::new();
+            let outcome = plug::plug(&repo, &root, &name, &options)?;
+            tie.finished();
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&outcome)?);
+            } else {
+                println!("{}", plug::describe(&outcome));
+            }
+            return Ok(match outcome {
+                plug::Outcome::Landed { .. } | plug::Outcome::UpToDate => 0,
+                plug::Outcome::Conflict { .. } => 2,
+                plug::Outcome::Failed { .. } => 3,
+            });
+        }
+        Cmd::Evidence { cmd } => {
+            let repo = Repo::open(&cwd)?;
+            match cmd {
+                EvidenceCmd::Add { files, landing } => {
+                    let record = evidence::landing(&repo, landing.as_deref())?;
+                    let files: Vec<PathBuf> =
+                        files.into_iter().map(|p| if p.is_absolute() { p } else { cwd.join(p) }).collect();
+                    let kept = evidence::add(&repo, &record.commit, &files)?;
+                    println!(
+                        "Kept with the landing of wire {} ({}):",
+                        record.wire,
+                        &record.commit[..record.commit.len().min(10)]
+                    );
+                    for k in kept {
+                        println!("  {}", k.display());
+                    }
+                }
+                EvidenceCmd::List { landing, all } => {
+                    let found: Vec<(String, String, Vec<PathBuf>)> = match all {
+                        true => evidence::all(&repo),
+                        false => {
+                            let r = evidence::landing(&repo, landing.as_deref())?;
+                            let files = evidence::of(&repo, &r.commit);
+                            vec![(r.wire, r.commit, files)]
+                        }
+                    };
+                    if cli.json {
+                        let shown: Vec<_> = found
+                            .iter()
+                            .map(|(wire, commit, files)| serde_json::json!({"wire": wire, "commit": commit, "files": files}))
+                            .collect();
+                        println!("{}", serde_json::to_string_pretty(&shown)?);
+                    } else if found.iter().all(|(_, _, f)| f.is_empty()) {
+                        println!("No evidence is kept with {}.", if all { "any landing" } else { "that landing" });
+                    } else {
+                        for (wire, commit, files) in found {
+                            println!("Wire {wire} ({}):", &commit[..commit.len().min(10)]);
+                            for f in files {
+                                println!("  {}", f.display());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Cmd::Scratch { cmd } => {
+            let repo = Repo::open(&cwd)?;
+            let wire_named = |named: Option<String>| -> Result<String> {
+                match named {
+                    Some(n) => Ok(n),
+                    None => Ok(here(&repo, &cwd).context("name the wire with --wire, or run this inside it")?.1),
+                }
+            };
+            match cmd {
+                ScratchCmd::Add { path, wire: named } => {
+                    let name = wire_named(named)?;
+                    let path = if path.is_absolute() { path } else { cwd.join(path) };
+                    let rec = wire::set_scratch(&repo, &name, Some(&path), None)?;
+                    println!(
+                        "Wire {} keeps output in {} folder(s) outside it; removing the wire asks what to do with them.",
+                        rec.name,
+                        rec.scratch.len()
+                    );
+                }
+                ScratchCmd::Remove { path, wire: named } => {
+                    let name = wire_named(named)?;
+                    let path = if path.is_absolute() { path } else { cwd.join(path) };
+                    wire::set_scratch(&repo, &name, None, Some(&path))?;
+                    println!("{} is no longer counted as wire {name}'s. Nothing was deleted.", path.display());
+                }
+                ScratchCmd::List { wire: named } => {
+                    let only = match named {
+                        Some(n) => Some(n),
+                        None => here(&repo, &cwd).ok().map(|(_, n)| n),
+                    };
+                    let mut any = false;
+                    for rec in repo.records().into_iter().filter(|r| only.as_ref().is_none_or(|n| *n == r.name)) {
+                        for path in &rec.scratch {
+                            any = true;
+                            let size = match path.exists() {
+                                true => {
+                                    let (files, bytes) = fsclone::measure(path);
+                                    format!("{files} files, {}", human(bytes))
+                                }
+                                false => "gone".to_string(),
+                            };
+                            println!("{:<30} {}  ({size})", rec.name, path.display());
+                        }
+                    }
+                    if !any {
+                        println!("No scratch folders are recorded.");
+                    }
+                }
+            }
+        }
+        Cmd::Sync { from } => {
+            let repo = Repo::open(&cwd)?;
+            let (root, _) = here(&repo, &cwd)?;
+            let s = wire::sync(&repo, &root, from.as_deref())?;
+            if s.up_to_date {
+                println!("Already up to date with {}.", s.source);
+            } else if s.conflicts.is_empty() {
+                println!("Merged {} into this wire.{}", s.source, wire::owned_note(s.owned));
+            } else {
+                println!("Merge started.{} Resolve these files, then commit:", wire::owned_note(s.owned));
+                for f in &s.conflicts {
+                    println!("  {f}");
+                }
+                return Ok(2);
+            }
+        }
+        Cmd::Own { paths, for_ref, deep } => {
+            let repo = Repo::open(&cwd)?;
+            let mut total = wire::Owned::default();
+            if let Some(reference) = for_ref {
+                let (root, _) = wire::locate(&repo, &cwd).context("run `xt own --for` inside a wire")?;
+                let got = wire::own_for(&root, &reference)?;
+                total.files += got.files;
+                total.folders.extend(got.folders);
+            }
+            for p in paths {
+                let abs = if p.is_absolute() { p.clone() } else { cwd.join(&p) };
+                let (root, rel) = wire::locate(&repo, &abs)
+                    .with_context(|| format!("{} is not inside a wire", p.display()))?;
+                let got = wire::own(&root, &rel, deep)?;
+                total.files += got.files;
+                total.folders.extend(got.folders);
+            }
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&total)?);
+            } else {
+                println!(
+                    "{} linked folder(s) are now editable ({} files cloned)",
+                    total.folders.len(),
+                    total.files
+                );
+            }
+        }
+        Cmd::Build {
+            queue,
+            exclusive,
+            max_hold,
+            here: in_place,
+            warm: warm_asked,
+            warm_up,
+            trim,
+            trim_all,
+            repo: named_repo,
+            command,
+        } => {
+            let repo = match &named_repo {
+                Some(folder) => Repo::open(folder)
+                    .with_context(|| format!("--repo {}: not a repository Crosstalk is set up in", folder.display()))?,
+                None => Repo::open(&cwd).map_err(|e| {
+                    anyhow::anyhow!(
+                        "{e:#}. `xt build` uses a repository's build slots: run it from a wire (`--here` builds \
+                         in the wire itself), or from here with `--repo <the repository's folder>`"
+                    )
+                })?,
+            };
+            if queue {
+                match slots::describe(&repo).as_str() {
+                    "" => println!("Build slots: all {} free, nobody waiting.", repo.build_slots()),
+                    line => print!("{line}"),
+                }
+                print!("{}", slots::describe_locks(&repo));
+                return Ok(0);
+            }
+            if trim || trim_all {
+                let freed = housekeep::trim_slots(&repo, trim_all);
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&freed)?);
+                } else {
+                    match freed.describe().as_str() {
+                        "" => println!("Nothing to trim in the build slots' warm folders."),
+                        line => println!("Build slots' warm folders: {line}."),
+                    }
+                    if !freed.busy.is_empty() {
+                        println!("Left alone, because a build is running there: {}. Run this again when it ends.", freed.busy.join(", "));
+                    }
+                }
+                return Ok(0);
+            }
+            let limit = max_hold.as_deref().map(slots::parse_duration).transpose()?;
+            // If this process is killed, the build must not outlive its slot.
+            let tie = procs::Tie::new();
+            if warm_up {
+                let done = warm::warm_up(&repo, &command, limit)?;
+                tie.finished();
+                for (index, code, secs) in &done {
+                    println!("slot {index}: exit {code} in {secs} s");
+                }
+                return Ok(done.iter().map(|(_, c, _)| *c).find(|c| *c != 0).unwrap_or(0));
+            }
+            let wire_here = here(&repo, &cwd).ok();
+            let who = wire_here.as_ref().map(|(_, n)| n.clone()).unwrap_or_else(|| "main".into());
+            // Cargo from a wire builds in the slot's warm folder, when the repository says so.
+            let warm = !in_place && wire_here.is_some() && (warm_asked || warm::wanted(&repo, &command));
+            let prefer = if warm { warm::last_slot(&repo, &who) } else { None };
+            let held = match exclusive {
+                true => slots::acquire_all(&repo, &who, &command.join(" "))?,
+                false => vec![slots::acquire_slot_preferring(&repo, &who, &command.join(" "), prefer)?],
+            };
+            let began = std::time::Instant::now();
+            // What else uses the machine while a timing holds every slot.
+            let before = exclusive.then(|| tie.sample());
+            // The limit is on holding the slots, so it starts once they are held.
+            let code = match (warm, &wire_here) {
+                (true, Some((root, name))) => {
+                    let index = held.iter().map(|s| s.index).min().unwrap_or(0);
+                    eprintln!(
+                        "crosstalk: building in slot {index}'s warm folder ({}) with this wire's files; `--here` builds in the wire",
+                        warm::folder(&repo, index).display()
+                    );
+                    let (code, done) = warm::run(&repo, root, name, index, &command, limit)?;
+                    eprint!("{}", warm::describe(&done));
+                    code
+                }
+                _ => slots::run(&repo, &command, limit)?,
+            };
+            if let Some(before) = before {
+                match procs::contamination(&before, &tie.sample()) {
+                    Some(c) => eprintln!("crosstalk: {}", c.describe()),
+                    None => eprintln!("crosstalk: the load from other processes could not be measured"),
+                }
+            }
+            {
+                let mut job = slots::Job::new(&who, &command.join(" "));
+                job.exclusive = exclusive;
+                slots::remember(&repo, &job, began.elapsed().as_secs(), code);
+            }
+            // Still holding the slot: trim what this build left behind and,
+            // if the volume is short, give back room. Builds stay as fast.
+            let index = held.iter().map(|s| s.index).min();
+            let (mut freed, room) = housekeep::after_build(&repo, index);
+            if let Some(room) = &room {
+                eprintln!("crosstalk: {}", room.describe());
+            }
+            if !warm {
+                if let Some((root, _)) = &wire_here {
+                    let mine = housekeep::trim_target(&root.join("target"), None);
+                    freed.sessions += mine.sessions;
+                    freed.programs += mine.programs;
+                    freed.bytes += mine.bytes;
+                }
+            }
+            if !freed.is_empty() && std::env::var_os("XT_TRACE").is_some() {
+                eprintln!("crosstalk: build data: {}", freed.describe());
+            }
+            drop(held);
+            tie.finished();
+            return Ok(code);
+        }
+        Cmd::Lock { name, command } => {
+            let repo = Repo::open(&cwd)?;
+            // If this process is killed, the command must not carry on
+            // without the lock.
+            let tie = procs::Tie::new();
+            let who = here(&repo, &cwd).map(|(_, n)| n).unwrap_or_else(|_| "main".into());
+            let _lock = slots::acquire_named(&repo, &name, &who, &command.join(" "))?;
+            let code = slots::run(&repo, &command, None)?;
+            tie.finished();
+            return Ok(code);
+        }
+        Cmd::Web { open } => {
+            let repo = Repo::open(&cwd)?;
+            let page = web::write(&repo)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "page": page }))?);
+            } else {
+                println!("{}", page.display());
+            }
+            if open {
+                web::open(&page)?;
+            }
+        }
+        Cmd::Note { cmd } => {
+            let repo = Repo::open(&cwd)?;
+            match cmd {
+                NoteCmd::Add { topic, text } => {
+                    notes::add(&repo, &topic, &text, &author_here(&repo))?;
+                    println!("Saved to note `{topic}`.");
+                }
+                NoteCmd::List => {
+                    for n in notes::list(&repo)? {
+                        println!("{:<28} {:>3} entries   {}", n.topic, n.entries, n.last_line);
+                    }
+                }
+                NoteCmd::Show { topic } => println!("{}", notes::show(&repo, &topic)?),
+                NoteCmd::Search { query } => {
+                    for (topic, line) in notes::search(&repo, &query)? {
+                        println!("{topic}: {line}");
+                    }
+                }
+            }
+        }
+        Cmd::Checkpoint { restore, all } => {
+            let repo = Repo::open(&cwd)?;
+            if all {
+                for rec in repo.records() {
+                    if rec.path.is_dir() {
+                        match checkpoint::save(&repo, &rec.path, &rec.name)? {
+                            Some(c) => println!("{}: saved as {}", rec.name, &c[..10]),
+                            None => println!("{}: nothing uncommitted", rec.name),
+                        }
+                    }
+                }
+                return Ok(0);
+            }
+            let (root, name) = here(&repo, &cwd)?;
+            if restore {
+                let c = checkpoint::restore(&repo, &root, &name)?;
+                println!("Restored the files of checkpoint {}", &c[..10]);
+            } else {
+                match checkpoint::save(&repo, &root, &name)? {
+                    Some(c) => println!("Saved as {} on {}", &c[..10], checkpoint::ref_for(&name)),
+                    None => println!("Nothing uncommitted to save."),
+                }
+            }
+        }
+        Cmd::Golden { cmd: GoldenCmd::Save { from } } => {
+            let repo = Repo::open(&cwd)?;
+            let saved = cargo::save(&repo, &from.unwrap_or(cwd), None)?;
+            // Only the newest of each kind is used: older ones only cost room.
+            for old in gc::old_goldens(&repo) {
+                let _ = std::fs::remove_dir_all(old);
+            }
+            println!(
+                "Saved build output {}: {} files, {} ({} sharing blocks) in {} ms",
+                saved.key,
+                saved.stats.files,
+                human(saved.stats.bytes),
+                human(saved.stats.shared_bytes),
+                saved.ms
+            );
+            println!("New wires start from it. The gate lane keeps the output its own checks built.");
+        }
+        Cmd::Agents { cmd } => match cmd {
+            AgentsCmd::Install { shared, mcp, antigravity, instructions } => {
+                let repo = Repo::open(&cwd)?;
+                for file in setup::install_agents(&repo, shared, mcp, antigravity, instructions)? {
+                    println!("wrote {file}");
+                }
+                println!("Agents are connected. Start Claude Code with `claude -w` to work in a wire.");
+            }
+            AgentsCmd::Print => println!("{}", hook::settings_snippet()?),
+            AgentsCmd::Instructions => print!("{}", hook::agents_md()),
+        },
+        Cmd::Adopt { path } => {
+            let repo = Repo::open(&cwd)?;
+            let rec = wire::adopt(&repo, &path.unwrap_or(cwd))?;
+            println!("Registered {} ({})", rec.name, rec.path.display());
+            if let Some(tool) = wire::tool_owning(&repo, &rec.path) {
+                println!(
+                    "Warning: this folder is in {tool}'s own worktree folder, and {tool} may delete it, as Claude Code does when \
+                     its session is archived. Commit and plug its work before then, or move it onto the wires' volume as a \
+                     wire of its own with `xt wire migrate {}`.",
+                    rec.name
+                );
+            }
+            let sharing = fsclone::Cloner::for_paths(&repo.cfg.xt_dir, &rec.path).share;
+            if !sharing && repo.tier() == Tier::Shared {
+                println!(
+                    "It is a full copy on a volume without block sharing. `xt wire migrate {}` moves it onto the wires' volume, \
+                     where it shares space with the others.",
+                    rec.name
+                );
+            }
+        }
+        Cmd::Du { wire } => du(&Repo::open(&cwd)?, wire.as_deref(), cli.json)?,
+        Cmd::Mcp { repo } => mcp::serve(repo.as_deref())?,
+        Cmd::Hook { cmd } => match cmd {
+            HookCmd::WorktreeCreate => hook::worktree_create()?,
+            HookCmd::WorktreeRemove => hook::worktree_remove()?,
+            HookCmd::SessionStart => hook::session_start()?,
+            HookCmd::PreToolUse => hook::pre_tool_use()?,
+            HookCmd::PostToolUse => hook::post_tool_use()?,
+        },
+        Cmd::Measure { paths } => {
+            use rayon::prelude::*;
+            let rows: Vec<(PathBuf, u64, u64)> = paths
+                .into_par_iter()
+                .map(|p| {
+                    let (files, bytes) = fsclone::measure(&p);
+                    (p, files, bytes)
+                })
+                .collect();
+            for (p, files, bytes) in rows {
+                println!("{bytes}\t{files}\t{}", p.display());
+            }
+        }
+        Cmd::CloneTree { src, dst } => {
+            let started = std::time::Instant::now();
+            let cloner = fsclone::Cloner::for_paths(&src, &dst);
+            let s = fsclone::clone_tree(&src, &dst, &cloner, &|_, _| true)?;
+            println!(
+                "{} files, {} shared, {} in {} ms (share={}, min_share={})",
+                s.files,
+                s.shared_files,
+                human(s.bytes),
+                started.elapsed().as_millis(),
+                cloner.share,
+                cloner.min_share
+            );
+        }
+    }
+    Ok(0)
+}
+
+fn tier_line(repo: &Repo) -> &'static str {
+    match repo.tier() {
+        Tier::Shared => "Storage: SHARED. Wires share blocks with their base.",
+        Tier::Plain => "Storage: PLAIN. Every wire is a full copy; `xt doctor` explains why.",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn init(
+    cwd: &Path,
+    wires_root: Option<PathBuf>,
+    xt_dir: Option<PathBuf>,
+    link: Vec<String>,
+    link_all: bool,
+    link_auto: bool,
+    hardlink: bool,
+    real: Vec<String>,
+    check: Vec<checks::Check>,
+    own: Vec<String>,
+    keep: Vec<String>,
+    build_slots: Option<usize>,
+    trunk_branch: String,
+    default_cache: bool,
+) -> Result<()> {
+    let mut repo = Repo::discover(cwd)?;
+    repo.cfg.trunk_branch = trunk_branch;
+    if let Some(w) = wires_root {
+        repo.cfg.wires_root = if w.is_absolute() { w } else { cwd.join(w) };
+    }
+    if let Some(x) = xt_dir {
+        repo.cfg.xt_dir = if x.is_absolute() { x } else { cwd.join(x) };
+    }
+    // A repository first set up on a volume keeps its caches there too.
+    if default_cache && repo.cfg.cache_dir.is_none() && repo.cfg.volume_file.is_some() {
+        repo.cfg.cache_dir = Some(cache::default_dir(&repo.cfg.xt_dir));
+    }
+    if [link_all, link_auto, !link.is_empty()].iter().filter(|b| **b).count() > 1 {
+        bail!("choose one of --link, --link-all and --link-auto");
+    }
+    if link_all {
+        repo.cfg.linked = vec!["*".to_string()];
+    } else if link_auto {
+        let choices = setup::choose_links(&repo)?;
+        println!("{:<22} {:>7}  {:>8}  decision", "folder", "files", "touched");
+        for c in &choices {
+            println!(
+                "{:<22} {:>7}  {:>7.1}%  {}",
+                c.folder,
+                c.files,
+                c.touched,
+                match c.kind {
+                    setup::Kind::FolderLink => "folder link",
+                    setup::Kind::HardLinks => "hard links",
+                    setup::Kind::Real => "real",
+                }
+            );
+        }
+        let pick = |k: setup::Kind| -> Vec<String> {
+            choices.iter().filter(|c| c.kind == k).map(|c| c.folder.clone()).collect()
+        };
+        repo.cfg.linked = pick(setup::Kind::FolderLink);
+        repo.cfg.real = pick(setup::Kind::Real);
+        repo.cfg.hard = true;
+    } else if !link.is_empty() {
+        repo.cfg.linked = link;
+    }
+    if hardlink {
+        repo.cfg.hard = true;
+    }
+    if !real.is_empty() {
+        repo.cfg.real = real;
+    }
+    if !check.is_empty() {
+        repo.cfg.checks = check;
+    }
+    let tidy = |paths: &[String]| -> Vec<String> {
+        paths.iter().map(|p| p.trim().replace('\\', "/").trim_matches('/').to_string()).collect()
+    };
+    if own.iter().any(|p| p == "none") {
+        repo.cfg.owned = Vec::new();
+    } else if !own.is_empty() {
+        repo.cfg.owned = tidy(&own);
+    }
+    if keep.iter().any(|p| p == "none") {
+        repo.cfg.keep = Vec::new();
+    } else if !keep.is_empty() {
+        repo.cfg.keep = tidy(&keep);
+    }
+    if let Some(n) = build_slots {
+        repo.cfg.build_slots = n;
+    }
+    std::fs::create_dir_all(&repo.cfg.xt_dir)
+        .with_context(|| format!("creating {}", repo.cfg.xt_dir.display()))?;
+    repo.save_config()?;
+    repo.initialised = true;
+
+    // Keep wires out of `git status` in the main folder, without touching tracked files.
+    if let Ok(rel) = repo.cfg.wires_root.strip_prefix(&repo.main) {
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        let probe = format!("{rel}/x");
+        if !git::git_ok(&repo.main, ["check-ignore", "-q", "--", &probe]) {
+            let exclude = repo.common.join("info").join("exclude");
+            std::fs::create_dir_all(exclude.parent().unwrap())?;
+            let mut text = std::fs::read_to_string(&exclude).unwrap_or_default();
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(&format!("/{rel}/\n"));
+            std::fs::write(&exclude, text)?;
+            println!("Added /{rel}/ to .git/info/exclude");
+        }
+    }
+    println!("Crosstalk is set up in {}", repo.main.display());
+    println!("  wires        {}", repo.cfg.wires_root.display());
+    println!("  crosstalk    {}", repo.cfg.xt_dir.display());
+    match &repo.cfg.cache_dir {
+        Some(d) => println!("  caches       {} (package caches and temporary files)", d.display()),
+        None => println!("  caches       where the machine keeps them"),
+    }
+    if !repo.cfg.linked.is_empty() {
+        println!("  folder links {}", repo.cfg.linked.join(", "));
+    }
+    if repo.cfg.hard {
+        println!("  hard links   everything else, except: {}", if repo.cfg.real.is_empty() { "nothing".into() } else { repo.cfg.real.join(", ") });
+    }
+    if !repo.cfg.owned.is_empty() {
+        println!("  owned        {} (real in every new wire and in the gate lane)", repo.cfg.owned.join(", "));
+    }
+    if !repo.cfg.keep.is_empty() {
+        println!("  kept         {} (moved out of a wire before it is removed)", repo.cfg.keep.join(", "));
+    }
+    if repo.cfg.checks.is_empty() {
+        println!("  checks       none: a plug lands when it merges cleanly, and proves nothing more.");
+        println!("               Add some with --check \"<command>\".");
+    } else {
+        let all: Vec<String> = repo.cfg.checks.iter().map(checks::Check::describe).collect();
+        println!("  checks       {}", all.join(" ; "));
+    }
+    if !repo.cfg.trunk_checks.is_empty() {
+        let all: Vec<String> = repo.cfg.trunk_checks.iter().map(checks::Check::describe).collect();
+        let when = match repo.cfg.trunk_check_every {
+            0 => "when `xt check` is run".to_string(),
+            n => format!("after every {n} landing(s), and when `xt check` is run"),
+        };
+        println!("  trunk checks {} ({when})", all.join(" ; "));
+    }
+    match repo.cfg.drop_after_plug {
+        true => println!("  after a plug the wire is removed, or as soon as nothing uses it (`--drop-after-plug off` keeps it)"),
+        false => println!("  after a plug the wire is kept (`--drop-after-plug on` removes it)"),
+    }
+    if repo.rust_cache_on() {
+        println!("  rust cache   on: wires share what they compile, through {}", rustcache::folder(&repo).display());
+    }
+    if repo.warm_builds_on() {
+        println!("  warm builds  on: `xt build -- cargo ...` from a wire builds in its slot's own folder, which stays warm");
+    }
+    match (repo.cfg.sccache && !repo.rust_cache_on(), repo.cfg.cargo_incremental) {
+        (true, _) => println!(
+            "  builds       through sccache when it is installed{}, without incremental state",
+            if slots::on_path("sccache").is_some() { "" } else { " (it is not on PATH now)" }
+        ),
+        (false, Some(false)) => println!("  builds       without incremental state (CARGO_INCREMENTAL=0)"),
+        (false, Some(true)) => println!("  builds       with incremental state (CARGO_INCREMENTAL=1)"),
+        (false, None) => {}
+    }
+    for note in setup::written_in_links(&repo) {
+        println!("  note         {note}");
+    }
+    println!("  build slots  {}", repo.build_slots());
+    match repo.cfg.trunk_branch.as_str() {
+        "" => println!("  trunk branch not recorded: the main folder is not on a branch. Set it with --trunk-branch"),
+        b => println!("  trunk branch {b}: plugs land on it, whatever the main folder has checked out"),
+    }
+    println!("{}", tier_line(&repo));
+    Ok(())
+}
+
+fn status(repo: &Repo, cwd: &Path, json: bool, all: bool) -> Result<()> {
+    let report = status::gather(repo, cwd)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", status::render(&report, all));
+        print!("{}", slots::describe(repo));
+        print!("{}", slots::describe_locks(repo));
+    }
+    Ok(())
+}
+
+fn du(repo: &Repo, only: Option<&str>, json: bool) -> Result<()> {
+    let mut rows = wire::usage(repo, only)?;
+    rows.sort_by(|a, b| b.owned.cmp(&a.owned).then(b.bytes.cmp(&a.bytes)));
+    // Crosstalk's own folders, when every wire is measured.
+    let xt = &repo.cfg.xt_dir;
+    let own: Vec<(&str, std::path::PathBuf)> = match only {
+        Some(_) => Vec::new(),
+        None => vec![
+            ("saved build output", xt.join("gold")),
+            ("Rust compile cache", rustcache::folder(repo)),
+            ("warm build folders", xt.join("slots")),
+            ("bases", xt.join("base")),
+            ("kept files", xt.join("kept")),
+            ("trunk-check folder", trunkcheck::folder(repo)),
+            ("gate lane", xt.join("gate")),
+        ],
+    };
+    use rayon::prelude::*;
+    let others: Vec<(&str, fsclone::Footprint)> =
+        own.into_par_iter().filter(|(_, p)| p.exists()).map(|(what, p)| (what, fsclone::footprint(&p))).collect();
+    status::save_measured(
+        repo,
+        &rows.iter().filter(|r| r.kind != "unregistered").map(|r| (r.name.clone(), r.owned)).collect::<Vec<_>>(),
+        &others.iter().map(|(what, f)| (what.to_string(), f.owned)).collect::<Vec<_>>(),
+    );
+    let space = volume::space(repo);
+    if json {
+        let folders: Vec<serde_json::Value> = others
+            .iter()
+            .map(|(what, f)| serde_json::json!({ "what": what, "files": f.files, "bytes": f.logical, "owned": f.owned }))
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({ "wires": rows, "crosstalk": folders, "volume": space }))?
+        );
+        return Ok(());
+    }
+    let measured = rows.iter().any(|r| r.measured) || others.iter().any(|(_, f)| f.measured);
+    println!("{:>10}  {:>10}  {:>8}", "owns", "file sizes", "files");
+    for r in &rows {
+        println!("{:>10}  {:>10}  {:>8}  {:<13} {}", human(r.owned), human(r.bytes), r.files, r.kind, r.name);
+    }
+    let (owned, logical): (u64, u64) = rows.iter().fold((0, 0), |(o, l), r| (o + r.owned, l + r.bytes));
+    println!("{:>10}  {:>10}            in {} wire(s); linked folders not counted", human(owned), human(logical), rows.len());
+    for (what, f) in &others {
+        println!("{:>10}  {:>10}  {:>8}  {what}", human(f.owned), human(f.logical), f.files);
+    }
+    match (repo.tier(), measured) {
+        (Tier::Plain, _) => println!("Storage is PLAIN: each wire occupies what it holds."),
+        (Tier::Shared, true) => println!(
+            "`owns` is what no other wire, base or saved build shares: about what removing it frees. Hard links to a base count nothing."
+        ),
+        (Tier::Shared, false) => {
+            println!("This volume does not say which blocks are shared, so `owns` counts every file a wire holds itself.")
+        }
+    }
+    if let Some(s) = &space {
+        println!("Volume {}: {} free of {}.", s.root.display(), human(s.free), human(s.total));
+        for line in volume::advice(s) {
+            println!("  {line}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::error::ErrorKind;
+
+    /// Split a command line on spaces, keeping "quoted words" together.
+    fn words(line: &str) -> Vec<String> {
+        let (mut out, mut word, mut quoted) = (Vec::new(), String::new(), false);
+        for c in line.chars() {
+            match c {
+                '"' => quoted = !quoted,
+                ' ' if !quoted => {
+                    if !word.is_empty() {
+                        out.push(std::mem::take(&mut word));
+                    }
+                }
+                _ => word.push(c),
+            }
+        }
+        if !word.is_empty() {
+            out.push(word);
+        }
+        out
+    }
+
+    /// Every `xt ...` command an agent is told about must be one that exists,
+    /// with the options it is shown with.
+    #[test]
+    fn every_command_in_the_agent_instructions_exists() {
+        let told = format!("{}\n{}", hook::agents_md(), mcp::INSTRUCTIONS);
+        let mut checked = 0;
+        for snippet in told.split('`').skip(1).step_by(2) {
+            let snippet = snippet.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !snippet.starts_with("xt ") {
+                continue;
+            }
+            match Cli::try_parse_from(words(&snippet)) {
+                Ok(_) => {}
+                // Named without its arguments, such as `xt volume` or `xt search`.
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::MissingSubcommand
+                            | ErrorKind::MissingRequiredArgument
+                            | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+                    ) => {}
+                Err(e) => panic!("the instructions name `{snippet}`, which xt does not accept: {e}"),
+            }
+            checked += 1;
+        }
+        assert!(checked >= 25, "only {checked} commands were found in the instructions");
+    }
+}

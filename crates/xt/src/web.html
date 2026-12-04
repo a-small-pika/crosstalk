@@ -1,0 +1,410 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Crosstalk</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #161615; --col: #1b1b1a; --panel: #232321; --ink: #e8e7e2; --muted: #9a9993; --line: #34342f;
+    --accent: #7aa7f0; --accent-soft: #24304a;
+    --todo: #9a9993; --doing: #7aa7f0; --blocked: #ec7a5f; --landed: #c9a24a; --done: #5fc287;
+    --code: #2c2c29;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--ink);
+    font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { position: sticky; top: 0; z-index: 2; background: var(--bg); border-bottom: 1px solid var(--line);
+    display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; padding: 10px 16px; }
+  header h1 { font-size: 16px; margin: 0; font-weight: 600; cursor: default; }
+  nav { display: flex; gap: 4px; }
+  nav a { padding: 4px 12px; border-radius: 6px; color: var(--muted); text-decoration: none; font-weight: 500; }
+  nav a .n { font-weight: 400; margin-left: 4px; opacity: .8; }
+  nav a.on { background: var(--accent-soft); color: var(--accent); }
+  #filter { margin-left: auto; min-width: 0; width: 220px; padding: 5px 10px; border: 1px solid var(--line);
+    border-radius: 6px; background: var(--panel); color: var(--ink); font: inherit; }
+  main { padding: 16px; max-width: 1400px; margin: 0 auto; }
+  .empty { color: var(--muted); padding: 32px 0; text-align: center; }
+  .mono { font-family: ui-monospace, Consolas, monospace; }
+
+  /* Tasks */
+  .board { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; align-items: start; }
+  .col { background: var(--col); border: 1px solid var(--line); border-radius: 10px; padding: 10px; }
+  .col h2 { font-size: 13px; margin: 0 2px 10px; font-weight: 600; color: var(--muted);
+    display: flex; gap: 6px; align-items: center; }
+  .col h2 .dot { width: 8px; height: 8px; border-radius: 50%; }
+  .col h2 .n { font-weight: 400; margin-left: auto; }
+  .col .none { color: var(--muted); font-size: 13px; padding: 2px 2px 4px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px;
+    margin-top: 8px; cursor: pointer; }
+  .col h2 + .card { margin-top: 0; }
+  .card:hover { border-color: #4a4a44; }
+  .card.done { opacity: .65; }
+  .card.open { border-color: var(--accent); }
+  .card .title { font-weight: 500; overflow-wrap: anywhere; }
+  .card .id { color: var(--muted); font-size: 12px; margin-right: 6px; }
+  .meta { display: flex; gap: 8px; align-items: center; margin-top: 8px; font-size: 12px; color: var(--muted); }
+  .meta .date { margin-left: auto; white-space: nowrap; }
+  .owner { background: var(--code); color: var(--ink); border-radius: 4px; padding: 0 6px; font-size: 12px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  .progress { display: flex; gap: 8px; align-items: center; margin-top: 8px; font-size: 12px; color: var(--muted); }
+  .bar { flex: 1; height: 4px; background: var(--line); border-radius: 2px; overflow: hidden; }
+  .bar span { display: block; height: 100%; }
+
+  /* Task details */
+  .shade { position: fixed; inset: 0; background: rgba(0, 0, 0, .5); z-index: 3; }
+  .drawer { position: fixed; top: 0; right: 0; bottom: 0; width: min(560px, 100vw); z-index: 4; overflow: auto;
+    background: var(--col); border-left: 1px solid var(--line); padding: 20px 24px 32px; }
+  .drawer .close { position: absolute; top: 12px; right: 12px; width: 32px; height: 32px; border: 0; border-radius: 6px;
+    background: none; color: var(--muted); font-size: 22px; line-height: 1; cursor: pointer; }
+  .drawer .close:hover { background: var(--panel); color: var(--ink); }
+  .drawer .id { color: var(--muted); font-size: 13px; }
+  .drawer h2 { font-size: 19px; line-height: 1.35; margin: 2px 32px 14px 0; overflow-wrap: anywhere; }
+  .facts { display: grid; grid-template-columns: max-content 1fr; gap: 6px 16px; font-size: 13px; margin: 0 0 8px; }
+  .facts dt { color: var(--muted); }
+  .facts dd { margin: 0; display: flex; gap: 8px; align-items: center; min-width: 0; }
+  .facts .bar { max-width: 200px; }
+  .log h3 { font-size: 12px; font-weight: 600; color: var(--muted); margin: 22px 0 6px; text-transform: uppercase;
+    letter-spacing: .05em; }
+  .entry { padding: 8px 0 8px 14px; border-left: 2px solid var(--line); }
+  .entry .who { font-size: 12px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .entry .text { margin-top: 2px; font-size: 14px; overflow-wrap: anywhere; }
+  .pill { font-size: 11px; border-radius: 999px; padding: 0 8px; background: var(--code); color: var(--ink); }
+
+  /* Notes */
+  .notes { display: grid; grid-template-columns: 260px minmax(0, 1fr); gap: 16px; align-items: start; }
+  .topics { position: sticky; top: 64px; background: var(--col); border: 1px solid var(--line); border-radius: 10px;
+    max-height: calc(100vh - 88px); overflow: auto; }
+  .topics a { display: block; padding: 8px 12px; border-bottom: 1px solid var(--line); color: inherit; text-decoration: none; }
+  .topics a:last-child { border-bottom: 0; }
+  .topics a.on { background: var(--accent-soft); }
+  .topics .t { font-weight: 500; overflow-wrap: anywhere; }
+  .topics .s { font-size: 12px; color: var(--muted); }
+  article { background: var(--col); border: 1px solid var(--line); border-radius: 10px; padding: 8px 24px 20px;
+    overflow-wrap: anywhere; }
+  article h2 { font-size: 22px; margin: 12px 0 8px; }
+  article h3 { font-size: 13px; color: var(--muted); font-weight: 500; margin: 20px 0 4px; padding-top: 12px;
+    border-top: 1px solid var(--line); }
+  article h4, article h5 { font-size: 15px; margin: 14px 0 4px; }
+  article p { margin: 6px 0; }
+  article ul, article ol { margin: 6px 0; padding-left: 22px; }
+  code { background: var(--code); border-radius: 4px; padding: 1px 4px; font: 13px ui-monospace, Consolas, monospace; }
+  pre { background: var(--code); border-radius: 6px; padding: 10px 12px; overflow: auto; }
+  pre code { padding: 0; background: none; }
+  a { color: var(--accent); }
+
+  /* Authors */
+  .by { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+  .card .by { margin-top: 6px; }
+  article p.by { margin: -2px 0 8px; }
+
+  /* Wires */
+  .wires { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 12px; align-items: start; }
+  .wire { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+  .wire .name { font-weight: 600; overflow-wrap: anywhere; }
+  .wire .about { margin-top: 6px; overflow-wrap: anywhere; }
+  .wire .about.missing { color: var(--muted); font-style: italic; }
+  .wire .meta { flex-wrap: wrap; }
+  h2.section { font-size: 13px; color: var(--muted); font-weight: 600; margin: 24px 2px 10px; text-transform: uppercase;
+    letter-spacing: .05em; }
+  .landing { border-left: 2px solid var(--line); padding: 6px 0 6px 12px; margin: 0 0 6px; }
+  .landing .what { overflow-wrap: anywhere; }
+
+  @media (max-width: 1150px) { .board { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+  @media (max-width: 900px) { .board { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 640px) {
+    .board, .notes { grid-template-columns: minmax(0, 1fr); }
+    .topics { position: static; max-height: 240px; }
+    #filter { width: 100%; margin-left: 0; }
+    article { padding: 4px 14px 14px; }
+    .drawer { padding: 16px; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1 id="repo"></h1>
+  <nav><a href="#tasks" id="tab-tasks"></a><a href="#wires" id="tab-wires"></a><a href="#notes" id="tab-notes"></a></nav>
+  <input id="filter" type="search" placeholder="Filter" aria-label="Filter tasks, wires and notes">
+</header>
+<main id="main"></main>
+<div id="details"></div>
+<script id="xt-data" type="application/json">__XT_DATA__</script>
+<script>
+"use strict";
+const DATA = JSON.parse(document.getElementById("xt-data").textContent);
+const STATES = ["todo", "doing", "blocked", "landed", "done"];
+const LABELS = { todo: "To do", doing: "In progress", blocked: "Blocked", landed: "Landed, to confirm", done: "Done" };
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const colorOf = (s) => STATES.includes(s) ? "var(--" + s + ")" : "var(--muted)";
+
+// `2026-11-29` as `Nov 29`, with the year only when it is not this year.
+function day(ymd) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(ymd || "");
+  if (!m) return ymd || "";
+  const d = new Date(+m[1], +m[2] - 1, +m[3]);
+  const opts = { month: "short", day: "numeric" };
+  if (d.getFullYear() !== new Date().getFullYear()) opts.year = "numeric";
+  return d.toLocaleDateString([], opts);
+}
+
+// Inline Markdown on raw text: code spans, bold, and http(s) links.
+function inline(raw) {
+  return raw.split(/(`[^`]+`)/).map((part, i) => {
+    if (i % 2) return "<code>" + esc(part.slice(1, -1)) + "</code>";
+    return esc(part)
+      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+      .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+  }).join("");
+}
+
+// The Markdown that notes use: headings, paragraphs, lists, code blocks.
+// Entry headings, `## 2026-11-29 14:02 UTC by fix-atlas`, read as
+// `Nov 29, 14:02 · fix-atlas`; the line under one, `*model ... · session ...*`,
+// says which model and conversation wrote it.
+function md(text) {
+  const out = []; let para = [], list = null, code = null;
+  const flushP = () => { if (para.length) { out.push("<p>" + inline(para.join(" ")) + "</p>"); para = []; } };
+  const flushL = () => {
+    if (list) { out.push("<" + list.tag + ">" + list.items.map((x) => "<li>" + inline(x) + "</li>").join("") + "</" + list.tag + ">"); list = null; }
+  };
+  const item = (tag, s) => { flushP(); if (!list || list.tag !== tag) { flushL(); list = { tag, items: [] }; } list.items.push(s); };
+  for (const line of text.split("\n")) {
+    if (code) {
+      if (/^\s*```/.test(line)) { out.push("<pre><code>" + esc(code.join("\n")) + "</code></pre>"); code = null; }
+      else code.push(line);
+      continue;
+    }
+    let m;
+    if (/^\s*```/.test(line)) { flushP(); flushL(); code = []; }
+    else if ((m = line.match(/^## (\d{4}-\d{2}-\d{2})((?: \d{2}:\d{2} UTC)?) by (.+)$/))) { flushP(); flushL(); out.push("<h3>" + esc(when(0, m[1] + m[2])) + " · " + esc(m[3]) + "</h3>"); }
+    else if ((m = line.match(/^\*(model .+)\*$/))) { flushP(); flushL(); out.push('<p class="by">' + esc(m[1]) + "</p>"); }
+    else if ((m = line.match(/^(#{1,4})\s+(.*)$/))) { flushP(); flushL(); const n = m[1].length + 1; out.push("<h" + n + ">" + inline(m[2]) + "</h" + n + ">"); }
+    else if ((m = line.match(/^\s*[-*]\s+(.*)$/))) item("ul", m[1]);
+    else if ((m = line.match(/^\s*\d+[.)]\s+(.*)$/))) item("ol", m[1]);
+    else if (!line.trim()) { flushP(); flushL(); }
+    else if (list && /^\s{2,}\S/.test(line)) list.items[list.items.length - 1] += " " + line.trim();
+    else { flushL(); para.push(line.trim()); }
+  }
+  if (code) out.push("<pre><code>" + esc(code.join("\n")) + "</code></pre>");
+  flushP(); flushL();
+  return out.join("");
+}
+
+// A Unix time as local `Nov 30, 14:02`; the stored text when there is none.
+function when(unix, text) {
+  if (!unix) {
+    const m = /^(\d{4}-\d{2}-\d{2})(?:\s+(\d{2}):(\d{2})\s*UTC)?/.exec(text || "");
+    if (!m) return text || "";
+    if (!m[2]) return day(m[1]);
+    unix = Date.UTC(+m[1].slice(0, 4), +m[1].slice(5, 7) - 1, +m[1].slice(8, 10), +m[2], +m[3]) / 1000;
+  }
+  const d = new Date(unix * 1000);
+  const opts = { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" };
+  if (d.getFullYear() !== new Date().getFullYear()) opts.year = "numeric";
+  return d.toLocaleString([], opts);
+}
+
+// Who wrote something, in a line: `fix-login · model ... · session ...`.
+function byLine(a) {
+  if (!a) return "";
+  let s = a.wire + " · model " + a.model + " · session " + a.session;
+  if (a.transcript) s += " · transcript " + a.transcript;
+  return s;
+}
+
+function ago(unix) {
+  const s = Math.max(0, Date.now() / 1000 - unix);
+  if (s < 90) return "just now";
+  if (s < 5400) return Math.round(s / 60) + " min ago";
+  if (s < 129600) return Math.round(s / 3600) + " h ago";
+  return Math.round(s / 86400) + " days ago";
+}
+
+function route() {
+  const [view, arg] = decodeURIComponent(location.hash.slice(1)).split("/");
+  return { view: ["notes", "wires"].includes(view) ? view : "tasks", arg: arg || "" };
+}
+
+function matches(q, ...fields) {
+  return !q || fields.some((f) => String(f).toLowerCase().includes(q));
+}
+
+function noMatch(q) {
+  return '<p class="empty">Nothing matches “' + esc(q) + "”.</p>";
+}
+
+// A log line is `YYYY-MM-DD HH:MM UTC wire [model ... · session ...]: part;
+// part; note`, or, before 0.4, `YYYY-MM-DD wire: ...`. The leading parts that
+// record a change (status, progress, owner) become pills; the rest is the note.
+function parseLog(line) {
+  const m = /^(\d{4}-\d{2}-\d{2})(?:\s+(\d{2}:\d{2})\s+UTC)?\s+([^:\[\]]+?)(?:\s+\[([^\]]*)\])?:\s*(.*)$/.exec(line);
+  if (!m) return { date: "", time: "", who: "", by: "", pills: [], text: line };
+  const parts = m[5].split("; ");
+  const pills = [];
+  while (parts.length) {
+    const p = parts[0].trim();
+    if (STATES.includes(p)) pills.push({ text: LABELS[p], color: colorOf(p) });
+    else if (/^\d{1,3}%$/.test(p) || p === "created" || p === "unassigned") pills.push({ text: p });
+    else if (/^owner \S+$/.test(p)) pills.push({ text: p.replace(/^owner /, "→ ") });
+    else break;
+    parts.shift();
+  }
+  return { date: m[1], time: m[2] ? when(0, m[1] + " " + m[2] + " UTC") : "", who: m[3].trim(), by: m[4] || "", pills, text: parts.join("; ") };
+}
+
+function progressBar(t, withLabel) {
+  if (t.status === "done" || t.progress <= 0) return "";
+  return '<div class="progress"><div class="bar"><span style="width:' + Math.min(100, t.progress) + "%;background:" +
+    colorOf(t.status) + '"></span></div>' + (withLabel ? "<span>" + t.progress + "%</span>" : "") + "</div>";
+}
+
+function card(t, open) {
+  const made = t.author ? '<div class="by">by ' + esc(t.author.wire) + " · " + esc(t.author.model) + "</div>" : "";
+  return '<div class="card' + (t.status === "done" ? " done" : "") + (t.id === open ? " open" : "") + '" data-id="' + esc(t.id) + '">' +
+    '<div class="title"><span class="id mono">' + esc(t.id) + "</span>" + esc(t.title) + "</div>" +
+    '<div class="meta">' + (t.owner ? '<span class="owner mono">' + esc(t.owner) + "</span>" : "") +
+    '<span class="date" title="Updated">' + esc(when(t.updated_unix, t.updated)) + "</span></div>" +
+    made + progressBar(t, true) + "</div>";
+}
+
+// When a task last changed, for ordering; tasks from before 0.4 have the day only.
+const changed = (t) => t.updated_unix || Date.parse((t.updated || "").slice(0, 10)) / 1000 || 0;
+const number = (t) => +String(t.id).replace(/\D/g, "") || 0;
+// Each column in the order that helps: finished work newest first, work in
+// progress furthest along first, work to do in the order it was filed.
+const ORDER = {
+  done: (a, b) => changed(b) - changed(a),
+  landed: (a, b) => changed(b) - changed(a),
+  blocked: (a, b) => changed(b) - changed(a),
+  doing: (a, b) => b.progress - a.progress || changed(b) - changed(a),
+  todo: (a, b) => number(a) - number(b),
+};
+
+function renderTasks(q, open) {
+  if (!DATA.tasks.length) return '<p class="empty">No tasks yet.</p>';
+  const shown = DATA.tasks.filter((t) => matches(q, t.id, t.title, t.owner, t.status, byLine(t.author), t.log.join("\n")));
+  if (!shown.length) return noMatch(q);
+  const cols = STATES.slice();
+  for (const t of shown) if (!cols.includes(t.status)) cols.push(t.status);
+  return '<div class="board">' + cols.map((s) => {
+    const list = shown.filter((t) => t.status === s).sort(ORDER[s] || ((a, b) => changed(b) - changed(a)));
+    return '<section class="col"><h2><span class="dot" style="background:' + colorOf(s) + '"></span>' +
+      esc(LABELS[s] || s) + '<span class="n">' + list.length + "</span></h2>" +
+      (list.length ? list.map((t) => card(t, open)).join("") : '<div class="none">None</div>') + "</section>";
+  }).join("") + "</div>";
+}
+
+// One task in full: its facts, then its log grouped by day, newest first.
+function renderDetails(t) {
+  const days = [];
+  for (const e of t.log.map(parseLog).reverse()) {
+    if (!days.length || days[days.length - 1].date !== e.date) days.push({ date: e.date, entries: [] });
+    days[days.length - 1].entries.push(e);
+  }
+  const progress = t.status !== "done" && t.progress > 0
+    ? '<div class="bar"><span style="width:' + Math.min(100, t.progress) + "%;background:" + colorOf(t.status) + '"></span></div>' + t.progress + "%"
+    : t.status === "done" ? "Finished" : "Not started";
+  return '<div class="shade" data-close></div><aside class="drawer" role="dialog" aria-label="' + esc(t.title) + '">' +
+    '<button class="close" data-close aria-label="Close">×</button>' +
+    '<div class="id mono">' + esc(t.id) + "</div><h2>" + esc(t.title) + "</h2>" +
+    '<dl class="facts">' +
+    '<dt>Status</dt><dd><span class="pill" style="color:' + colorOf(t.status) + '">' + esc(LABELS[t.status] || t.status) + "</span></dd>" +
+    "<dt>Owner</dt><dd>" + (t.owner ? '<span class="owner mono">' + esc(t.owner) + "</span>" : "Nobody") + "</dd>" +
+    "<dt>Progress</dt><dd>" + progress + "</dd>" +
+    "<dt>Created</dt><dd>" + esc(when(t.created_unix, t.created)) + "</dd>" +
+    "<dt>Updated</dt><dd>" + esc(when(t.updated_unix, t.updated)) + "</dd>" +
+    (t.author ? "<dt>Made by</dt><dd class=\"by\">" + esc(byLine(t.author)) + "</dd>" : "") +
+    '</dl><div class="log">' + days.map((d) =>
+      "<h3>" + esc(d.date ? day(d.date) : "Undated") + "</h3>" + d.entries.map((e) =>
+        '<div class="entry"><div class="who">' + (e.time ? "<span>" + esc(e.time) + "</span>" : "") + '<span class="mono">' + esc(e.who) + "</span>" +
+        e.pills.map((p) => '<span class="pill"' + (p.color ? ' style="color:' + p.color + '"' : "") + ">" + esc(p.text) + "</span>").join("") +
+        "</div>" + (e.by ? '<div class="by">' + esc(e.by) + "</div>" : "") + (e.text ? '<div class="text">' + inline(e.text) + "</div>" : "") + "</div>").join("")
+    ).join("") + "</div></aside>";
+}
+
+// Every wire with what it is for and who made it, then recent landings,
+// which stay here after their wires are removed.
+function renderWires(q) {
+  const shown = DATA.wires.filter((w) => matches(q, w.name, w.description, w.branch, byLine(w.author)))
+    .sort((a, b) => b.created_unix - a.created_unix);
+  const landed = DATA.landings.filter((l) => matches(q, l.wire, l.description, l.commit, byLine(l.author)));
+  if (!DATA.wires.length && !DATA.landings.length) return '<p class="empty">No wires yet.</p>';
+  if (!shown.length && !landed.length) return noMatch(q);
+  const state = (w) => w.queued ? ["landed, goes when nothing uses it", "var(--landed)"]
+    : w.landed_unix ? ["landed " + ago(w.landed_unix), "var(--done)"]
+    : w.adopted ? ["adopted", "var(--muted)"] : ["working", "var(--doing)"];
+  const wires = shown.map((w) => {
+    const [label, color] = state(w);
+    return '<div class="wire"><div class="name mono">' + esc(w.name) + "</div>" +
+      '<div class="about' + (w.described ? "" : " missing") + '">' + inline(w.description) + "</div>" +
+      '<div class="meta"><span class="pill" style="color:' + color + '">' + esc(label) + "</span>" +
+      '<span class="owner mono">' + esc(w.branch) + "</span>" + (w.from ? "<span>from " + esc(w.from) + "</span>" : "") +
+      (w.created_unix ? '<span class="date">made ' + esc(when(w.created_unix)) + "</span>" : "") + "</div>" +
+      (w.author ? '<div class="by">made by ' + esc(byLine(w.author)) + "</div>" : "") + "</div>";
+  }).join("");
+  const history = landed.map((l) =>
+    '<div class="landing"><div class="who meta"><span class="mono">' + esc(l.wire) + "</span><span>" + esc(l.commit) + "</span>" +
+    '<span class="date">' + esc(when(l.when_unix)) + "</span></div>" +
+    (l.description ? '<div class="what">' + inline(l.description) + "</div>" : "") +
+    '<div class="by">' + (l.checks.length ? "checks: " + esc(l.checks.join("; ")) : "no checks ran") +
+    (l.author ? " · plugged by " + esc(byLine(l.author)) : "") + "</div>" +
+    (l.uncovered && l.uncovered.length ? '<div class="by">no check limited to paths covered: ' + esc(l.uncovered.join(", ")) + "</div>" : "") +
+    (l.evidence && l.evidence.length ? '<div class="by">evidence: ' +
+      l.evidence.map((e) => '<a href="' + esc(e[1]) + '">' + esc(e[0]) + "</a>").join(", ") + "</div>" : "") +
+    "</div>").join("");
+  return (shown.length ? '<div class="wires">' + wires + "</div>" : '<p class="empty">No wires now.</p>') +
+    (history ? '<h2 class="section">Landed</h2>' + history : "");
+}
+
+function render() {
+  const { view, arg } = route();
+  const q = $("filter").value.trim().toLowerCase();
+  $("tab-tasks").className = view === "tasks" ? "on" : "";
+  $("tab-wires").className = view === "wires" ? "on" : "";
+  $("tab-notes").className = view === "notes" ? "on" : "";
+  $("main").innerHTML = view === "tasks" ? renderTasks(q, arg) : view === "wires" ? renderWires(q) : renderNotes(q, arg);
+  const task = view === "tasks" && DATA.tasks.find((t) => t.id === arg);
+  $("details").innerHTML = task ? renderDetails(task) : "";
+  document.body.style.overflow = task ? "hidden" : "";
+}
+
+function renderNotes(q, topic) {
+  if (!DATA.notes.length) return '<p class="empty">No notes yet.</p>';
+  const shown = DATA.notes.filter((n) => matches(q, n.topic, n.text));
+  if (!shown.length) return noMatch(q);
+  const current = shown.find((n) => n.topic === topic) || shown[0];
+  return '<div class="notes"><div class="topics">' + shown.map((n) =>
+    '<a href="#notes/' + encodeURIComponent(n.topic) + '"' + (n === current ? ' class="on"' : "") + ">" +
+    '<div class="t">' + esc(n.topic) + '</div><div class="s">' + n.entries + (n.entries === 1 ? " entry" : " entries") +
+    (n.updated ? " · " + esc(day(n.updated)) : "") + "</div></a>").join("") +
+    "</div><article>" + md(current.text) + "</article></div>";
+}
+
+document.title = "Crosstalk - " + DATA.repo;
+$("repo").textContent = "Crosstalk - " + DATA.repo;
+$("repo").title = "Updated " + ago(DATA.generated) + " (" +
+  new Date(DATA.generated * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) + ")";
+const openTasks = DATA.tasks.filter((t) => t.status !== "done").length;
+$("tab-tasks").innerHTML = 'Tasks<span class="n">' + openTasks + "</span>";
+$("tab-wires").innerHTML = 'Wires<span class="n">' + DATA.wires.length + "</span>";
+$("tab-notes").innerHTML = 'Notes<span class="n">' + DATA.notes.length + "</span>";
+$("main").addEventListener("click", (e) => {
+  const c = e.target.closest(".card");
+  if (c && !e.target.closest("a")) location.hash = "tasks/" + c.dataset.id;
+});
+$("details").addEventListener("click", (e) => {
+  if (e.target.closest("[data-close]")) location.hash = "tasks";
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && $("details").innerHTML) location.hash = "tasks";
+});
+$("filter").addEventListener("input", render);
+window.addEventListener("hashchange", render);
+render();
+</script>
+</body>
+</html>
