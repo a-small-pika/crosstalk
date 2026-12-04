@@ -3,7 +3,13 @@
 Crosstalk is a preview. Versions before 1.0 may change commands and the layout of
 `.git\crosstalk` between minor versions; the notes below say when one does.
 
-## Unreleased
+## 0.6.0
+
+Claude Code's hooks now hold the rules agents used to be asked to keep, the
+instructions agents load every time are much shorter, and many fixes come from running
+several agents at once. After upgrading, run `xt agents install` again in each
+repository: the hooks and the `AGENTS.md` section changed. The search index is built
+again once, on the first search.
 
 - **Rules the hook holds, not only states:** in Claude Code, the hook refuses `git stash`,
   deleting a wire's folder by hand, the owner's set-up and housekeeping commands (unless
