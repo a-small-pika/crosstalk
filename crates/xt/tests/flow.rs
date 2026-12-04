@@ -2470,7 +2470,10 @@ fn hooks_refuse_what_harms_other_wires_and_say_what_to_do_instead() {
     // An edit aimed at the main folder from a session in a wire goes to the wire instead.
     let edit = |cwd: &Path, file: PathBuf| json!({ "tool_name": "Edit", "cwd": cwd, "tool_input": { "file_path": file } });
     let said = reason(hook(&lab, "pre-tool-use", edit(&wire, lab.repo.join("src").join("lib.txt"))));
-    assert!(said.contains(&wire.join("src").join("lib.txt").display().to_string()), "{said}");
+    // Compared from the repository down: the temporary folder above it may be
+    // named in its 8.3 short form here and in full in the message.
+    let in_wire = Path::new(".claude").join("worktrees").join("alpha").join("src").join("lib.txt");
+    assert!(said.contains("instead: ") && said.contains(&in_wire.display().to_string()), "{said}");
     assert!(hook(&lab, "pre-tool-use", edit(&wire, wire.join("src").join("lib.txt"))).is_empty());
     assert!(hook(&lab, "pre-tool-use", edit(&wire, other.join("src").join("lib.txt"))).is_empty(), "another wire is not main");
     assert!(hook(&lab, "pre-tool-use", edit(&lab.repo, lab.repo.join("README.md"))).is_empty(), "a session in main is left alone");

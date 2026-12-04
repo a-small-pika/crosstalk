@@ -485,6 +485,8 @@ fn guard_main(repo: &Repo, input: &serde_json::Value, file: &Path) -> bool {
     }
     let cwd = input_cwd(input);
     let Some((root, _)) = wire::locate(repo, &cwd) else { return false };
+    // Named in full, as the wire is: `C:\Users\RUNNER~1` is `C:\Users\runneradmin`.
+    let file: &Path = &crate::procs::long_name(file);
     let (main, at) = (crate::procs::fold(&repo.main), crate::procs::fold(file));
     if !crate::procs::within(&at, &main) || crate::procs::within(&at, &crate::procs::fold(&repo.cfg.xt_dir)) {
         return false;
