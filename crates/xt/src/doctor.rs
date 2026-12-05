@@ -2,7 +2,6 @@
 
 use anyhow::Result;
 use std::path::Path;
-use std::process::Command;
 
 use crate::fsclone::volume_info;
 use crate::git::{git, worktrees};
@@ -13,7 +12,7 @@ use crate::repo::{human, now_unix, Repo, Tier};
 const THIN_SECONDS: u64 = 10;
 
 fn tool_version(tool: &str) -> String {
-    Command::new(tool)
+    crate::procs::command(tool)
         .arg("--version")
         .output()
         .ok()

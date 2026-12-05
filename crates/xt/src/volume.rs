@@ -7,11 +7,11 @@
 
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 fn powershell(script: &str) -> Result<String> {
-    let out = Command::new("powershell.exe")
+    let out = crate::procs::command("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .stdin(Stdio::null())
         .output()
@@ -63,7 +63,7 @@ fn run_as_admin(script: &str) -> Result<String> {
     let utf16: Vec<u8> = wrapped.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
     let encoded = base64(&utf16);
     let status = if is_elevated() {
-        Command::new("powershell.exe")
+        crate::procs::command("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
             .stdin(Stdio::null())
             .status()
@@ -73,7 +73,7 @@ fn run_as_admin(script: &str) -> Result<String> {
             "Start-Process powershell.exe -Verb RunAs -Wait -WindowStyle Hidden \
              -ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand','{encoded}'"
         );
-        Command::new("powershell.exe")
+        crate::procs::command("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-Command", &launcher])
             .stdin(Stdio::null())
             .status()

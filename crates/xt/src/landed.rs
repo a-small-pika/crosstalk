@@ -128,7 +128,7 @@ fn unqueue(repo: &Repo, name: &str) {
 /// processes), `xt gc`, `xt wire new` and the next plug do the same.
 fn watch(repo: &Repo, name: &str) {
     let Ok(me) = std::env::current_exe() else { return };
-    let mut cmd = std::process::Command::new(me);
+    let mut cmd = crate::procs::command(me);
     cmd.args(["wire", "drop", name, "--when-free"]).current_dir(&repo.main);
     let _ = crate::procs::spawn_detached(&mut cmd);
 }

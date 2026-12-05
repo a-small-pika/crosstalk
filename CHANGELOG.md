@@ -3,6 +3,13 @@
 Crosstalk is a preview. Versions before 1.0 may change commands and the layout of
 `.git\crosstalk` between minor versions; the notes below say when one does.
 
+## Unreleased
+
+- **No more flashing windows:** on Windows, xt running with no console (the
+  `wire drop --when-free` watcher, the background trunk check) started Git and other
+  console programs in windows of their own, which flashed up and took the focus. They
+  now start without one.
+
 ## 0.6.0
 
 Claude Code's hooks now hold the rules agents used to be asked to keep, the

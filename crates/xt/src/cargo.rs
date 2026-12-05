@@ -18,7 +18,6 @@ use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::fsclone::{self, Cloner, TreeStats};
@@ -52,7 +51,7 @@ fn compiler_identity(repo: &Repo, dir: &Path) -> Result<Vec<u8>> {
             }
         }
     }
-    let rustc = Command::new("rustc").arg("-vV").current_dir(dir).output().context("could not run rustc")?;
+    let rustc = crate::procs::command("rustc").arg("-vV").current_dir(dir).output().context("could not run rustc")?;
     if !rustc.status.success() {
         bail!("rustc -vV failed in {}", dir.display());
     }

@@ -415,7 +415,7 @@ impl Book {
         ) {
             return Some(info);
         }
-        let out = std::process::Command::new(&found).arg("-vV").output().ok().filter(|o| o.status.success())?;
+        let out = crate::procs::command(&found).arg("-vV").output().ok().filter(|o| o.status.success())?;
         let info = String::from_utf8_lossy(&out.stdout).into_owned();
         let _ = self.db.execute(
             "INSERT OR REPLACE INTO compilers (path, size, mtime, info) VALUES (?1, ?2, ?3, ?4)",
@@ -888,8 +888,8 @@ fn store(
 
 /// Run the compiler, passing its output on as it comes, and keep a copy.
 fn run_and_keep(rustc: &Path, args: &[String]) -> Result<(i32, Vec<u8>, Vec<u8>)> {
-    use std::process::{Command, Stdio};
-    let mut child = Command::new(rustc)
+    use std::process::Stdio;
+    let mut child = crate::procs::command(rustc)
         .args(args)
         .stdin(Stdio::inherit())
         .stdout(Stdio::piped())
@@ -942,7 +942,7 @@ fn run_and_keep(rustc: &Path, args: &[String]) -> Result<(i32, Vec<u8>, Vec<u8>)
 }
 
 fn pass_through(rustc: &OsString, args: &[OsString]) -> i32 {
-    match std::process::Command::new(rustc).args(args).status() {
+    match crate::procs::command(rustc).args(args).status() {
         Ok(s) => s.code().unwrap_or(1),
         Err(e) => {
             eprintln!("xt: could not run {}: {e}", Path::new(rustc).display());
@@ -1025,7 +1025,7 @@ fn cached(c: &Compile) -> Result<i32> {
     if c.program && !keeps_programs() && (!c.links || c.target.is_some()) {
         // Skip opening SQLite for uncached programs when host info is not needed.
         let args = with_our_arguments(c, &root, "");
-        let status = std::process::Command::new(&c.rustc)
+        let status = crate::procs::command(&c.rustc)
             .args(&args)
             .status()
             .with_context(|| format!("could not run {}", c.rustc.display()))?;
@@ -1038,7 +1038,7 @@ fn cached(c: &Compile) -> Result<i32> {
         // Compiled with the same arguments as everything else, so that its
         // incremental state stays valid whichever way it went before.
         let args = with_our_arguments(c, &root, &host);
-        let status = std::process::Command::new(&c.rustc).args(&args).status().with_context(|| format!("could not run {}", c.rustc.display()))?;
+        let status = crate::procs::command(&c.rustc).args(&args).status().with_context(|| format!("could not run {}", c.rustc.display()))?;
         return Ok(status.code().unwrap_or(1));
     }
     let first = first_key(&book, &info, c, &root).context("an input could not be read")?;

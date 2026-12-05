@@ -591,13 +591,13 @@ pub fn describe_locks(repo: &Repo) -> String {
 /// Stop a process and everything it started.
 pub fn kill_tree(pid: u32) {
     if cfg!(windows) {
-        let _ = Command::new("taskkill")
+        let _ = crate::procs::command("taskkill")
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status();
     } else {
-        let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+        let _ = crate::procs::command("kill").args(["-9", &pid.to_string()]).status();
     }
 }
 
@@ -681,7 +681,7 @@ pub fn run_in(repo: &Repo, command: &[String], limit: Option<Duration>, cwd: Opt
             bash.display()
         );
     }
-    let mut cmd = Command::new(found.as_deref().unwrap_or(Path::new(program)));
+    let mut cmd = crate::procs::command(found.as_deref().unwrap_or(Path::new(program)));
     cmd.args(args);
     crate::cache::apply(&mut cmd, &env);
     if let Some(dir) = cwd {
@@ -719,11 +719,11 @@ pub fn run_in(repo: &Repo, command: &[String], limit: Option<Duration>, cwd: Opt
 /// A command that runs `line` through the platform shell.
 pub fn shell(line: &str) -> Command {
     if cfg!(windows) {
-        let mut c = Command::new("cmd");
+        let mut c = crate::procs::command("cmd");
         c.args(["/C", line]);
         c
     } else {
-        let mut c = Command::new("sh");
+        let mut c = crate::procs::command("sh");
         c.args(["-c", line]);
         c
     }

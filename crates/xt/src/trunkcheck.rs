@@ -249,7 +249,7 @@ pub fn start_if_due(repo: &Repo) -> bool {
         _ => return false,
     }
     let Ok(me) = std::env::current_exe() else { return false };
-    let mut cmd = std::process::Command::new(me);
+    let mut cmd = crate::procs::command(me);
     cmd.args(["check", "--if-due"]).current_dir(&repo.main);
     crate::procs::spawn_detached(&mut cmd).is_ok()
 }

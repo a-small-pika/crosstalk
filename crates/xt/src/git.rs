@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 fn base_command(cwd: &Path) -> Command {
-    let mut c = Command::new("git");
+    let mut c = crate::procs::command("git");
     // Deep trees exceed the classic 260-character limit on Windows.
     #[cfg(windows)]
     c.args(["-c", "core.longpaths=true"]);

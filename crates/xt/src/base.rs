@@ -247,7 +247,7 @@ fn protect(tree: &Path) {
     icacls(tree, &["/deny", "*S-1-1-0:(OI)(CI)(WD,AD,WEA,DC)", "/Q"]);
     #[cfg(not(windows))]
     {
-        let _ = std::process::Command::new("chmod").args(["-R", "a-w"]).arg(tree).status();
+        let _ = crate::procs::command("chmod").args(["-R", "a-w"]).arg(tree).status();
     }
 }
 
@@ -335,13 +335,13 @@ fn unprotect(tree: &Path) {
     icacls(tree, &["/remove:d", "*S-1-1-0", "/T", "/C", "/Q"]);
     #[cfg(not(windows))]
     {
-        let _ = std::process::Command::new("chmod").args(["-R", "u+w"]).arg(tree).status();
+        let _ = crate::procs::command("chmod").args(["-R", "u+w"]).arg(tree).status();
     }
 }
 
 #[cfg(windows)]
 fn icacls(path: &Path, args: &[&str]) {
-    let _ = std::process::Command::new("icacls")
+    let _ = crate::procs::command("icacls")
         .arg(path)
         .args(args)
         .stdout(std::process::Stdio::null())

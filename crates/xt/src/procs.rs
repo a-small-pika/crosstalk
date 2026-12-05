@@ -368,6 +368,31 @@ pub fn desktop_kind(proc: &Proc) -> Option<&'static str> {
     }
 }
 
+/// A command that runs `program`; every program xt starts is made here.
+/// On Windows, a console program (Git, Cargo, a shell) started by a process
+/// that has no console at all gets a console window of its own, which
+/// flashes up and takes the focus: two windows with Windows Terminal. xt has
+/// no console when it runs detached (`wire drop --when-free`, the background
+/// trunk check), so the program is then started without a window. With a
+/// console, even a hidden one (as under Claude Code), the program shares it
+/// as usual.
+pub fn command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    #[allow(unused_mut)]
+    let mut cmd = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        static NO_CONSOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        // Asking a console for its code page fails when there is none.
+        let no_console = *NO_CONSOLE.get_or_init(|| unsafe { windows_sys::Win32::System::Console::GetConsoleCP() } == 0);
+        if no_console {
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+    }
+    cmd
+}
+
 /// Start `cmd` so that it carries on after this process, and after the shell
 /// or agent that started this one, has ended: in no console, in a process
 /// group of its own, and outside this process's jobs where Windows allows.

@@ -205,13 +205,13 @@ fn save(file: &Path, page: &str) -> Result<PathBuf> {
 /// Open the page in the default browser.
 pub fn open(page: &Path) -> Result<()> {
     let mut cmd = if cfg!(windows) {
-        let mut c = std::process::Command::new("cmd");
+        let mut c = crate::procs::command("cmd");
         c.args(["/C", "start", ""]);
         c
     } else if cfg!(target_os = "macos") {
-        std::process::Command::new("open")
+        crate::procs::command("open")
     } else {
-        std::process::Command::new("xdg-open")
+        crate::procs::command("xdg-open")
     };
     cmd.arg(page).status().context("could not start the browser")?;
     Ok(())
