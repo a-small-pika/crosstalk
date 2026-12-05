@@ -3,7 +3,7 @@
 Crosstalk is a preview. Versions before 1.0 may change commands and the layout of
 `.git\crosstalk` between minor versions; the notes below say when one does.
 
-## Unreleased
+## 0.6.1
 
 - **No more flashing windows:** on Windows, xt running with no console (the
   `wire drop --when-free` watcher, the background trunk check) started Git and other
