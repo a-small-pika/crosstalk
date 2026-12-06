@@ -90,6 +90,10 @@ Built:
   read-only link; for edits, one refuses an edit of the main folder from a wire), the
   MCP server (`xt mcp`), and an Antigravity plugin
   that starts it (`xt agents install --antigravity`, in `.agents/plugins/crosstalk`).
+  Where the owner turns it on (`xt init --feedback on`), agents write feedback on
+  Crosstalk itself to `.git/crosstalk/feedback` following `xt feedback guide`, and
+  `xt feedback report` gathers it for the owner (`feedback.rs`; MCP `feedback` and
+  `feedback_list`, offered only then).
 - **Caches:** `xt init --cache-dir` points package caches and `TEMP` at a folder on the
   volume for every command xt runs and every Claude Code session, and `--incremental`
   and `--sccache` set how they build (`cache.rs`).

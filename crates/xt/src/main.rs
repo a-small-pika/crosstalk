@@ -5,6 +5,7 @@ mod checkpoint;
 mod checks;
 mod doctor;
 mod evidence;
+mod feedback;
 mod fsclone;
 mod gc;
 mod git;
@@ -176,6 +177,11 @@ enum Cmd {
         /// build to build, with the wire's files: `on` or `off`.
         #[arg(long, value_name = "on|off")]
         warm_builds: Option<String>,
+        /// Let agents write down feedback on Crosstalk itself (`xt feedback`):
+        /// what failed, slowed them down, confused them or was missing, and
+        /// what worked well, for you to pass on. `on` or `off` (the default).
+        #[arg(long, value_name = "on|off")]
+        feedback: Option<String>,
         /// A slower check run against trunk itself by `xt check`, such as a
         /// release build of what ships (repeatable; `none` clears the list).
         #[arg(long)]
@@ -421,6 +427,14 @@ enum Cmd {
         #[command(subcommand)]
         cmd: TaskCmd,
     },
+    /// Feedback on Crosstalk itself from the agents that use it: what failed,
+    /// slowed them down, confused them or was missing. Written only where the
+    /// owner has turned it on (`xt init --feedback on`); stays on this machine
+    /// until the owner passes it on.
+    Feedback {
+        #[command(subcommand)]
+        cmd: FeedbackCmd,
+    },
     /// Write the read-only web page of notes and tasks and print where it is.
     /// Every note or task change also writes it.
     Web {
@@ -625,6 +639,54 @@ enum TaskCmd {
         /// List what would be filed, and file nothing.
         #[arg(long)]
         dry_run: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum FeedbackCmd {
+    /// How to write feedback that helps: when, what to put in it, and the
+    /// kinds. Read it before your first entry.
+    Guide,
+    /// Write down one thing about Crosstalk: what you did (the command), what
+    /// happened, what you expected, and what it cost you.
+    Add {
+        /// The feedback, in your own words (`xt feedback guide`).
+        text: String,
+        /// bug, friction, docs, idea or good.
+        #[arg(long, required_unless_present = "same_as")]
+        kind: Option<String>,
+        /// The command, tool or part it is about, such as "xt plug" or "seed list".
+        #[arg(long)]
+        about: Option<String>,
+        /// Add to an entry already there instead of writing it again: another
+        /// case, or what it cost you (`xt feedback list` shows them).
+        #[arg(long, value_name = "ID")]
+        same_as: Option<String>,
+    },
+    /// List the entries not yet passed on. --all includes the rest.
+    List {
+        #[arg(long)]
+        all: bool,
+    },
+    /// Show one entry in full.
+    Show { id: String },
+    /// Every entry not yet passed on, as a Markdown report for Crosstalk's
+    /// developers. --all includes those passed on before.
+    Report {
+        #[arg(long)]
+        all: bool,
+        /// Write it to this file instead of printing it.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Mark entries as passed on, so that they leave the list and the next
+    /// report: ids, or `all`.
+    Done {
+        #[arg(required = true)]
+        ids: Vec<String>,
+        /// What became of them, such as where they were sent.
+        #[arg(long)]
+        note: Option<String>,
     },
 }
 
@@ -884,6 +946,7 @@ fn run() -> Result<i32> {
             rust_cache,
             rust_cache_days,
             warm_builds,
+            feedback,
             trunk_check,
             trunk_check_every,
             trunk_check_timeout,
@@ -917,6 +980,10 @@ fn run() -> Result<i32> {
             }
             if let Some(v) = &warm_builds {
                 repo.cfg.warm_builds = Some(on_off(v, "warm-builds")?);
+                changed = true;
+            }
+            if let Some(v) = &feedback {
+                repo.cfg.feedback = on_off(v, "feedback")?;
                 changed = true;
             }
             if let Some(v) = &incremental {
@@ -1034,6 +1101,17 @@ fn run() -> Result<i32> {
                         println!("  rust cache   {line}");
                     }
                 }
+                if feedback.is_some() {
+                    let stale = setup::instructions_are_stale(&repo);
+                    println!(
+                        "  feedback     {}{}",
+                        match repo.cfg.feedback {
+                            true => "on: agents are told at their next session start, and `xt feedback report` gathers what they write",
+                            false => "off: agents can no longer write it; what they wrote stays (`xt feedback report`)",
+                        },
+                        if stale { ". Run `xt agents install` to bring AGENTS.md up to date" } else { "" }
+                    );
+                }
             }
         }
         Cmd::Search { query, what, exact, place, limit } => {
@@ -1091,6 +1169,66 @@ fn run() -> Result<i32> {
                 for (scope, files) in &s.scopes {
                     let what = if scope.starts_with("wire:") { "changed file(s)" } else { "file(s)" };
                     println!("  {:<34} {files} {what}", scope.replace("wire:", "wire "));
+                }
+            }
+        }
+        Cmd::Feedback { cmd } => {
+            let repo = Repo::open(&cwd)?;
+            let me = here(&repo, &cwd).map(|(_, n)| n).unwrap_or_else(|_| "main".into());
+            match cmd {
+                FeedbackCmd::Guide => {
+                    feedback::mark_guide_read(&repo, &ident::Author::here(Some(&repo), &me));
+                    print!("{}", feedback::guide());
+                }
+                FeedbackCmd::Add { text, kind, about, same_as } => {
+                    if let Some(why) = feedback::refused(&repo) {
+                        bail!(why);
+                    }
+                    let by = author_here(&repo);
+                    let added = feedback::add(&repo, kind.as_deref(), about.as_deref(), &text, same_as.as_deref(), &by)?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&added.entry)?);
+                    } else {
+                        match added.joined {
+                            true => println!("Added to feedback {} ({} agents have met it). Thank you.", added.entry.id, added.entry.also.len() + 1),
+                            false => println!("Recorded feedback {}. Thank you.", added.entry.id),
+                        }
+                        if added.show_guide {
+                            println!("\nFor the next one, the guide (`xt feedback guide`):\n\n{}", feedback::guide());
+                        }
+                    }
+                }
+                FeedbackCmd::List { all } => {
+                    let entries = feedback::list(&repo);
+                    match cli.json {
+                        true => println!("{}", serde_json::to_string_pretty(&entries)?),
+                        false => print!("{}", feedback::render_list(&entries, all, repo.cfg.feedback)),
+                    }
+                }
+                FeedbackCmd::Show { id } => {
+                    let entry = feedback::get(&repo, &id)?;
+                    match cli.json {
+                        true => println!("{}", serde_json::to_string_pretty(&entry)?),
+                        false => print!("{}", feedback::render_one(&entry)),
+                    }
+                }
+                FeedbackCmd::Report { all, out } => {
+                    let text = feedback::report(&repo, &feedback::list(&repo), all);
+                    match out {
+                        Some(path) => {
+                            let path = if path.is_absolute() { path } else { cwd.join(path) };
+                            repo::atomic_write(&path, &text)?;
+                            println!("Wrote {}. Once it is passed on, `xt feedback done all` takes these entries off the list.", path.display());
+                        }
+                        None => print!("{text}"),
+                    }
+                }
+                FeedbackCmd::Done { ids, note } => {
+                    let marked = feedback::mark_done(&repo, &ids, note.as_deref().unwrap_or(""))?;
+                    match marked.is_empty() {
+                        true => println!("Nothing to mark: those entries were passed on already."),
+                        false => println!("Marked as passed on: {}.", marked.join(", ")),
+                    }
                 }
             }
         }
@@ -2099,7 +2237,7 @@ fn run() -> Result<i32> {
                 println!("Agents are connected. Start Claude Code with `claude -w` to work in a wire.");
             }
             AgentsCmd::Print => println!("{}", hook::settings_snippet()?),
-            AgentsCmd::Instructions => print!("{}", hook::agents_md()),
+            AgentsCmd::Instructions => print!("{}", hook::agents_md_for(Repo::open(&cwd).ok().as_ref())),
             AgentsCmd::Guide => print!("{}", hook::agents_guide()),
         },
         Cmd::Adopt { path } => {
@@ -2647,7 +2785,14 @@ mod tests {
     /// with the options it is shown with.
     #[test]
     fn every_command_in_the_agent_instructions_exists() {
-        let told = format!("{}\n{}\n{}", hook::agents_md(), hook::agents_guide(), mcp::INSTRUCTIONS);
+        let told = format!(
+            "{}\n{}\n{}\n{}\n{}",
+            hook::agents_md(),
+            hook::agents_guide(),
+            mcp::INSTRUCTIONS,
+            hook::FEEDBACK_BULLET,
+            feedback::guide()
+        );
         let mut checked = 0;
         for snippet in told.split('`').skip(1).step_by(2) {
             let snippet = snippet.split_whitespace().collect::<Vec<_>>().join(" ");

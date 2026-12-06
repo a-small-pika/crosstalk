@@ -279,6 +279,7 @@ pub fn run(repo: &Repo) -> Result<()> {
         if !repo.cfg.seed.is_empty() {
             println!("Seed list    {}", crate::seed::describe_state(repo, crate::seed::state(repo).as_ref()));
         }
+        println!("Feedback     {}", crate::feedback::describe(repo));
         let outputs = crate::cargo::goldens(repo);
         if !outputs.is_empty() {
             println!(

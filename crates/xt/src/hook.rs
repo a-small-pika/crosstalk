@@ -234,10 +234,11 @@ fn owner_command_in(command: &str) -> Option<String> {
             "agents" => second == "install",
             "wire" => second == "migrate",
             "build" | "cache" => has("--trim"),
+            "feedback" => second == "done",
             _ => false,
         };
         owners.then(|| match sub {
-            "agents" | "wire" => format!("xt {sub} {second}"),
+            "agents" | "wire" | "feedback" => format!("xt {sub} {second}"),
             "build" | "cache" => format!("xt {sub} --trim"),
             _ => format!("xt {sub}"),
         })
@@ -963,6 +964,9 @@ pub fn context_for(cwd: &Path, model_known: bool) -> Option<String> {
          `xt search <words>`; a `Not searched` line means some large files were left out. `xt agents guide` has \
          the details.",
     );
+    if repo.cfg.feedback {
+        text.push_str(FEEDBACK_CONTEXT);
+    }
     Some(text)
 }
 
@@ -1076,6 +1080,34 @@ pub fn settings_snippet() -> Result<String> {
 /// The first line of the section `xt` writes into AGENTS.md, by which an
 /// earlier copy is found and replaced.
 pub const AGENTS_HEADING: &str = "## Working in this repository (Crosstalk)";
+
+/// What the session start adds where the owner has turned feedback on.
+const FEEDBACK_CONTEXT: &str = " The owner collects feedback on Crosstalk itself: when xt, its hooks or its \
+instructions fail you, slow you down, confuse you or lack something (or something works notably well), write it \
+down when it happens and carry on. Read `xt feedback guide` before your first entry and look in `xt feedback list` \
+for the same thing, then `xt feedback add --kind <kind> --about <part> \"<what happened>\"` (through the MCP \
+tools: `feedback_list` with `guide`, then `feedback`).";
+
+/// The bullet AGENTS.md gets where the owner has turned feedback on.
+pub const FEEDBACK_BULLET: &str = "- The owner collects feedback on Crosstalk itself. When `xt`, its hooks or these
+  instructions fail you, slow you down, confuse you or lack something (or something
+  works notably well), write it down then and carry on: read `xt feedback guide` once,
+  look in `xt feedback list`, then `xt feedback add --kind <kind> --about <part> \"<text>\"`.
+";
+
+/// The AGENTS.md section for this repository: [`agents_md`], with the
+/// feedback bullet where the owner has turned feedback on.
+pub fn agents_md_for(repo: Option<&Repo>) -> String {
+    let base = agents_md();
+    if !repo.is_some_and(|r| r.cfg.feedback) {
+        return base.to_string();
+    }
+    // Before the last bullet, which points to the rest.
+    match base.rfind("\n- ") {
+        Some(at) => format!("{}{FEEDBACK_BULLET}{}", &base[..at + 1], &base[at + 1..]),
+        None => format!("{base}{FEEDBACK_BULLET}"),
+    }
+}
 
 /// Instructions for agents that read AGENTS.md or CLAUDE.md: loaded into
 /// every session, so only what every session needs. The details are in
@@ -1338,6 +1370,16 @@ that shares disk space with the others. Finished work reaches trunk only through
   `xt task import <plan.md>` takes the rows of its tables and its open checklist items
   (`--dry-run` lists them first).
 
+### Feedback on Crosstalk
+
+- Where the owner has turned feedback on (the session start says so, and `xt doctor`
+  shows it), write down what in Crosstalk failed you, slowed you down, confused you or
+  was missing, and what worked notably well, when it happens: `xt feedback guide` says
+  how, `xt feedback list` shows what is already there (add to an entry with
+  `--same-as <id>` rather than repeating it), and `xt feedback add --kind <kind>
+  --about <part> "<text>"` writes one. It stays on this machine until the owner passes
+  it on. Through the MCP tools: `feedback_list` and `feedback`.
+
 ### Finish
 
 - Remove a wire with `xt wire drop <name>` (several names at once if you like), never
@@ -1377,7 +1419,7 @@ that shares disk space with the others. Finished work reaches trunk only through
   another session that is still running.
 - Set-up and housekeeping (`xt init`, `xt agents install`, `xt volume` other than
   `status`, `xt gc`, `xt golden`, `xt unlock`, `xt check`, `xt wire migrate`,
-  `xt build --trim`, `xt cache --trim`) belong to the repository's owner: do not run them
+  `xt build --trim`, `xt cache --trim`, `xt feedback done`) belong to the repository's owner: do not run them
   unless asked (their `--help` is fine). Claude Code's hook refuses them; when the owner
   did ask, run the command as `XT_OWNER=1 xt ...` (in PowerShell,
   `$env:XT_OWNER=1; xt ...`). Builds and plugs give back room on their own when the
@@ -1445,6 +1487,9 @@ mod tests {
             ("xt build --trim -- cargo --help", Some("xt build --trim")),
             ("xt wire seed", None),
             ("xt agents guide", None),
+            ("xt feedback done all", Some("xt feedback done")),
+            ("xt feedback add --kind docs \"xt feedback done is refused\"", None),
+            ("xt feedback report", None),
             ("xt wire new a --description \"run xt gc\"", None),
             ("xt build -- cargo sweep --trim", None),
             ("xt plug", None),

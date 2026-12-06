@@ -20,7 +20,45 @@ fn signed(mut properties: Value) -> Value {
     properties
 }
 
-fn tools() -> Value {
+/// The tools on offer: the feedback tools only where the owner has turned
+/// feedback on.
+fn tools(feedback: bool) -> Value {
+    let mut all = base_tools();
+    if feedback {
+        if let Some(list) = all.as_array_mut() {
+            list.extend(feedback_tools());
+        }
+    }
+    all
+}
+
+fn feedback_tools() -> Vec<Value> {
+    let wire = json!({ "type": "string", "description": "The wire you work in, by name, recorded with the entry. Default: the wire the session folder is in" });
+    vec![
+        json!({
+            "name": "feedback",
+            "description": "Write down feedback on Crosstalk itself for the repository's owner, who passes it to Crosstalk's developers: something in xt, its hooks, these tools or its instructions that failed you, slowed you down, confused you or was missing, or that worked notably well. Write it when it happens, then carry on. One issue per entry: what you did (the exact command or tool call), what happened, what you expected and why, what it cost you (minutes, retries, work redone), and what would have helped. Not about the project's own code. Read the guide first (feedback_list with guide), and add to an entry already there with same_as rather than repeating it.",
+            "inputSchema": { "type": "object", "required": ["text"], "properties": signed(json!({
+                "text": { "type": "string", "description": "The feedback, in your own words: at least 12 words, facts first, no secrets or long logs" },
+                "kind": { "type": "string", "enum": ["bug", "friction", "docs", "idea", "good"], "description": "bug: wrong result, crash or work at risk; friction: works but slow, confusing or too many steps; docs: instructions or messages missing, unclear or wrong; idea: something missing; good: worked well, keep it. Needed unless same_as is given" },
+                "about": { "type": "string", "description": "The command, tool or part it is about, such as `xt plug`, `seed list` or `MCP status`" },
+                "same_as": { "type": "string", "description": "The id of an entry already there (feedback_list) to add this to: another case, or what it cost you" },
+                "wire": wire
+            })) }
+        }),
+        json!({
+            "name": "feedback_list",
+            "description": "The feedback on Crosstalk written so far in this repository, one line per entry, so that you add to an entry (feedback with same_as) rather than repeat it. With guide, also how to write feedback that helps: read it before your first entry. With id, one entry in full.",
+            "inputSchema": { "type": "object", "properties": {
+                "guide": { "type": "boolean", "description": "Also return the guide to writing feedback" },
+                "all": { "type": "boolean", "description": "Include entries the owner has passed on" },
+                "id": { "type": "string", "description": "Show this entry in full" }
+            } }
+        }),
+    ]
+}
+
+fn base_tools() -> Value {
     // Tools that act on one wire take its name, so they also work when the
     // server was started in the main folder.
     let wire = json!({ "type": "string", "description": "The wire to act on, by name. Default: the wire the session folder is in" });
@@ -650,6 +688,41 @@ fn call(name: &str, args: &Value, cwd: &Path) -> Result<String> {
                 false => anyhow::bail!("{text}"),
             }
         }
+        "feedback" => {
+            let by = author(&repo, &cwd, args);
+            let added = crate::feedback::add(
+                &repo,
+                args["kind"].as_str().filter(|k| !k.trim().is_empty()),
+                args["about"].as_str().filter(|a| !a.trim().is_empty()),
+                args["text"].as_str().context("`text` is required")?,
+                args["same_as"].as_str().filter(|i| !i.trim().is_empty()),
+                &by,
+            )?;
+            let mut text = match added.joined {
+                true => format!("Added to feedback {} ({} agents have met it). Thank you.", added.entry.id, added.entry.also.len() + 1),
+                false => format!("Recorded feedback {}. Thank you.", added.entry.id),
+            };
+            if added.show_guide {
+                text.push_str(&format!("\n\nFor the next one, the guide:\n\n{}", crate::feedback::guide()));
+            }
+            text.push_str(&ask_who(&by));
+            Ok(text)
+        }
+        "feedback_list" => {
+            if let Some(id) = args["id"].as_str().filter(|i| !i.trim().is_empty()) {
+                return Ok(crate::feedback::render_one(&crate::feedback::get(&repo, id)?));
+            }
+            let mut text = crate::feedback::render_list(
+                &crate::feedback::list(&repo),
+                args["all"].as_bool().unwrap_or(false),
+                repo.cfg.feedback,
+            );
+            if args["guide"].as_bool().unwrap_or(false) {
+                crate::feedback::mark_guide_read(&repo, &author(&repo, &cwd, args));
+                text.push_str(&format!("\n{}", crate::feedback::guide()));
+            }
+            Ok(text)
+        }
         other => anyhow::bail!("unknown tool `{other}`"),
     }
 }
@@ -696,7 +769,11 @@ pub fn serve(repo: Option<&Path>) -> Result<()> {
             })
             })),
             "ping" => Some(Ok(json!({}))),
-            "tools/list" => Some(Ok(json!({ "tools": tools() }))),
+            "tools/list" => {
+                // Read at each listing, so that turning feedback on needs no restart.
+                let feedback = Repo::open(&cwd).map(|r| r.cfg.feedback).unwrap_or(false);
+                Some(Ok(json!({ "tools": tools(feedback) })))
+            }
             "tools/call" => {
                 let name = msg["params"]["name"].as_str().unwrap_or("");
                 let args = msg["params"].get("arguments").cloned().unwrap_or(json!({}));

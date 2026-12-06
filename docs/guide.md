@@ -66,6 +66,7 @@ xt init --wires-root X:\myrepo\w --xt-dir X:\myrepo\xt --link-auto --volume-file
 | `--rust-cache on\|off` | Compile Rust through a cache shared by every wire. On by default where the volume shares blocks. See [The shared compile cache](#the-shared-compile-cache) |
 | `--warm-builds on\|off` | Run `xt build -- cargo ...` from a wire in its build slot's own folder, which stays warm. On by default where the volume shares blocks. See [Warm builds](#warm-builds) |
 | `--incremental off\|on\|default`, `--sccache on\|off` | How wires build. See [Build sharing for Cargo](#build-sharing-for-cargo) |
+| `--feedback on\|off` | Let agents write down what to improve in Crosstalk, for you to pass on. Off by default. See [Feedback from agents](#feedback-from-agents) |
 | `--keep-goldens <n>`, `--kept-days <n>`, `--min-free-gb <n>` | Saved build outputs kept per kind (default 1), days kept files stay (default 14), and the free space below which `xt status` warns and builds give back room from build data |
 
 Running `xt init` again changes only the options you give. `xt doctor` then tells you
@@ -1038,6 +1039,35 @@ none of the others:
   as used keeps freed room for its own later use rather than giving it back to the
   disk its file is on; the removal says so, and `xt volume compact` gives it back.
 
+### Feedback from agents
+
+Crosstalk can ask the agents that use it what to improve. It is off unless you turn it
+on, for each repository:
+
+    xt init --feedback on
+    xt agents install
+
+From then on, each agent's session start, the `AGENTS.md` section and the MCP tools
+tell it to write down, when it happens, what in Crosstalk failed it, slowed it down,
+confused it or was missing, and what worked notably well. `xt feedback guide` is what
+agents follow: when to write, what to put in an entry (the command, what happened, what
+was expected and why, what it cost, what would have helped), what to leave out
+(secrets, personal data, long logs, the project's code), and the kinds: `bug`,
+`friction`, `docs`, `idea` and `good`. An agent looks in `xt feedback list` first and
+adds to an entry that is already there with `--same-as <id>`, so that you can see how
+many agents met the same thing.
+
+Entries stay on this machine, one file each in `.git/crosstalk/feedback`, signed with
+the wire, model, session and transcript as notes are. To pass them on:
+
+    xt feedback report --out feedback.md
+    xt feedback done all --note "sent on 12 Dec"
+
+The report is Markdown, grouped by kind, with the xt versions they were written with;
+`done` takes the entries off the list and out of the next report (`--all` brings them
+back into a report). `xt doctor` says whether feedback is on and how many entries wait.
+`xt init --feedback off` stops new entries and keeps the old ones.
+
 ### Claude Code integration
 
 `xt agents install` adds these hooks:
@@ -1046,7 +1076,7 @@ none of the others:
 |---|---|
 | WorktreeCreate | Creates the wire when Claude Code asks for a worktree, signed with the session |
 | WorktreeRemove | Removes it, unless it still holds work |
-| SessionStart | Tells the agent where it is, the main rules, and which notes and open tasks exist; asks for the wire's description when it has none, and for the model when it is not known; gives the session's shell `XT_SESSION` and `XT_TRANSCRIPT` |
+| SessionStart | Tells the agent where it is, the main rules, and which notes and open tasks exist; asks for the wire's description when it has none, and for the model when it is not known; where feedback is on, says how to write it; gives the session's shell `XT_SESSION` and `XT_TRANSCRIPT` |
 | PreToolUse, for Edit and Write | Makes a protected file editable before the tool touches it. In a session that works in a wire, refuses an edit aimed at the main folder, and names the same file in the wire |
 | PreToolUse, for Bash and PowerShell | Refuses, saying what to do instead: `git stash` (use `xt checkpoint`); deleting a wire's folder by hand (use `xt wire drop`); the owner's set-up and housekeeping commands; stopping a process of another agent session that is still running; `xt wire new` without a description, and `xt plug` from a wire that has none; a command that points Cargo's build folder outside the wire |
 | PostToolUse, for Edit and Write | Checkpoints the wire in the background |
@@ -1054,7 +1084,7 @@ none of the others:
 
 The owner's commands (`xt init`, `xt agents install`, `xt volume` other than `status`,
 `xt gc`, `xt golden`, `xt unlock`, `xt check`, `xt wire migrate`, `xt build --trim`,
-`xt cache --trim`) run through the hook when `XT_OWNER=1` is set, in the environment or
+`xt cache --trim`, `xt feedback done`) run through the hook when `XT_OWNER=1` is set, in the environment or
 in front of the command (`$env:XT_OWNER=1; xt gc` in PowerShell). `XT_ALLOW_MAIN=1` lets
 a session in a wire edit the main folder.
 
@@ -1077,6 +1107,8 @@ say which folder it starts servers in.
 | `wire_describe` | `xt wire describe` | `description`, `wire` |
 | `wire_ready` | `xt wire ready` | `note`, `clear`, `wire` |
 | `wire_seed` | `xt wire seed` | `wire` |
+| `feedback` | `xt feedback add`, offered only where feedback is on | `text`, `kind`, `about`, `same_as`, `wire` |
+| `feedback_list` | `xt feedback list` and `guide`, offered only where feedback is on | `guide`, `all`, `id` |
 | `plug` | `xt plug` | `wire`, `keep_wire`, `checks`, `retries`, `evidence`, `dry_run` |
 | `sync` | `xt sync` | `from`, `wire` |
 | `own` | `xt own` | `paths`, `deep`, `for`, `wire` |
@@ -1228,7 +1260,7 @@ and letter works with the existing settings; bases are rebuilt when next needed.
 
 | Command | What it does |
 |---|---|
-| `xt init [options]` | Sets up a repository, or changes its settings. `--check`, `--check-when`, `--own`, `--keep`, `--keep-limit-gb`, `--seed`, `--cache-dir <folder or none>` |
+| `xt init [options]` | Sets up a repository, or changes its settings. `--check`, `--check-when`, `--own`, `--keep`, `--keep-limit-gb`, `--seed`, `--cache-dir <folder or none>`, `--feedback on\|off` |
 | `xt agents install` / `print` / `instructions` / `guide` | Connects agents, shows the hook settings, prints the `AGENTS.md` section, or prints the details for agents. `--mcp`, `--antigravity`, `--instructions`, `--shared` |
 | `xt wire new <name>` | Creates a wire. `--description "<8 to 32 words>"`, `--from <wire, branch or commit>`, `--verify`, `--full`, `--no-build-output` |
 | `xt wire describe "<words>"` | Says what a wire is for. `--wire <name>` |
@@ -1253,6 +1285,7 @@ and letter works with the existing settings; bases are rebuilt when next needed.
 | `xt index` | Brings the search index up to date and shows what it holds. `--rebuild`, `--skipped` |
 | `xt note add` / `list` / `show` / `search` | Shared notes |
 | `xt task add` / `list` / `show` / `update` / `claim` / `done` / `import` | Tasks with status, owner, progress, times and authors |
+| `xt feedback guide` / `add` / `list` / `show` / `report` / `done` | Feedback on Crosstalk from agents, where the owner has turned it on: how to write it, writing it (`--kind`, `--about`, `--same-as <id>`), the entries, the owner's Markdown report (`--out <file>`, `--all`), and marking entries as passed on |
 | `xt web` | Writes the read-only page of tasks, wires and notes and prints its path. `--open` |
 | `xt checkpoint` | Saves uncommitted work. `--restore`, `--all` |
 | `xt golden save` | Saves build output for new wires, beside what plugs save. `--from <folder>` |
@@ -1283,6 +1316,7 @@ and letter works with the existing settings; bases are rebuilt when next needed.
 | Record of the last 100 trunk-check runs | `<repository>/.git/crosstalk/trunk-checks.jsonl` |
 | Evidence kept with landings | `<repository>/.git/crosstalk/evidence/<commit>/` |
 | How long each build took, for the queue's estimates | `<repository>/.git/crosstalk/builds.jsonl` |
+| Feedback from agents, one file per entry | `<repository>/.git/crosstalk/feedback/` |
 | What `xt du` last measured, for `xt status` | `<repository>/.git/crosstalk/du.json` |
 | Who each session is (`xt whoami`) | `<repository>/.git/crosstalk/sessions/`, the last one per wire in `sessions/by-wire/` and per program in `sessions/by-agent/` |
 | Where removed wires' unlanded work ended, for their tasks | `<repository>/.git/crosstalk/dropped/` |

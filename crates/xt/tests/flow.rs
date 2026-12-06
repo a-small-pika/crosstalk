@@ -3584,3 +3584,80 @@ fn build_from_outside_a_repository_names_the_fix_and_exclusive_runs_report_load(
     let history = fs::read_to_string(lab.repo.join(".git").join("crosstalk").join("builds.jsonl")).unwrap();
     assert!(history.lines().count() >= 2 && history.contains("git --version"), "{history}");
 }
+
+#[test]
+fn feedback_is_written_only_where_the_owner_turned_it_on() {
+    use serde_json::json;
+    let mut lab = Lab::new("feedback");
+    lab.env.push(("XT_SESSION", "s-feedback"));
+    lab.env.push(("XT_MODEL", "m-feedback"));
+    lab.ok(&lab.repo, &["init"]);
+    let story = "xt build waited fourteen minutes for a slot and the queue gave no estimate of how long it would be";
+    let tools = |lab: &Lab| mcp_session(&lab.repo, &[json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })])[0].to_string();
+
+    // Off by default: nothing is written, and agents are not told of it.
+    let refused = lab.xt(&lab.repo, &["feedback", "add", "--kind", "friction", story]);
+    let err = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success() && err.contains("xt init --feedback on") && !err.contains("whoami"), "{err}");
+    assert!(!lab.ok(&lab.repo, &["agents", "instructions"]).contains("xt feedback"));
+    assert!(!hook(&lab, "session-start", json!({ "cwd": lab.repo.to_str().unwrap() })).contains("xt feedback"));
+    assert!(!tools(&lab).contains("feedback"));
+    assert!(lab.ok(&lab.repo, &["doctor"]).contains("Feedback     off"));
+
+    // On: the instructions, the session start and the MCP tools say how.
+    let on = lab.ok(&lab.repo, &["init", "--feedback", "on"]);
+    assert!(on.contains("feedback     on"), "{on}");
+    let instructions = lab.ok(&lab.repo, &["agents", "instructions"]);
+    assert!(instructions.contains("xt feedback guide") && instructions.trim_end().ends_with("the MCP tools."), "{instructions}");
+    assert!(hook(&lab, "session-start", json!({ "cwd": lab.repo.to_str().unwrap() })).contains("xt feedback guide"));
+    assert!(tools(&lab).contains("\"feedback_list\""));
+
+    // An entry needs a kind and enough words to act on; the first one a
+    // session writes comes back with the guide.
+    let short = lab.xt(&lab.repo, &["feedback", "add", "--kind", "friction", "too slow"]);
+    assert!(!short.status.success() && String::from_utf8_lossy(&short.stderr).contains("Too short"));
+    let unknown = lab.xt(&lab.repo, &["feedback", "add", "--kind", "rant", story]);
+    assert!(!unknown.status.success() && String::from_utf8_lossy(&unknown.stderr).contains("bug, friction, docs, idea, good"));
+    let first = lab.ok(&lab.repo, &["feedback", "add", "--kind", "friction", "--about", "xt build", story]);
+    assert!(first.contains("Recorded feedback f1") && first.contains("### What to put in it"), "{first}");
+    let second = lab.ok(
+        &lab.repo,
+        &["feedback", "add", "--kind", "docs", "--about", "xt plug", "the plug said nothing about which checks it left out, so I read the whole log to find out"],
+    );
+    assert!(second.contains("Recorded feedback f2") && !second.contains("### What to put in it"), "{second}");
+
+    // Another agent meets the same thing, through the MCP tools.
+    let calls = mcp_calls(
+        &lab.repo,
+        &[
+            ("feedback_list", json!({ "guide": true, "session": "s-other" })),
+            ("feedback", json!({ "same_as": "f1", "text": "nine more minutes on a change to documentation only", "model": "m-other", "session": "s-other" })),
+            ("feedback", json!({ "kind": "good", "text": "short" })),
+        ],
+    );
+    assert!(!calls[0].1 && calls[0].0.contains("f1") && calls[0].0.contains("### The kinds"), "{}", calls[0].0);
+    assert!(!calls[1].1 && calls[1].0.contains("2 agents") && !calls[1].0.contains("### The kinds"), "{}", calls[1].0);
+    assert!(calls[2].1 && calls[2].0.contains("Too short"), "{}", calls[2].0);
+    let list = lab.ok(&lab.repo, &["feedback", "list"]);
+    assert!(list.contains("f1   friction  [xt build]  +1") && list.contains("f2   docs"), "{list}");
+    let shown = lab.ok(&lab.repo, &["feedback", "show", "f1"]);
+    assert!(shown.contains("model m-feedback") && shown.contains("model m-other") && shown.contains("nine more minutes"), "{shown}");
+
+    // The owner's report, then marking it passed on.
+    let report = lab.root.join("feedback.md");
+    lab.ok(&lab.repo, &["feedback", "report", "--out", report.to_str().unwrap()]);
+    let text = fs::read_to_string(&report).unwrap();
+    assert!(text.contains("# Crosstalk feedback") && text.contains("friction 1, docs 1"), "{text}");
+    assert!(text.find("## friction").unwrap() < text.find("## docs").unwrap() && text.contains("met by 2 agents"), "{text}");
+    assert!(lab.ok(&lab.repo, &["doctor"]).contains("on, 2 entry(ies) not yet passed on"));
+    let done = lab.ok(&lab.repo, &["feedback", "done", "all", "--note", "sent with the 0.9 notes"]);
+    assert!(done.contains("f1, f2"), "{done}");
+    assert!(lab.ok(&lab.repo, &["feedback", "list"]).contains("No open feedback"));
+    assert!(lab.ok(&lab.repo, &["feedback", "report"]).contains("No feedback to report"));
+    assert!(lab.ok(&lab.repo, &["feedback", "report", "--all"]).contains("passed on"));
+
+    // Turned off again: nothing more is written, and what was written stays.
+    lab.ok(&lab.repo, &["init", "--feedback", "off"]);
+    assert!(!lab.xt(&lab.repo, &["feedback", "add", "--kind", "idea", story]).status.success());
+    assert!(lab.ok(&lab.repo, &["feedback", "list", "--all"]).contains("f2"));
+}

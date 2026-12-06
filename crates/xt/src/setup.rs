@@ -275,7 +275,7 @@ pub fn install_agents(
     let agents_path = repo.main.join("AGENTS.md");
     let existing = fs::read_to_string(&agents_path).unwrap_or_default();
     if instructions || section_range(&existing).is_some() {
-        let text = with_section(&existing, hook::agents_md());
+        let text = with_section(&existing, &hook::agents_md_for(Some(repo)));
         if text != existing {
             crate::repo::atomic_write(&agents_path, text)?;
             written.push(agents_path.display().to_string());
@@ -336,7 +336,7 @@ pub fn with_section(existing: &str, section: &str) -> String {
 /// Whether this repository's AGENTS.md holds an out-of-date Crosstalk section.
 pub fn instructions_are_stale(repo: &Repo) -> bool {
     let existing = fs::read_to_string(repo.main.join("AGENTS.md")).unwrap_or_default();
-    section_range(&existing).is_some() && with_section(&existing, hook::agents_md()) != existing
+    section_range(&existing).is_some() && with_section(&existing, &hook::agents_md_for(Some(repo))) != existing
 }
 
 #[cfg(test)]

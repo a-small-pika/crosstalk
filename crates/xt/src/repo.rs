@@ -125,6 +125,10 @@ pub struct Config {
     /// wires' volume shares blocks: see [`Repo::warm_builds_on`].
     #[serde(default)]
     pub warm_builds: Option<bool>,
+    /// Agents may write down feedback on Crosstalk itself (`xt feedback`),
+    /// for the owner to pass on. Off unless the owner turns it on.
+    #[serde(default)]
+    pub feedback: bool,
 }
 
 impl Config {
@@ -442,6 +446,7 @@ impl Repo {
             rust_cache: None,
             rust_cache_days: 0,
             warm_builds: None,
+            feedback: false,
         }
     }
 

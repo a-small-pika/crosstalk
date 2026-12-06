@@ -3,6 +3,27 @@
 Crosstalk is a preview. Versions before 1.0 may change commands and the layout of
 `.git\crosstalk` between minor versions; the notes below say when one does.
 
+## 0.9.0
+
+- **Feedback from agents, for the owner to pass on:** `xt init --feedback on` lets the
+  agents that use Crosstalk write down what in it failed them, slowed them down,
+  confused them or was missing, and what worked well. It is off unless turned on.
+  Agents write with `xt feedback add --kind <bug|friction|docs|idea|good> --about
+  <part> "<text>"` (MCP: `feedback`), following `xt feedback guide`: what they did,
+  what happened, what they expected, what it cost and what would have helped, one issue
+  per entry, no secrets or long logs. An entry needs at least 12 words; the first one
+  a session writes comes back with the guide. `xt feedback list` (MCP: `feedback_list`)
+  shows what is there, and `--same-as <id>` adds to an entry instead of repeating it,
+  so the report says how many agents met each thing. Entries are signed like notes and
+  stay on this machine, one file each under `.git/crosstalk/feedback`.
+- **The owner's side:** `xt feedback report` gathers the entries not yet passed on as
+  Markdown, grouped by kind (`--out <file>`, `--all`); `xt feedback done <ids|all>`
+  takes them off the list once passed on (Claude Code's hook keeps it for the owner).
+  `xt doctor` says whether feedback is on and how much waits.
+- **Where agents learn of it:** only where it is on, the session start, the `AGENTS.md`
+  section (run `xt agents install` after turning it on or off) and the MCP tools say
+  how to write it; `xt agents guide` explains it for every repository.
+
 ## 0.8.1
 
 - **A folder Git names twice is seeded once:** Git lists a folder that holds nothing
