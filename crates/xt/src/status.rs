@@ -48,6 +48,18 @@ pub struct WireStatus {
     /// their size now; `None` for one that is gone.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub scratch: Vec<(PathBuf, Option<u64>)>,
+    /// Marked as finished and waiting for somebody (`xt wire ready`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ready: Option<ReadyState>,
+}
+
+/// A wire's ready mark, as it stands now.
+#[derive(Serialize)]
+pub struct ReadyState {
+    pub at_unix: u64,
+    pub note: String,
+    /// The wire has new commits or uncommitted changes since it was marked.
+    pub changed: bool,
 }
 
 /// What `xt du` measured, kept so that `xt status` can show it without
@@ -187,7 +199,17 @@ pub fn gather(repo: &Repo, cwd: &Path) -> Result<Report> {
                         .unwrap_or_default();
                     let owns = sizes.wires.iter().find(|(n, _, _)| *n == w.name).map(|(_, b, _)| *b);
                     let used = if exists { users.of_named(&w.path) } else { None };
+                    // Held by anything at all, this command's own shell
+                    // included, it cannot be removed; shown as in use only
+                    // when something else uses it.
+                    let held = used.is_some();
+                    let used = used.and_then(|u| u.without_this_command());
                     let in_use = used.is_some();
+                    let ready = record.and_then(|r| r.ready.as_ref()).map(|r| ReadyState {
+                        at_unix: r.at_unix,
+                        note: r.note.clone(),
+                        changed: uncommitted > 0 || !heads.iter().any(|(p, h)| *p == w_fold && *h == r.head),
+                    });
                     let clean = exists && uncommitted == 0 && ahead == 0;
                     let landed = clean
                         && landings.iter().any(|r| r.wire == w.name && r.state == "landed" && r.when_unix >= created);
@@ -198,10 +220,11 @@ pub fn gather(repo: &Repo, cwd: &Path) -> Result<Report> {
                         holders: used.map(|u| u.holders).unwrap_or_default(),
                         from,
                         landed,
-                        removable: exists && uncommitted == 0 && ahead == 0 && !in_use && w.kind == "wire",
+                        removable: exists && uncommitted == 0 && ahead == 0 && !held && w.kind == "wire",
                         queued: record.is_some_and(|r| r.remove_when_free.is_some()),
                         owns,
                         scratch,
+                        ready,
                         name: w.name,
                         path: w.path,
                         branch: w.branch,
@@ -310,10 +333,12 @@ pub fn render(report: &Report, all: bool) -> String {
             1 => "1 day old".to_string(),
             n => format!("{n} days old"),
         };
-        let fate = match (w.landed, w.queued, w.removable) {
-            (_, true, _) => "  landed, goes when nothing uses it",
-            (true, _, true) => "  landed, removable",
-            (true, _, false) => "  landed",
+        let fate = match (w.landed, w.queued, w.removable, &w.ready) {
+            (_, true, _, _) => "  landed, goes when nothing uses it",
+            (true, _, true, _) => "  landed, removable",
+            (true, _, false, _) => "  landed",
+            (_, _, _, Some(r)) if r.changed => "  READY, CHANGED SINCE",
+            (_, _, _, Some(_)) => "  READY",
             _ => "",
         };
         // Lanes sit under the wire they came from.
@@ -345,6 +370,20 @@ pub fn render(report: &Report, all: bool) -> String {
                 (true, None) => "not measured: `xt du`".to_string(),
             };
             out.push_str(&format!("      {indent}scratch {} ({size})\n", path.display()));
+        }
+        if let Some(r) = w.ready.as_ref().filter(|_| !w.landed) {
+            let when = crate::checks::ago(now_unix().saturating_sub(r.at_unix));
+            let note = if r.note.is_empty() { String::new() } else { format!(": {}", r.note) };
+            out.push_str(&match r.changed {
+                false => format!(
+                    "      {indent}marked ready {when} ago{note}. New work goes in a new wire (`xt wire new <name> --from {}`).\n",
+                    w.name
+                ),
+                true => format!(
+                    "      {indent}marked ready {when} ago{note}, and changed since: mark it again (`xt wire ready`) or \
+                     take the mark off (`xt wire ready --clear`).\n"
+                ),
+            });
         }
         // Who holds it, so that a leftover can be told from live work.
         if w.in_use {

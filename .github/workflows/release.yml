@@ -28,7 +28,9 @@ jobs:
           New-Item -ItemType Directory $name | Out-Null
           Copy-Item target\release\xt.exe, README.md, LICENSE $name
           Compress-Archive -Path $name -DestinationPath "$name.zip"
-          (Get-FileHash "$name.zip" -Algorithm SHA256).Hash.ToLower() + "  $name.zip" | Out-File -Encoding ascii "$name.zip.sha256"
+          # Ended with a line feed alone: `sha256sum -c` takes a carriage return as part of the file's name.
+          $sum = (Get-FileHash "$name.zip" -Algorithm SHA256).Hash.ToLower()
+          [IO.File]::WriteAllText((Join-Path $PWD "$name.zip.sha256"), "$sum  $name.zip`n")
       - name: Publish
         shell: pwsh
         env:

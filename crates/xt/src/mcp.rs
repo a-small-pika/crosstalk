@@ -49,6 +49,7 @@ fn tools() -> Value {
             "inputSchema": { "type": "object", "properties": signed(json!({
                 "wire": wire.clone(),
                 "keep_wire": { "type": "boolean", "description": "Keep the wire after it lands, to carry on in it" },
+                "dry_run": { "type": "boolean", "description": "Change nothing: say whether it merges, which checks would run, and which changed files no check covers" },
                 "checks": { "type": "array", "items": { "type": "string" }, "description": "Commands to run for this plug only, beside the repository's checks and the wire's own (wire_checks), such as a soak test only this work needs; recorded with the landing" },
                 "retries": { "type": "integer", "minimum": 0, "description": "Run a failed check up to this many times more, to tell a flaky check from a failing one. A check that failed once still fails the plug" },
                 "evidence": { "type": "array", "items": { "type": "string" }, "description": "Files to keep with the landing as evidence of what was verified outside the checks: a long run's log, timings, picture diffs (200 MB each at most)" }
@@ -184,6 +185,15 @@ fn tools() -> Value {
                 "description": { "type": "string", "description": "8 to 32 words" },
                 "wire": wire.clone()
             })) }
+        },
+        {
+            "name": "wire_ready",
+            "description": "Mark a wire as finished and waiting for somebody's review or go-ahead, when it is not plugged yet. Status shows the mark, and says when the wire has changed since. The next piece of work then goes in a new wire (wire_new, with `from` set to this wire to build on it), not into this one.",
+            "inputSchema": { "type": "object", "properties": {
+                "note": { "type": "string", "description": "What it waits for, in a few words" },
+                "clear": { "type": "boolean", "description": "Take the mark off" },
+                "wire": wire.clone()
+            } }
         }
     ])
 }
@@ -193,17 +203,21 @@ pub(crate) const INSTRUCTIONS: &str = "Crosstalk gives each agent an isolated Gi
 with the others, and a queue that merges finished wires onto trunk after the project's checks pass. Call `status` \
 first: it says where you are and what the rules are. Work in a wire (`wire_new`), commit with Git as usual, then \
 `plug`; after a conflict, `sync`, resolve, commit and plug again. A wire is for one piece of work: after a landing \
-it is removed, or once nothing uses it, so start the next piece with `wire_new`. Give each wire a description of 8 to \
+it is removed, or once nothing uses it, so start the next piece with `wire_new`. Work that is finished but waits for \
+the owner before it is plugged: mark it with `wire_ready`, and put the next piece in a new wire (`wire_new` with \
+`from`). Give each wire a description of 8 to \
 32 words (`wire_new`'s `description`, or `wire_describe`), and pass `model`, `session` and `transcript` to the first \
 tool that writes (`wire_new`, `wire_describe`, `note_add`, `task_add`, `task_update`): the server keeps them for the \
 connection and records them with what you write, so that readers can find your conversation. A landing proves only \
-what its checks test: give `plug` the `checks` your change needs beside the repository's (or set them for every plug \
+what its checks test: `plug` with `dry_run` names the checks that would run and the changed files none covers; give \
+`plug` the `checks` your change needs beside the repository's (or set them for every plug \
 of the wire with `wire_checks`), and the `evidence` files of what you verified by hand. `scratch_add` records a folder \
 outside the wire that holds its output. `search` looks through trunk, every wire and the \
 shared notes and tasks. `note_add` and the `task_*` tools record findings and progress for other agents. \
 `checkpoint` saves uncommitted work. These tools act on the wire the server was started in; pass `wire` to name \
 another. Heavy builds and anything only one agent may use at a time are not tools: run them in a shell as \
-`xt build -- <command>` and `xt lock <name> -- <command>`. A timing that needs the machine to itself is \
+`xt build -- <command>` and `xt lock <name> -- <command>`, with nothing piped after `xt build`: its last line says how \
+the command ended. A timing that needs the machine to itself is \
 `xt build --exclusive -- <command>`: every other build waits for it, so keep it short, and it says whether other \
 processes loaded the machine meanwhile.";
 
@@ -359,6 +373,10 @@ fn call(name: &str, args: &Value, cwd: &Path) -> Result<String> {
                 Some(_) => root.as_path(),
                 None => cwd.as_path(),
             };
+            if args["dry_run"].as_bool().unwrap_or(false) {
+                let preview = plug::preview(&repo, &root, &wire_name, &strings(&args["checks"]))?;
+                return Ok(plug::describe_preview(&preview));
+            }
             let options = plug::PlugOptions {
                 keep_wire: args["keep_wire"].as_bool().unwrap_or(false),
                 checks: strings(&args["checks"]),
@@ -603,6 +621,12 @@ fn call(name: &str, args: &Value, cwd: &Path) -> Result<String> {
             let by = author(&repo, &cwd, args);
             let rec = wire::describe(&repo, &wire_name, text)?;
             Ok(format!("Wire {}: {}{}", rec.name, rec.description, ask_who(&by)))
+        }
+        "wire_ready" => {
+            let (_, wire_name) = target(&repo, &cwd, args)?;
+            let clear = args["clear"].as_bool().unwrap_or(false);
+            let rec = wire::set_ready(&repo, &wire_name, args["note"].as_str().unwrap_or(""), clear)?;
+            Ok(wire::describe_ready(&rec))
         }
         other => anyhow::bail!("unknown tool `{other}`"),
     }

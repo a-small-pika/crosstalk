@@ -529,7 +529,16 @@ pub fn create(repo: &Repo, name: &str, from: Option<&str>, verify: bool, full: b
         stats: Some(made.stats),
         create_ms: Some(started.elapsed().as_millis() as u64),
         linked: made.linked,
-        from: from.map(String::from),
+        // A wire named by its branch (`wire/<name>`) is recorded by its
+        // name, which is what `xt status` groups the two by.
+        from: from.map(|f| {
+            let f = f.trim();
+            let short = f.strip_prefix("refs/heads/").unwrap_or(f);
+            match short.strip_prefix("wire/").filter(|n| repo.record(n).is_some()) {
+                Some(name) => name.to_string(),
+                None => f.to_string(),
+            }
+        }),
         remove_when_free: None,
         described: description.is_some(),
         description: description.unwrap_or_else(|| {
@@ -541,6 +550,7 @@ pub fn create(repo: &Repo, name: &str, from: Option<&str>, verify: bool, full: b
         author: purpose.author,
         checks: Vec::new(),
         scratch: Vec::new(),
+        ready: None,
     };
     repo.save_record(&record)?;
     let _ = crate::web::write(repo);
@@ -700,6 +710,47 @@ pub fn set_checks(repo: &Repo, name: &str, add: &[String], remove: &[String]) ->
     }
     repo.save_record(&rec)?;
     Ok(rec)
+}
+
+/// Mark a wire as finished and waiting for somebody's review or go-ahead,
+/// or take the mark off. The mark holds the commit it was made at, so that
+/// work added later shows.
+pub fn set_ready(repo: &Repo, name: &str, note: &str, clear: bool) -> Result<WireRecord> {
+    let mut rec = record_named(repo, name)?;
+    rec.ready = match clear {
+        true => None,
+        false => Some(crate::repo::Ready {
+            at_unix: crate::repo::now_unix(),
+            head: crate::git::git(&rec.path, ["rev-parse", "HEAD"]).with_context(|| format!("reading wire {name}'s commit"))?,
+            note: note.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect(),
+        }),
+    };
+    repo.save_record(&rec)?;
+    let _ = crate::web::write(repo);
+    Ok(rec)
+}
+
+/// What `xt wire ready` says once the mark is set or taken off.
+pub fn describe_ready(rec: &WireRecord) -> String {
+    let Some(ready) = &rec.ready else {
+        return format!("Wire {} is no longer marked ready.\n", rec.name);
+    };
+    let mut out = format!(
+        "Wire {} is marked ready at {}{}. `xt status` shows it, and says when the wire has changed since.\n",
+        rec.name,
+        &ready.head[..ready.head.len().min(10)],
+        if ready.note.is_empty() { String::new() } else { format!(": {}", ready.note) }
+    );
+    let uncommitted = status(&rec.path, &[]).map(|s| s.lines().count()).unwrap_or(0);
+    if uncommitted > 0 {
+        out.push_str(&format!("{uncommitted} uncommitted change(s) are not part of what was marked: commit them and mark it again.\n"));
+    }
+    out.push_str(&format!(
+        "Put the next piece of work in a new wire: `xt wire new <name> --from {}` builds on this one, `xt wire new <name>` \
+         starts from trunk.\n",
+        rec.name
+    ));
+    out
 }
 
 /// Add or remove a folder outside the wire that holds the wire's output.
@@ -1244,6 +1295,7 @@ pub fn adopt(repo: &Repo, path: &Path) -> Result<WireRecord> {
         author: None,
         checks: Vec::new(),
         scratch: Vec::new(),
+        ready: None,
     };
     repo.save_record(&record)?;
     Ok(record)
@@ -1412,6 +1464,7 @@ pub fn migrate(repo: &Repo, name: &str, keep: &[String], dry_run: bool) -> Resul
         author: rec.author.clone(),
         checks: rec.checks.clone(),
         scratch: rec.scratch.clone(),
+        ready: None,
     };
     repo.save_record(&record)?;
     out.old_left = remove_worktree(repo, &w.path).err().map(|e| format!("{e:#}"));
@@ -1550,6 +1603,11 @@ pub struct Holder {
     /// them: not anyone's work. The wire still cannot be removed while it
     /// does, but closing that window (or pointing it elsewhere) is safe.
     pub harmless: bool,
+    /// Part of the command that is asking: this xt, the shell and agent that
+    /// ran it, and what shares its pipeline (`xt status | head`). Not
+    /// somebody else's use of the wire, and never stopped.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub own: bool,
 }
 
 impl Holder {
@@ -1571,6 +1629,10 @@ impl Holder {
         }
         if let Some(command) = &self.command {
             out.push_str(&format!("; `{command}`"));
+        }
+        if self.own {
+            out.push_str("; part of the command that is asking");
+            return out;
         }
         if let Some(session) = &self.session {
             let mine = crate::procs::my_session().is_some_and(|s| s == *session);
@@ -1624,6 +1686,17 @@ impl InUse {
     /// Only desktop windows hold it, and only by its folders: nobody's work.
     pub fn harmless(&self) -> bool {
         !self.holders.is_empty() && self.holders.iter().all(|h| h.harmless)
+    }
+
+    /// Without the processes of the command that is asking, or `None` when
+    /// nothing else uses the wire: what `xt status` shows, since its own
+    /// shell and pipeline are not news to whoever ran it.
+    pub fn without_this_command(mut self) -> Option<InUse> {
+        if self.holders.is_empty() {
+            return Some(self);
+        }
+        self.holders.retain(|h| !h.own);
+        (!self.holders.is_empty()).then_some(self)
     }
 
     /// The reason with every process that could be named, on one line.
@@ -1747,6 +1820,7 @@ impl Users {
                     parent_running: crate::procs::parent_running(p, &self.procs),
                     desktop: crate::procs::desktop_kind(p).map(String::from),
                     harmless: false,
+                    own: false,
                 }
             }
             // Ended between the two looks.
@@ -1764,8 +1838,25 @@ impl Users {
                 parent_running: false,
                 desktop: None,
                 harmless: false,
+                own: false,
             },
         }
+    }
+
+    /// Whether `p` belongs to the command that is asking: one of the
+    /// processes that led to this one, or one started with it (within two
+    /// seconds), in the same folder, and of no other session: the other
+    /// side of a pipe. Who started it does not say, and neither does its
+    /// session: Git Bash starts its own programs (`head`, `tail`, `grep`)
+    /// through a shell that ends at once, which makes them look like
+    /// orphans, and their variables cannot be read from outside.
+    fn of_this_command(&self, p: &crate::procs::Proc, session: Option<&str>, my_session: Option<&str>) -> bool {
+        if self.mine.contains(&p.pid) {
+            return true;
+        }
+        let Some(me) = self.procs.iter().find(|q| q.pid == std::process::id()) else { return false };
+        let together = matches!((me.started, p.started), (Some(a), Some(b)) if a.abs_diff(b) <= 2);
+        together && p.cwd.is_some() && p.cwd == me.cwd && (session.is_none() || session == my_session)
     }
 
     /// Everyone who uses the wire at `root` (folded) in a way that can be
@@ -1870,9 +1961,20 @@ impl Users {
             // Another session's process is left alone unless that session's
             // agent program is known to have ended.
             let another_session = h.session.as_deref().is_some_and(|s| my_session.as_deref() != Some(s)) && !h.session_ended;
-            // Never stop a person's window, an interactive terminal, or a process
-            // of another agent session that is still running.
-            h.stoppable = h.orphan && (works_here || reads) && h.desktop.is_none() && !interactive_terminal && !another_session;
+            // Standing in the wire, or naming it, is all the asking command
+            // does there. One of its processes that holds a file open or runs
+            // a program from the wire uses it like anybody else.
+            let stands = h.how.iter().all(|w| w.starts_with("works in") || w.starts_with("names the wire"));
+            h.own = stands && proc.is_some_and(|p| self.of_this_command(p, h.session.as_deref(), my_session.as_deref()));
+            // Never stop a person's window, an interactive terminal, a process
+            // of another agent session that is still running, or a part of
+            // the command that is asking.
+            h.stoppable = h.orphan
+                && (works_here || reads)
+                && h.desktop.is_none()
+                && !interactive_terminal
+                && !another_session
+                && !h.own;
             h.harmless = h.desktop.is_some()
                 && !hold_files.contains(&h.pid)
                 && !h.how.is_empty()
@@ -2362,6 +2464,12 @@ pub fn describe_plan(p: &DropPlan, options: &DropOptions) -> String {
                 out.push_str(&format!("  BLOCKED: a process is using the wire: {why}. Close it first:\n"));
                 for h in &p.holders {
                     out.push_str(&format!("    - {}\n", h.describe()));
+                }
+                if p.holders.iter().all(|h| h.own) {
+                    out.push_str(
+                        "  Only this command's own shell stands in the wire: run the command from another folder (the main \
+                         folder, say).\n",
+                    );
                 }
             }
         }

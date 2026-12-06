@@ -789,7 +789,7 @@ fn mcp_offers_every_tool_and_acts_on_a_named_wire_from_the_main_folder() {
         names,
         [
             "status", "wire_new", "plug", "sync", "own", "checkpoint", "note_add", "note_search", "search", "task_list",
-            "task_add", "task_update", "wire_drop", "wire_checks", "scratch_add", "evidence_add", "wire_describe"
+            "task_add", "task_update", "wire_drop", "wire_checks", "scratch_add", "evidence_add", "wire_describe", "wire_ready"
         ]
     );
     for t in tools {
@@ -936,6 +936,43 @@ fn status_and_dry_run_see_use_anywhere_inside_a_wire() {
     assert_eq!(lab.git(&wire, &["status", "--porcelain"]), "");
     lab.ok(&lab.repo, &["wire", "drop", "alpha"]);
     assert!(!wire.exists());
+}
+
+/// `xt status | head` from a shell in a wire used to list that shell and the
+/// other side of the pipe as users of the wire.
+#[cfg(windows)]
+#[test]
+fn status_does_not_count_the_command_that_asks() {
+    use std::os::windows::process::CommandExt;
+    let lab = Lab::new("inuse-own");
+    lab.ok(&lab.repo, &["init"]);
+    let wire = lab.wire("alpha");
+    // Somebody else's work in the wire, started well before.
+    let other = idle_in(&wire);
+    std::thread::sleep(std::time::Duration::from_millis(3500));
+    // The other side of the pipe has no session that can be read, as a
+    // program of Git Bash has none, while xt itself has one.
+    let piped = |args: &str| {
+        let out = Command::new("cmd")
+            .raw_arg(format!("/C {} {args} | cmd /C \"set XT_SESSION=& findstr /V zzzz\"", env!("CARGO_BIN_EXE_xt")))
+            .current_dir(&wire)
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env("XT_SESSION", "s-asking")
+            .output()
+            .unwrap();
+        text(&out)
+    };
+    let status = piped("status");
+    assert!(status.contains("IN USE") && status.contains("-n 40 127.0.0.1"), "the other process is named: {status}");
+    assert!(!status.contains("findstr") && !status.contains("cmd.exe"), "its own shell and pipe are not: {status}");
+    stop(other);
+    let status = piped("status");
+    assert!(!status.contains("IN USE") && !status.contains("--stop-orphans"), "{status}");
+    // The wire still cannot be removed from a shell that stands in it, and
+    // the answer says that the shell is the asker's own.
+    let plan = piped("wire drop alpha --dry-run");
+    assert!(plan.contains("part of the command that is asking") && plan.contains("run the command from another folder"), "{plan}");
+    assert!(!plan.contains("--stop-orphans"), "{plan}");
 }
 
 /// Not a test: a stand-in for a file browser or editor window, which holds
@@ -1797,6 +1834,13 @@ fn a_build_can_be_given_a_limit_on_how_long_it_holds_its_slot() {
         .unwrap();
     assert_eq!(out.status.code(), Some(124), "{}", text(&out));
     assert!(String::from_utf8_lossy(&out.stderr).contains("--max-hold"), "{}", text(&out));
+    // The last line says how it ended, for output that is cut short.
+    let last = |out: &Output| String::from_utf8_lossy(&out.stderr).trim_end().lines().last().unwrap_or_default().to_string();
+    assert!(last(&out).contains("xt build: STOPPED at its --max-hold (exit 124) after "), "{}", text(&out));
+    let fine = lab.xt(&lab.repo, &["build", "--", "git", "--version"]);
+    assert!(last(&fine).starts_with("crosstalk: xt build: passed (exit 0) after "), "{}", text(&fine));
+    let failed = lab.xt(&lab.repo, &["build", "--", "git", "no-such-command"]);
+    assert!(!failed.status.success() && last(&failed).contains("xt build: FAILED (exit "), "{}", text(&failed));
     assert!(started.elapsed().as_secs() < 20, "the command was not stopped promptly");
     assert!(lab.ok(&lab.repo, &["build", "--queue"]).contains("all 1 free"), "and its slot is free again");
     let bad = lab.xt(&lab.repo, &["build", "--max-hold", "soon", "--", "git", "--version"]);
@@ -2412,6 +2456,47 @@ fn shell_hooks_keep_builds_in_the_wire_and_explain_a_refused_write() {
     let said = hook(&lab, "post-tool-use", failed);
     assert!(said.contains("\"PostToolUseFailure\"") && said.contains("xt own --deep docs/guide"), "{said}");
 
+    // A command that did not fail and only printed the words (a guide, a log)
+    // was refused nothing. The same words from a failed command still get the
+    // general advice.
+    let mut printed = shell("xt agents guide");
+    printed["tool_response"] = json!({ "stdout": "A refused edit, `Permission denied` or `Access is denied` inside docs/ means...", "stderr": "" });
+    assert!(hook(&lab, "post-tool-use", printed.clone()).is_empty(), "{}", hook(&lab, "post-tool-use", printed.clone()));
+    let mut found = shell("grep -rn denied docs");
+    found["tool_response"] = json!({ "stdout": "docs/guide/g1.md:3: open failed: Permission denied", "stderr": "" });
+    assert!(hook(&lab, "post-tool-use", found.clone()).is_empty(), "{}", hook(&lab, "post-tool-use", found.clone()));
+    printed["tool_response"] = json!({ "stdout": "", "stderr": "write failed: Permission denied" });
+    assert!(hook(&lab, "post-tool-use", printed.clone()).is_empty(), "nothing names what was refused");
+    printed["hook_event_name"] = json!("PostToolUseFailure");
+    assert!(hook(&lab, "post-tool-use", printed).contains("xt own <path>"));
+
+    // A program that would not read a file it reached through a link: the
+    // hook names the folder to make real. Only for a command that failed.
+    let mut loader = shell("app --load docs/guide/g1.md");
+    loader["hook_event_name"] = json!("PostToolUseFailure");
+    loader["error"] = json!("Exit code 2\nerror: docs/guide/g1.md escapes the project folder");
+    let said = hook(&lab, "post-tool-use", loader.clone());
+    assert!(said.contains("behind a read-only link") && said.contains("`xt own --deep docs/guide`"), "{said}");
+    loader["hook_event_name"] = json!("PostToolUse");
+    assert!(hook(&lab, "post-tool-use", loader).is_empty());
+
+    // A build that failed behind a pipe: the command as a whole succeeded,
+    // so the hook says what the build's own exit code was.
+    let build = lab.xt(&wire, &["build", "--", "git", "no-such-command"]);
+    assert!(!build.status.success());
+    let mut piped = shell("xt build -- git no-such-command 2>&1 | tail -5");
+    piped["tool_response"] = json!({ "stdout": "", "stderr": "" });
+    let said = hook(&lab, "post-tool-use", piped.clone());
+    assert!(said.contains("the build FAILED") && said.contains("git no-such-command"), "{said}");
+    let mut another = piped.clone();
+    another["tool_input"]["command"] = json!("xt build -- git --version | tail -5");
+    assert!(hook(&lab, "post-tool-use", another).is_empty(), "another build than the one that failed");
+    piped["hook_event_name"] = json!("PostToolUseFailure");
+    assert!(hook(&lab, "post-tool-use", piped.clone()).is_empty(), "a command that failed says so by itself");
+    piped["hook_event_name"] = json!("PostToolUse");
+    lab.ok(&wire, &["build", "--", "git", "--version"]);
+    assert!(hook(&lab, "post-tool-use", piped).is_empty(), "the newest build passed");
+
     // Cargo outside `xt build`: said once per session, not for `xt build` itself.
     let built = |command: &str, session: &str| {
         let mut b = fine.clone();
@@ -2888,6 +2973,26 @@ fn cargo_through_xt_build_runs_in_a_warm_folder_per_slot() {
     assert_eq!(fs::read_to_string(beta.join("made.txt")).unwrap(), "made");
     assert!(!alpha.join("made.txt").exists());
 
+    // The last line says how the build ended, and `--take` brings what it
+    // made into the wire while the slot is still held.
+    let last = |out: &Output| String::from_utf8_lossy(&out.stderr).trim_end().lines().last().unwrap_or_default().to_string();
+    let exe = if cfg!(windows) { "target/debug/tool.exe" } else { "target/debug/tool" };
+    let into = format!("{exe}=bin/");
+    let out = lab.xt(&beta, &["build", "--take", exe, "--take", &into, "--", "cargo", "build", "--offline"]);
+    assert!(out.status.success() && text(&out).contains("crosstalk: took "), "{}", text(&out));
+    assert!(last(&out).starts_with("crosstalk: xt build: passed (exit 0) after "), "{}", text(&out));
+    let name = Path::new(exe).file_name().unwrap();
+    assert!(beta.join(exe).is_file() && beta.join("bin").join(name).is_file(), "{}", text(&out));
+    // A failed build takes nothing, and its last line says that it failed.
+    let out = lab.xt(&beta, &["build", "--take", exe, "--", "cargo", "build", "--offline", "--bin", "absent"]);
+    assert!(!out.status.success() && text(&out).contains("nothing taken"), "{}", text(&out));
+    assert!(last(&out).contains("xt build: FAILED (exit 101)"), "{}", text(&out));
+    // Asking for what the build did not make fails by itself.
+    let out = lab.xt(&beta, &["build", "--take", "target/debug/absent", "--", "cargo", "build", "--offline"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(text(&out).contains("was not built") && last(&out).contains("a --take FAILED"), "{}", text(&out));
+    fs::remove_dir_all(beta.join("bin")).unwrap();
+
     // A warm-up compiles once in every slot's folder, keeping the state.
     let warmed = lab.ok(r, &["build", "--warm-up", "--", "cargo", "build", "--offline"]);
     assert!(warmed.contains("slot 0: exit 0"), "{warmed}");
@@ -3043,6 +3148,89 @@ fn a_landing_names_what_no_limited_check_covered_runs_wire_checks_and_keeps_evid
     // Removed again, the wire's plug runs the repository's checks only.
     let checks = lab.ok(&wire, &["wire", "checks", "--remove", "all"]);
     assert!(checks.contains("repository's checks only"), "{checks}");
+}
+
+#[test]
+fn a_dry_run_of_a_plug_names_its_checks_what_they_miss_and_what_others_ran() {
+    let lab = Lab::new("plug-preview");
+    lab.ok(&lab.repo, &["init", "--check", "git --version", "--check-when", "src/**", "git status --short"]);
+    // An earlier plug that changed the guide ran a check of its own.
+    let first = lab.wire("first");
+    append(&first.join("docs").join("guide").join("g0.md"), "more\n").unwrap();
+    lab.commit_all(&first, "guide");
+    lab.ok(&first, &["plug", "--check", "git log -1 --format=%H"]);
+
+    let wire = lab.wire("second");
+    append(&wire.join("docs").join("guide").join("g1.md"), "more\n").unwrap();
+    lab.commit_all(&wire, "guide again");
+    let trunk = lab.git(&lab.repo, &["rev-parse", "refs/crosstalk/trunk"]);
+    let out = lab.ok(&wire, &["plug", "--dry-run"]);
+    assert!(out.contains("nothing was merged, run or changed"), "{out}");
+    assert!(out.contains("Brings 1 commit(s) that change 1 file(s); it merges cleanly"), "{out}");
+    assert!(out.contains("Would run: `git --version`."), "{out}");
+    assert!(out.contains("Would not run") && out.contains("`git status --short` (when src/** changes)"), "{out}");
+    assert!(out.contains("covers 1 of the changed file(s): `docs/guide/g1.md`"), "{out}");
+    assert!(out.contains("`git log -1 --format=%H` (wire first, ") && out.contains("docs/guide)"), "{out}");
+    // Given to this plug, that check would run and is no longer offered.
+    let out = lab.ok(&wire, &["plug", "--dry-run", "--check", "git log -1 --format=%H"]);
+    assert!(out.contains("Would run: `git --version`; `git log -1 --format=%H`.") && !out.contains("Earlier plugs"), "{out}");
+    let json: serde_json::Value = serde_json::from_str(&lab.ok(&wire, &["--json", "plug", "--dry-run"])).unwrap();
+    assert_eq!(json["uncovered"][0], "docs/guide/g1.md", "{json}");
+    assert_eq!(json["suggested"][0]["command"], "git log -1 --format=%H", "{json}");
+    // Looking changed nothing.
+    assert_eq!(lab.git(&lab.repo, &["rev-parse", "refs/crosstalk/trunk"]), trunk);
+    assert!(wire.is_dir() && lab.ok(&lab.repo, &["build", "--queue"]).contains("nobody waiting"));
+
+    // Uncommitted changes and a conflict are said as the plug would say them.
+    fs::write(wire.join("README.md"), "second's readme\n").unwrap();
+    let out = lab.xt(&wire, &["plug", "--dry-run"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(text(&out).contains("NOT READY: 1 uncommitted change(s)"), "{}", text(&out));
+    lab.commit_all(&wire, "readme");
+    let third = lab.wire("third");
+    fs::write(third.join("README.md"), "third's readme\n").unwrap();
+    lab.commit_all(&third, "readme");
+    lab.ok(&third, &["plug"]);
+    let out = lab.xt(&wire, &["plug", "--dry-run"]);
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    assert!(text(&out).contains("CONFLICT with trunk in: README.md"), "{}", text(&out));
+    // The MCP tool says the same.
+    let said = mcp_calls(&lab.repo, &[("plug", serde_json::json!({ "wire": "second", "dry_run": true }))]);
+    assert!(!said[0].1 && said[0].0.contains("CONFLICT with trunk in: README.md"), "{}", said[0].0);
+}
+
+#[test]
+fn a_wire_marked_ready_says_so_until_it_changes_or_lands() {
+    use serde_json::json;
+    let lab = Lab::new("ready");
+    lab.ok(&lab.repo, &["init"]);
+    let wire = lab.wire("alpha");
+    append(&wire.join("README.md"), "more\n").unwrap();
+    lab.commit_all(&wire, "readme");
+    let said = lab.ok(&wire, &["wire", "ready", "waiting for the owner's review"]);
+    assert!(said.contains("marked ready at ") && said.contains("xt wire new <name> --from alpha"), "{said}");
+    let status = lab.ok(&lab.repo, &["status"]);
+    assert!(status_line(&lab, "alpha").ends_with("READY"), "{status}");
+    assert!(status.contains("waiting for the owner's review. New work goes in a new wire"), "{status}");
+    // A session that starts in it is told to put new work elsewhere.
+    let told = hook(&lab, "session-start", json!({ "cwd": wire.to_str().unwrap() }));
+    assert!(told.contains("marked ready (waiting for the owner's review)") && told.contains("--from alpha"), "{told}");
+
+    // Work added afterwards shows, and the mark can be taken off.
+    append(&wire.join("README.md"), "and more\n").unwrap();
+    let status = lab.ok(&lab.repo, &["status"]);
+    assert!(status_line(&lab, "alpha").ends_with("READY, CHANGED SINCE") && status.contains("xt wire ready --clear"), "{status}");
+    lab.commit_all(&wire, "more");
+    assert!(status_line(&lab, "alpha").ends_with("READY, CHANGED SINCE"));
+    let cleared = lab.ok(&lab.repo, &["wire", "ready", "--clear", "--wire", "alpha"]);
+    assert!(cleared.contains("no longer marked ready") && !status_line(&lab, "alpha").contains("READY"), "{cleared}");
+
+    // Through the MCP server, and gone once the wire has landed.
+    let said = mcp_calls(&lab.repo, &[("wire_ready", json!({ "wire": "alpha", "note": "soak test passed" }))]);
+    assert!(!said[0].1 && said[0].0.contains("marked ready at ") && said[0].0.contains("soak test passed"), "{}", said[0].0);
+    assert!(status_line(&lab, "alpha").ends_with("READY"));
+    lab.ok(&wire, &["plug", "--keep-wire"]);
+    assert!(!status_line(&lab, "alpha").contains("READY"), "{}", status_line(&lab, "alpha"));
 }
 
 #[test]

@@ -139,7 +139,7 @@ xt wire new fix-login --description "Fix the login form so a wrong password show
 | Command | What it does |
 |---|---|
 | `xt wire new <name>` | Makes a wire and prints its folder |
-| `xt plug` | Lands the current wire: merge, check, move trunk, remove the wire |
+| `xt plug` | Lands the current wire: merge, check, move trunk, remove the wire. `--dry-run` says what it would check |
 | `xt sync` | Merges the latest trunk into the current wire |
 | `xt own <path>` | Makes a protected path in a wire writable |
 | `xt status` | Shows every wire, what it is doing and what uses it |

@@ -465,11 +465,16 @@ fn guard_shell(input: &serde_json::Value) -> Result<()> {
         return Ok(());
     }
     deny(&format!(
-        "Crosstalk: in a wire, Cargo builds into the wire's own `target` folder ({}). This command points it at {}, \
-         outside the wire, where other agents' builds would wait on it and mix with it. Run it without \
-         CARGO_TARGET_DIR or --target-dir.",
+        "Crosstalk: this command points Cargo's build folder at {}, outside the wire, where other agents' builds would \
+         wait on it and mix with it. Run it without CARGO_TARGET_DIR or --target-dir: Cargo then builds into the wire's \
+         own `target` folder ({}){}.",
+        target.display(),
         root.join("target").display(),
-        target.display()
+        match repo.warm_builds_on() {
+            true => ", or, run through `xt build`, in the build slot's warm folder (`--take <path>` copies a built file \
+                     into the wire)",
+            false => "",
+        }
     ));
     Ok(())
 }
@@ -521,9 +526,22 @@ fn guard_main(repo: &Repo, input: &serde_json::Value, file: &Path) -> bool {
     true
 }
 
+/// Whether the shell command a `PostToolUse*` hook is about failed. Claude
+/// Code reports a failed command as `PostToolUseFailure`; others give an
+/// exit code with the response.
+fn command_failed(input: &serde_json::Value) -> bool {
+    input["hook_event_name"].as_str() == Some("PostToolUseFailure")
+        || ["exit_code", "exitCode", "returncode"].iter().any(|k| input["tool_response"][k].as_i64().is_some_and(|c| c != 0))
+}
+
 /// `PostToolUse` for shell commands: when a command was refused a write,
 /// say whether that was a read-only link to the shared base, and the
 /// `xt own` that fixes it. The operating system's own message never says.
+///
+/// A command that did not fail may only have printed the words (a guide, a
+/// log, a search result): then nothing is said, unless a line of its output
+/// has both the refusal and a path that is read-only here, as with
+/// `cp a b || true`.
 fn explain_refusal(input: &serde_json::Value) -> Option<String> {
     // What the command printed: `tool_response` when it succeeded, `error`
     // when it failed (`PostToolUseFailure`), as most refused writes do.
@@ -543,14 +561,53 @@ fn explain_refusal(input: &serde_json::Value) -> Option<String> {
     strings(&input["error"], &mut said);
     let lower = said.to_lowercase();
     let refused = ["access is denied", "permission denied", "os error 5)", "eacces", "eperm", "read-only file system"];
-    if !refused.iter().any(|r| lower.contains(r)) {
+    let failed = command_failed(input);
+    // A program that follows a link and then finds the file outside its own
+    // folder refuses to read it, in words of its own. Only a guess, so only
+    // for a command that failed and names a path that is behind a link.
+    let behind_a_link = [
+        "symlink",
+        "symbolic link",
+        "junction",
+        "reparse point",
+        "escapes",
+        "outside of",
+        "outside the",
+        "not within",
+        "not inside",
+        "path traversal",
+    ];
+    let write = refused.iter().any(|r| lower.contains(r));
+    let read = !write && failed && behind_a_link.iter().any(|r| lower.contains(r));
+    if !write && !read {
         return None;
     }
     let cwd = input_cwd(input);
     let repo = Repo::open(&cwd).ok()?;
     let command = input["tool_input"]["command"].as_str().unwrap_or("");
     // Python and others print a path with its backslashes doubled.
-    let text = format!("{command}\n{}", said.replace("\\\\", "\\"));
+    let said = said.replace("\\\\", "\\");
+    let text = match failed {
+        true => format!("{command}\n{said}"),
+        // Only the lines that report a refusal: not one that quotes the
+        // words (`Permission denied`), and not a search hit (`file:12: ...`).
+        false => said
+            .lines()
+            .filter(|l| {
+                let l = l.to_lowercase();
+                let hit = l.split_once(':').is_some_and(|(_, rest)| {
+                    rest.split_once(':').is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                });
+                !hit && refused.iter().any(|r| {
+                    l.match_indices(r).any(|(at, _)| !l[..at].ends_with(['`', '"', '\'']))
+                })
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    };
+    if text.is_empty() {
+        return None;
+    }
     let tokens = || text.split(|c: char| c.is_whitespace() || matches!(c, '"' | '`' | '\'' | '(' | ')' | ',' | '[' | ']'));
     // The wire the command ran in, else the first wire a path in the command
     // or its output is in (a script run from elsewhere writing into a wire).
@@ -572,11 +629,18 @@ fn explain_refusal(input: &serde_json::Value) -> Option<String> {
         for part in rel.components() {
             at.push(part);
             if crate::links::is_link(&at) {
-                fix = Some(format!("xt own --deep {}", rel.parent().unwrap_or(&rel).display()));
+                // The folder the file is in, made real with all it holds;
+                // for the linked folder itself, that folder alone.
+                fix = Some(match rel.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    // A folder a program would not read is made real itself.
+                    _ if read && path.is_dir() => format!("xt own --deep {}", rel.display()),
+                    Some(folder) => format!("xt own --deep {}", folder.display()),
+                    None => format!("xt own {}", rel.display()),
+                });
                 break;
             }
         }
-        if fix.is_none() && path.is_file() && crate::fsclone::is_protected(&path) {
+        if fix.is_none() && !read && path.is_file() && crate::fsclone::is_protected(&path) {
             fix = Some(format!("xt own {}", rel.display()));
         }
         if let Some(fix) = fix.map(|f| f.replace('\\', "/")) {
@@ -587,7 +651,18 @@ fn explain_refusal(input: &serde_json::Value) -> Option<String> {
     }
     let rec = repo.records().into_iter().find(|r| r.path == root);
     let linked = rec.map(|r| r.linked).unwrap_or_default();
+    if read {
+        return (!fixes.is_empty()).then(|| {
+            format!(
+                "Crosstalk: a path this command names is behind a read-only link to the shared base, so the file's real \
+                 place is outside this wire. If the program refused it for that reason, run `{}` to make the folder real \
+                 in the wire, then run the command again. Do not write into the linked folder to get around it.",
+                fixes.join("`, `")
+            )
+        });
+    }
     let note = match (fixes.is_empty(), linked.is_empty()) {
+        (true, _) if !failed => return None,
         (false, _) => format!(
             "Crosstalk: the refused write was to a read-only link to the shared base. Run `{}`, then run the command again.",
             fixes.join("`, `")
@@ -603,6 +678,45 @@ fn explain_refusal(input: &serde_json::Value) -> Option<String> {
         (true, true) => return None,
     };
     Some(note)
+}
+
+/// After a command that ran `xt build` and did not fail as a whole: when the
+/// build itself failed, say so. A pipe (`xt build ... | tail`), a `;` or an
+/// `|| true` after it gives the command the exit status of what came last,
+/// and `head` can cut the line that says how the build ended.
+fn hidden_build_failure(input: &serde_json::Value) -> Option<String> {
+    if command_failed(input) {
+        return None;
+    }
+    let command = input["tool_input"]["command"].as_str().filter(|c| c.contains("build"))?;
+    let ran = simple_commands(command).iter().any(|words| {
+        after_program(words, "xt").is_some_and(|rest| rest.first().is_some_and(|w| w == "build") && rest.iter().any(|w| w == "--"))
+    });
+    if !ran {
+        return None;
+    }
+    let cwd = input_cwd(input);
+    let repo = Repo::open(&cwd).ok().filter(|r| r.initialised)?;
+    let who = wire::locate(&repo, &cwd)
+        .and_then(|(root, _)| repo.records().into_iter().find(|r| r.path == root))
+        .map(|r| r.name)
+        .unwrap_or_else(|| "main".into());
+    let past = crate::slots::last_of(&repo, &who)?;
+    // The build this command ran: it ended just now, and its words are in
+    // the command.
+    let plain = |s: &str| s.replace(['"', '\''], "").split_whitespace().collect::<Vec<_>>().join(" ");
+    if past.code == 0 || crate::repo::now_unix().saturating_sub(past.ended) > 60 || !plain(command).contains(&plain(&past.what)) {
+        return None;
+    }
+    Some(format!(
+        "Crosstalk: the build FAILED: `xt build -- {}` ended with exit code {} after {}. The command as a whole did \
+         not fail, because what follows `xt build` (a pipe such as `| tail`, a `;`, `|| true`) set its exit status and \
+         may have cut the output. Run `xt build` as the last command with nothing after it; to keep the output short, \
+         send it to a file and read the end. Its last line always says how the build ended.",
+        past.what,
+        past.code,
+        crate::slots::span(past.seconds)
+    ))
 }
 
 /// After Cargo built or tested in a wire outside `xt build`: once per
@@ -669,7 +783,8 @@ pub fn pre_tool_use() -> Result<()> {
 pub fn post_tool_use() -> Result<()> {
     let Ok(input) = read_input() else { return Ok(()) };
     if is_shell(&input) {
-        let notes: Vec<String> = [explain_refusal(&input), build_hint(&input)].into_iter().flatten().collect();
+        let notes: Vec<String> =
+            [explain_refusal(&input), hidden_build_failure(&input), build_hint(&input)].into_iter().flatten().collect();
         if !notes.is_empty() {
             let event = input["hook_event_name"].as_str().unwrap_or("PostToolUse");
             println!(
@@ -701,7 +816,8 @@ pub fn context_for(cwd: &Path, model_known: bool) -> Option<String> {
              checks and lands only if they pass (after a conflict: `xt sync`, resolve, commit, plug again; a full \
              volume is not a failed check). A landing proves only what its checks test: add one with \
              `--check \"<command>\"`, attach what you verified by hand with `--evidence <file>`. Once landed, the \
-             wire is removed: start the next piece in a new one. Heavy builds and tests: `xt build -- <command>`. \
+             wire is removed: start the next piece in a new one. Heavy builds and tests: `xt build -- <command>`, \
+             with nothing piped after it (its last line says how it ended). \
              Uncommitted work: `xt checkpoint`, not `git stash`. If the shell refuses an `xt` command, the \
              `crosstalk` MCP tool of the same name does the same.",
             rec.name, rec.branch
@@ -712,7 +828,8 @@ pub fn context_for(cwd: &Path, model_known: bool) -> Option<String> {
         if repo.warm_builds_on() {
             text.push_str(
                 " `xt build -- cargo ...` runs in a warm build folder with this wire's files, so rebuilds are \
-                 incremental; run what you built through `xt build` too.",
+                 incremental; run what you built through `xt build` too, or copy it into the wire with \
+                 `xt build --take <path> -- cargo ...`.",
             );
         }
         if repo.rust_cache_on() {
@@ -724,13 +841,23 @@ pub fn context_for(cwd: &Path, model_known: bool) -> Option<String> {
                  words: `xt wire describe \"<description>\"`.",
             );
         }
+        if let Some(ready) = &rec.ready {
+            text.push_str(&format!(
+                " This wire is marked ready{}: its work is finished and waits for review or a go-ahead. Do not add \
+                 another piece of work to it: `xt wire new <name> --from {}` starts a wire that builds on it. If it is \
+                 not finished after all, `xt wire ready --clear`.",
+                if ready.note.is_empty() { String::new() } else { format!(" ({})", ready.note) },
+                rec.name
+            ));
+        }
         if !rec.linked.is_empty() {
             text.push_str(&format!(
                 " These folders are read-only links to a shared base: {}. Reading and building work normally, but \
                  Glob, Grep and `ls` do NOT see inside them: use `xt search <words>` or `git grep <pattern> -- \
                  <folder>`. Before writing there by any tool, run `xt own <path>` (`--deep` for a folder) and read \
                  the file again; a `shared-checkout path`, `Permission denied` or `Access is denied` refusal means \
-                 this.",
+                 this, and so does a program that refuses to read a file there because its real place is outside \
+                 the wire.",
                 rec.linked.join(", ")
             ));
         }
@@ -966,20 +1093,24 @@ its own branch that shares disk space with the others. Work reaches trunk only t
 - Commit in the wire as usual. `xt checkpoint` saves uncommitted work; `git stash` is
   shared by every worktree, so do not use it.
 - Land with `xt plug`: it merges onto trunk, runs the checks and lands only if they pass.
-  A landing proves only what its checks test: test what you changed first, add checks
-  with `--check`, and attach what you verified by hand with `--evidence`. After a
-  conflict: `xt sync`, resolve, commit, plug again.
+  A landing proves only what its checks test: `xt plug --dry-run` names the checks and
+  the changed files none covers; test what you changed, add checks with `--check`, and
+  attach what you verified by hand with `--evidence`. After a conflict: `xt sync`,
+  resolve, commit, plug again.
 - Share the machine: heavy builds and test suites as `xt build -- <command>` (quick
-  commands directly); timings as `xt build --exclusive -- <command>`; things only one
-  agent may use at a time as `xt lock <name> -- <command>`.
-- If a write is refused inside a wire, run `xt own <path>` (`--deep` for a folder).
+  commands directly), with nothing piped after it: its last line says how it ended.
+  Timings as `xt build --exclusive -- <command>`; things only one agent may use at a
+  time as `xt lock <name> -- <command>`.
+- If a write is refused inside a wire, or a program refuses a file it reaches through a
+  link, run `xt own <path>` (`--deep` for a folder).
 - Find code, declared names and notes anywhere, linked folders and other wires included,
   with `xt search <words>`. Leave findings with `xt note add <topic> "<text>"` (an entry
   naming files is marked `Possibly stale` once trunk changes them); track work with
   `xt task`.
 - If `xt whoami` shows no model, say yours once: `xt whoami --model <model-id>`.
-- A wire is for one piece of work; it is removed after it lands. Remove one by hand with
-  `xt wire drop <name>`, never by deleting its folder.
+- A wire is for one piece of work; it is removed after it lands. Work that is finished
+  and waits for the owner: `xt wire ready`, and the next piece goes in a new wire.
+  Remove a wire by hand with `xt wire drop <name>`, never by deleting its folder.
 - `xt status` shows where you are and how every wire stands. `xt agents guide` has the
   details: plug's exit codes, builds, read-only links, removal, the MCP tools.
 "#
@@ -1048,6 +1179,11 @@ that shares disk space with the others. Finished work reaches trunk only through
   nothing more, so test what you changed yourself before you plug. Some checks run
   only when the merge changes the paths they cover; the landing names the ones it
   left out, and the changed files that no such check covered.
+- `xt plug --dry-run` says all of that before anything runs: whether the wire merges,
+  which checks would run, which changed files no check limited to paths covers, and
+  the checks earlier plugs added for themselves when they changed files in the same
+  folders. It changes nothing, and exits with 2 on a conflict and 1 when changes are
+  not committed.
 - When your change needs a check the repository does not run (a soak test, a
   benchmark), add it: `xt plug --check "<command>"` for this plug, or
   `xt wire checks --add "<command>"` for every plug of the wire. It is recorded with
@@ -1061,6 +1197,11 @@ that shares disk space with the others. Finished work reaches trunk only through
   or another process is still in it, removed as soon as nothing uses it (unless it gets
   new commits or edits first). Start the next piece of work in a new wire. To carry on
   in the same one, plug with `xt plug --keep-wire`.
+- Work that is finished but must wait for the owner's review or go-ahead before it is
+  plugged: mark the wire with `xt wire ready "<what it waits for>"`. `xt status` shows
+  `READY`, and `READY, CHANGED SINCE` once it has new commits or edits. Another piece
+  of work then goes in a new wire, not into this one: `xt wire new <name> --from
+  <this-wire>` builds on it. `xt wire ready --clear` takes the mark off.
 - After a conflict, run `xt sync`, resolve, commit and plug again. `xt sync` also picks
   up work other agents have landed. `xt sync --from <other-wire>` merges that wire's
   latest commits instead of trunk, for a wire stacked on it.
@@ -1071,6 +1212,11 @@ that shares disk space with the others. Finished work reaches trunk only through
   Slots are few and are given out in the order asked for; `xt build --queue` shows
   what is running and who is waiting. Keep quick commands out of it: anything that
   takes seconds and little CPU should be run directly, or it waits behind full builds.
+- `xt build` ends with a line that says how the command ended: `crosstalk: xt build:
+  passed (exit 0) after 35 s`, or `FAILED (exit 101)`. Run it with nothing after it.
+  A pipe (`xt build ... | tail`) gives the command the pipe's exit code, so a failed
+  build looks like a success, and `head` cuts that last line. To keep the output
+  short, send it to a file and read the end.
 - `xt build --queue` also says how long each build usually takes and when each waiter
   should start, from earlier runs of the same command: decide from it whether to wait
   or do something else first.
@@ -1085,9 +1231,10 @@ that shares disk space with the others. Finished work reaches trunk only through
   it, give the repository with `--repo <folder>`.
 - For anything only one agent can use at a time (a port, a device, a database), run it
   as `xt lock <name> -- <command>`.
-- Cargo builds into your wire's own `target` folder. Never point `CARGO_TARGET_DIR` or
-  `--target-dir` outside the wire: other agents' builds would wait on yours and mix with
-  them. Claude Code's hook refuses such a command.
+- `cargo` run directly builds into your wire's own `target` folder; through `xt build`
+  with warm builds on, into its build slot's folder (see below). Never point
+  `CARGO_TARGET_DIR` or `--target-dir` outside the wire: other agents' builds would
+  wait on yours and mix with them. Claude Code's hook refuses such a command.
 - `xt wire trim` removes build output of your wire that is cheap to make again
   (incremental state, test programs a newer build replaced) when the disk is short.
 - Output you keep outside the wire (videos, archives, long runs' logs on another
@@ -1099,8 +1246,13 @@ that shares disk space with the others. Finished work reaches trunk only through
   from build to build, so a rebuild after an edit is quick even in a new wire. What
   the build makes stays there: run what you built through `xt build` too
   (`xt build -- cargo test ...`, `xt build -- cargo run ...`). Files the command
-  changes outside `target` (a formatter's edits, test output) are copied back into
-  your wire. `xt build --here -- <command>` builds in your wire itself.
+  changes outside `target` (a formatter's edits, test output, generated files) are
+  copied back into your wire. `xt build --here -- <command>` builds in your wire itself.
+- To use a built program outside `xt build`, have the build copy it into your wire
+  while the slot is still yours: `xt build --take target/debug/app.exe -- cargo build`
+  (`--take <path>=<where>` puts it elsewhere; repeatable). Never copy files out of a
+  slot's folder by hand: the next build there, yours or another agent's, replaces
+  them, and a failed build leaves an older program in place.
 - When the repository's Rust compile cache is on (`xt doctor` says), `cargo` in a wire
   compiles through it by itself: a crate another wire already compiled from the same
   sources comes from the cache in a moment. Build as usual, and do not set
@@ -1115,6 +1267,11 @@ that shares disk space with the others. Finished work reaches trunk only through
   whole folder). A refused edit, `Permission denied` or `Access is denied` inside a
   wire means this. In Claude Code, the hook names the `xt own` to run after a shell
   command is refused a write.
+- A program that follows links may refuse a file it reaches through one, because the
+  file's real place is outside the wire (a loader that says a path escapes its
+  folder). That is a refused read, not a broken checkout: `xt own --deep <folder>`
+  makes the folder real. Do not run a command that writes (`git lfs checkout`, a
+  generator) against a linked folder to get around it.
 - Before a `git merge` or `git checkout` of another commit by hand, run
   `xt own --for <ref>`. `xt sync` and `xt plug` do this themselves.
 - File-search tools may not look inside linked folders. Use `xt search`, or

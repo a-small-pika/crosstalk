@@ -290,6 +290,9 @@ fn in_commit(root: &Path, commit: &str, paths: &[String]) -> Vec<bool> {
 /// What a warm build did beside running the command.
 pub struct Warm {
     pub folder: PathBuf,
+    /// Where in that folder the command ran: the same place inside it as
+    /// the command was started from in the wire.
+    pub ran_in: PathBuf,
     /// Files copied back into the wire.
     pub copied: Vec<String>,
     /// Files the command changed that the wire had changed meanwhile, left alone.
@@ -330,13 +333,14 @@ pub fn run(
     let since = SystemTime::now();
     // Compiles here keep their incremental state (see `rustcache`).
     std::env::set_var("XT_KEEP_INCREMENTAL", "1");
-    let code = crate::slots::run_in(repo, command, limit, Some(if run_at.is_dir() { &run_at } else { &at }))?;
+    let run_at = if run_at.is_dir() { run_at } else { at.clone() };
+    let code = crate::slots::run_in(repo, command, limit, Some(&run_at))?;
     let (changed, held) = after_command(&at, &commit, since);
     keep_record(repo, index, held);
     // Back into the wire, unless the wire changed the file meanwhile: an
     // uncommitted file whose time moved, a committed one written since the
     // look, or one the commit has that is gone from the wire.
-    let mut warm = Warm { folder: at.clone(), copied: Vec::new(), skipped: Vec::new() };
+    let mut warm = Warm { folder: at.clone(), ran_in: run_at, copied: Vec::new(), skipped: Vec::new() };
     let gone: Vec<String> = changed
         .iter()
         .filter(|rel| !before.iter().any(|(r, _)| r == *rel) && modified(&root.join(rel)).is_none())
@@ -418,6 +422,46 @@ pub fn remove_all(repo: &Repo) -> usize {
     let _ = fs::remove_dir_all(repo.state.join("slots").join("last"));
     let _ = fs::remove_dir_all(repo.state.join("slots").join("held"));
     removed
+}
+
+/// Copy a file or folder the command built out of the folder it ran in:
+/// `spec` is `<path>` (to the same place under `to_dir`, the folder xt was
+/// run from) or `<path>=<destination>`. Returns what was copied where, for
+/// people. Build output stays in the slot's folder, which the next build of
+/// any wire may overwrite, so this is how a built program is kept.
+pub fn take(from_dir: &Path, to_dir: &Path, spec: &str) -> Result<String> {
+    let (what, dest) = match spec.split_once('=') {
+        Some((what, dest)) if !what.is_empty() && !dest.is_empty() => (what, Some(dest)),
+        _ => (spec, None),
+    };
+    let from = from_dir.join(what);
+    if !from.exists() {
+        anyhow::bail!("`{what}` was not built: {} does not exist", from.display());
+    }
+    let mut to = to_dir.join(dest.unwrap_or(what));
+    // Into a folder, one that exists or one named with a closing slash,
+    // under the file's own name, as `cp` does.
+    let into_folder = dest.is_some_and(|d| d.ends_with('/') || d.ends_with('\\') || to.is_dir());
+    if into_folder && from.is_file() {
+        to.push(from.file_name().unwrap_or_default());
+    }
+    if crate::procs::fold(&from) == crate::procs::fold(&to) {
+        return Ok(format!("{what} is already at {}", to.display()));
+    }
+    if let Some(dir) = to.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let cloner = crate::fsclone::Cloner::for_paths(&from, &to);
+    if from.is_dir() {
+        let stats = crate::fsclone::clone_tree(&from, &to, &cloner, &|_, _| true)
+            .with_context(|| format!("copying {} to {}", from.display(), to.display()))?;
+        return Ok(format!("{what} ({} files) to {}", stats.files, to.display()));
+    }
+    if to.exists() {
+        fs::remove_file(&to).with_context(|| format!("{} is in the way and could not be replaced (is it running?)", to.display()))?;
+    }
+    cloner.clone_file(&from, &to).with_context(|| format!("copying {} to {}", from.display(), to.display()))?;
+    Ok(format!("{what} to {}", to.display()))
 }
 
 /// The lines a warm build says on stderr after its command.

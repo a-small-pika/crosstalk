@@ -218,6 +218,239 @@ struct Coverage {
     uncovered: Vec<String>,
 }
 
+/// Every check a plug of a wire answers to: the repository's, then the
+/// wire's own that are not among them.
+fn all_checks(repo: &Repo, own: &[Check]) -> Vec<Check> {
+    let mut all: Vec<Check> = repo.cfg.checks.clone();
+    for c in own {
+        if !all.iter().any(|existing| existing.run == c.run && existing.paths == c.paths) {
+            all.push(c.clone());
+        }
+    }
+    all
+}
+
+/// The files that `merged` (a commit or a tree) changes on trunk as it
+/// stands, so that commits made directly on the trunk branch count as part
+/// of what is being checked. `None` when Git could not say.
+fn changed_by(repo: &Repo, from: &Start, merged: &str) -> Option<Vec<String>> {
+    let since = if from.trunk.is_empty() { &from.onto } else { &from.trunk };
+    let out = git(&repo.main, ["diff", "--name-only", "--no-renames", "-z", since, merged]).ok()?;
+    Some(out.split('\0').filter(|f| !f.is_empty()).map(String::from).collect())
+}
+
+/// Which of `all` a change to `changed` calls for, and what they leave out.
+fn cover(all: Vec<Check>, changed: &[String]) -> Coverage {
+    let (run, skip): (Vec<Check>, Vec<Check>) = all.into_iter().partition(|c| c.applies(changed));
+    let uncovered = match run.iter().chain(skip.iter()).any(|c| !c.paths.is_empty()) {
+        true => checks::uncovered(&run, changed),
+        false => Vec::new(),
+    };
+    Coverage { run, skipped: skip.iter().map(Check::describe).collect(), uncovered }
+}
+
+/// The checks a wire's plug runs beside the repository's: the wire's own
+/// (`xt wire checks`), then the ones given for this plug (`--check`).
+fn own_checks(repo: &Repo, name: &str, extra: &[String]) -> Vec<Check> {
+    repo.record(name).map(|r| r.checks).unwrap_or_default().iter().chain(extra.iter()).map(|c| Check::always(c)).collect()
+}
+
+/// A check that an earlier plug added for itself, offered to a wire that
+/// changes files in the same folders.
+#[derive(Serialize, Debug, Clone)]
+pub struct Suggestion {
+    pub command: String,
+    /// The wire whose plug ran it, and when.
+    pub wire: String,
+    pub when_unix: u64,
+    /// The folders that plug changed and this one changes too.
+    pub near: Vec<String>,
+}
+
+/// The folder a file counts as being in, for telling that two changes are
+/// to the same part of the repository: its first two folders. Nothing for a
+/// file at the top, which says too little.
+fn part_of(file: &str) -> Option<String> {
+    let folders: Vec<&str> = file.split('/').collect();
+    let folders = &folders[..folders.len() - 1];
+    (!folders.is_empty()).then(|| folders[..folders.len().min(2)].join("/"))
+}
+
+/// Checks that earlier plugs added for themselves (`--check`, `xt wire
+/// checks`) and passed, when they changed files in the same folders as
+/// `files`: what somebody who changed this code before thought worth
+/// running. Newest first, three at most, none that `have` already holds.
+fn suggestions(repo: &Repo, files: &[String], have: &[Check]) -> Vec<Suggestion> {
+    let wanted: std::collections::BTreeSet<String> = files.iter().filter_map(|f| part_of(f)).collect();
+    let mut out: Vec<Suggestion> = Vec::new();
+    if wanted.is_empty() {
+        return out;
+    }
+    let records = checks::records(repo);
+    let with_own = records.iter().rev().filter(|r| r.state == "landed" && r.checks.iter().any(|c| c.own && c.passed));
+    for record in with_own.take(40) {
+        let Ok(diff) = git(&repo.main, ["diff", "--name-only", "--no-renames", "-z", &record.onto, &record.commit]) else {
+            continue;
+        };
+        let near: std::collections::BTreeSet<String> =
+            diff.split('\0').filter(|f| !f.is_empty()).filter_map(part_of).filter(|p| wanted.contains(p)).collect();
+        if near.is_empty() {
+            continue;
+        }
+        for c in record.checks.iter().filter(|c| c.own && c.passed) {
+            if have.iter().any(|h| h.run == c.command) || out.iter().any(|s| s.command == c.command) {
+                continue;
+            }
+            out.push(Suggestion {
+                command: c.command.clone(),
+                wire: record.wire.clone(),
+                when_unix: record.when_unix,
+                near: near.iter().cloned().collect(),
+            });
+        }
+        if out.len() >= 3 {
+            break;
+        }
+    }
+    out.truncate(3);
+    out
+}
+
+/// What a plug of a wire would do, as far as can be told without running
+/// anything: `xt plug --dry-run`.
+#[derive(Serialize, Debug)]
+pub struct Preview {
+    pub wire: String,
+    /// The commit the wire would be merged onto.
+    pub onto: String,
+    /// Commits the wire has that trunk lacks.
+    pub commits: u64,
+    /// Changes that are not committed: a plug refuses to start with any.
+    pub uncommitted: Vec<String>,
+    /// Files that conflict with trunk.
+    pub conflicts: Vec<String>,
+    /// Files the merge would change on trunk.
+    pub changed: Vec<String>,
+    /// The checks that would run on the merged result.
+    pub would_run: Vec<String>,
+    /// Checks left out because the merge changes nothing they cover.
+    pub skipped: Vec<String>,
+    /// Changed files that no check limited to paths covers.
+    pub uncovered: Vec<String>,
+    /// Checks earlier plugs added for themselves for files in the same
+    /// folders as the uncovered ones.
+    pub suggested: Vec<Suggestion>,
+}
+
+/// Look at what a plug would do. Nothing is merged, run or moved, and the
+/// plug queue is not taken.
+pub fn preview(repo: &Repo, root: &Path, name: &str, extra: &[String]) -> Result<Preview> {
+    let uncommitted: Vec<String> = wire::status(root, &[])?.lines().map(|l| l.trim().to_string()).collect();
+    let head = git(root, ["rev-parse", "HEAD"])?;
+    let from = start(repo)?;
+    let commits =
+        git(&repo.main, ["rev-list", "--count", &format!("{}..{head}", from.onto)]).ok().and_then(|n| n.parse().ok()).unwrap_or(0);
+    let mut preview = Preview {
+        wire: name.to_string(),
+        onto: from.onto.clone(),
+        commits,
+        uncommitted,
+        conflicts: Vec::new(),
+        changed: Vec::new(),
+        would_run: Vec::new(),
+        skipped: Vec::new(),
+        uncovered: Vec::new(),
+        suggested: Vec::new(),
+    };
+    if commits == 0 {
+        return Ok(preview);
+    }
+    // The merged files, when Git can make them without a working tree;
+    // otherwise what the wire changed since it left trunk.
+    let changed = match wire::merge_in_store(&repo.main, &from.onto, &head) {
+        wire::Merged::Conflict(files) => {
+            preview.conflicts = files;
+            return Ok(preview);
+        }
+        wire::Merged::Clean(tree) => changed_by(repo, &from, &tree),
+        wire::Merged::CannotTell => git(&repo.main, ["diff", "--name-only", "--no-renames", "-z", &format!("{}...{head}", from.onto)])
+            .ok()
+            .map(|out| out.split('\0').filter(|f| !f.is_empty()).map(String::from).collect()),
+    };
+    let all = all_checks(repo, &own_checks(repo, name, extra));
+    let limited = all.iter().any(|c| !c.paths.is_empty());
+    let cov = match &changed {
+        Some(changed) => cover(all.clone(), changed),
+        None => Coverage { run: all.clone(), skipped: Vec::new(), uncovered: Vec::new() },
+    };
+    preview.changed = changed.unwrap_or_default();
+    preview.would_run = cov.run.iter().map(Check::describe).collect();
+    preview.skipped = cov.skipped;
+    preview.uncovered = cov.uncovered;
+    // Where checks are limited to paths, the files they miss; where none
+    // is, every changed file, since nothing says what tests what.
+    let basis = if limited { &preview.uncovered } else { &preview.changed };
+    preview.suggested = suggestions(repo, basis, &all);
+    Ok(preview)
+}
+
+/// A preview in words.
+pub fn describe_preview(p: &Preview) -> String {
+    let short = &p.onto[..p.onto.len().min(10)];
+    let mut out = format!("Dry run of plugging wire `{}` onto {short}: nothing was merged, run or changed.\n", p.wire);
+    if !p.uncommitted.is_empty() {
+        out.push_str(&format!(
+            "  NOT READY: {} uncommitted change(s) ({}). A plug refuses to start with them: commit them first.\n",
+            p.uncommitted.len(),
+            checks::name_some(&p.uncommitted, 4)
+        ));
+    }
+    if p.commits == 0 {
+        out.push_str("  Nothing to plug: trunk already contains this wire's commits.\n");
+        return out;
+    }
+    if !p.conflicts.is_empty() {
+        out.push_str(&format!(
+            "  CONFLICT with trunk in: {}. Run `xt sync` in the wire, resolve, commit, then plug.\n",
+            p.conflicts.join(", ")
+        ));
+        return out;
+    }
+    out.push_str(&format!("  Brings {} commit(s) that change {} file(s); it merges cleanly.\n", p.commits, p.changed.len()));
+    match p.would_run.is_empty() {
+        true => out.push_str(
+            "  No check would run, so landing would say only that the merge was clean. Give it one: \
+             `xt plug --check \"<command>\"`.\n",
+        ),
+        false => out.push_str(&format!("  Would run: {}.\n", p.would_run.join("; "))),
+    }
+    if !p.skipped.is_empty() {
+        out.push_str(&format!("  Would not run, because the merge changes nothing they cover: {}.\n", p.skipped.join("; ")));
+    }
+    if !p.uncovered.is_empty() {
+        out.push_str(&format!(
+            "  No check limited to paths covers {} of the changed file(s): {}. Only checks that run on every change would \
+             look at them. To test them in this plug: `xt plug --check \"<command>\"` (or `xt wire checks --add`).\n",
+            p.uncovered.len(),
+            checks::name_some(&p.uncovered, 8)
+        ));
+    }
+    if !p.suggested.is_empty() {
+        out.push_str("  Earlier plugs that changed files in the same folders added these checks themselves:\n");
+        let now = now_unix();
+        for s in &p.suggested {
+            out.push_str(&format!(
+                "    `{}` (wire {}, {} ago; {})\n",
+                s.command,
+                s.wire,
+                checks::ago(now.saturating_sub(s.when_unix)),
+                s.near.join(", ")
+            ));
+        }
+    }
+    out
+}
+
 /// How a plug is asked to run, beyond the repository's settings.
 #[derive(Default, Clone)]
 pub struct PlugOptions {
@@ -261,26 +494,15 @@ impl Job<'_> {
     /// the changed files no limited check covers. The wire's own checks
     /// (`xt plug --check`, `xt wire check add`) run with the repository's.
     fn checks_for(&self, merged: &str) -> Coverage {
-        let mut all: Vec<Check> = self.repo.cfg.checks.clone();
-        for c in &self.own_checks {
-            if !all.iter().any(|existing| existing.run == c.run && existing.paths == c.paths) {
-                all.push(c.clone());
-            }
-        }
+        let all = all_checks(self.repo, &self.own_checks);
         if all.iter().all(|c| c.paths.is_empty()) {
             return Coverage { run: all, skipped: Vec::new(), uncovered: Vec::new() };
         }
-        // Against trunk as it stands, so that commits made directly on the
-        // trunk branch count as part of what is being checked.
-        let since = if self.from.trunk.is_empty() { &self.from.onto } else { &self.from.trunk };
-        let changed: Vec<String> = match git(&self.repo.main, ["diff", "--name-only", "--no-renames", "-z", since, merged]) {
-            Ok(out) => out.split('\0').filter(|f| !f.is_empty()).map(String::from).collect(),
+        match changed_by(self.repo, self.from, merged) {
+            Some(changed) => cover(all, &changed),
             // Not knowing what changed, every check runs.
-            Err(_) => return Coverage { run: all, skipped: Vec::new(), uncovered: Vec::new() },
-        };
-        let (run, skip): (Vec<Check>, Vec<Check>) = all.iter().cloned().partition(|c| c.applies(&changed));
-        let uncovered = checks::uncovered(&run, &changed);
-        Coverage { run, skipped: skip.iter().map(Check::describe).collect(), uncovered }
+            None => Coverage { run: all, skipped: Vec::new(), uncovered: Vec::new() },
+        }
     }
 
     fn record(&self, state: &str, commit: &str, checks: &[CheckRun], cov: &Coverage, build_output: &str) {
@@ -407,6 +629,11 @@ pub fn plug(repo: &Repo, root: &Path, name: &str, options: &PlugOptions) -> Resu
             }
         }
         *wire_after = Some(after);
+        // What it was ready for has happened.
+        if let Some(mut rec) = repo.record(name).filter(|r| r.ready.is_some()) {
+            rec.ready = None;
+            let _ = repo.save_record(&rec);
+        }
         *trunk_check_started = crate::trunkcheck::start_if_due(repo);
         let _ = crate::web::write(repo);
     }
@@ -435,14 +662,7 @@ fn plug_in_queue(repo: &Repo, root: &Path, name: &str, options: &PlugOptions) ->
         message: format!("Plug wire {name}"),
         id: format!("{}-{}", now_unix(), std::process::id()),
         started,
-        own_checks: repo
-            .record(name)
-            .map(|r| r.checks)
-            .unwrap_or_default()
-            .iter()
-            .chain(options.checks.iter())
-            .map(|c| Check::always(c))
-            .collect(),
+        own_checks: own_checks(repo, name, &options.checks),
         retries: options.retries,
         evidence: options.evidence.clone(),
         keep_wire: options.keep_wire,

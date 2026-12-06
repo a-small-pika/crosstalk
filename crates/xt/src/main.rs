@@ -221,6 +221,10 @@ enum Cmd {
         /// (repeatable).
         #[arg(long)]
         evidence: Vec<PathBuf>,
+        /// Say what a plug would do and change nothing: whether it merges,
+        /// which checks would run, and which changed files no check covers.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Keep files with a landing as evidence of what was verified outside
     /// the plug's checks, or list what is kept.
@@ -317,6 +321,14 @@ enum Cmd {
         /// slots.
         #[arg(long, value_name = "FOLDER")]
         repo: Option<PathBuf>,
+        /// After the command succeeds, copy this file or folder it built out
+        /// of the build folder: `<path>` to the same place in this wire, or
+        /// `<path>=<destination>`. Paths are read from the folder the
+        /// command runs in. Repeatable. A warm build's output stays in its
+        /// slot's folder, which the next build there overwrites: take what
+        /// you need to keep or run.
+        #[arg(long, value_name = "PATH[=TO]")]
+        take: Vec<String>,
         #[arg(trailing_var_arg = true, required_unless_present_any = ["queue", "trim", "trim_all"])]
         command: Vec<String>,
     },
@@ -511,6 +523,19 @@ enum WireCmd {
         /// A command to remove, or `all` (repeatable).
         #[arg(long)]
         remove: Vec<String>,
+        /// The wire, by name.
+        #[arg(long)]
+        wire: Option<String>,
+    },
+    /// Mark a wire as finished and waiting for somebody's review or
+    /// go-ahead. `xt status` shows it, and says when the wire has changed
+    /// since: the next piece of work goes in a new wire. Default: this wire.
+    Ready {
+        /// What it waits for, in a few words.
+        note: Option<String>,
+        /// Take the mark off.
+        #[arg(long)]
+        clear: bool,
         /// The wire, by name.
         #[arg(long)]
         wire: Option<String>,
@@ -1367,6 +1392,18 @@ fn run() -> Result<i32> {
                     let rec = wire::describe(&repo, &name, &text)?;
                     println!("Wire {}: {}", rec.name, rec.description);
                 }
+                WireCmd::Ready { note, clear, wire: named } => {
+                    let name = match named {
+                        Some(n) => n,
+                        None => here(&repo, &cwd).context("name the wire with --wire, or run this inside it")?.1,
+                    };
+                    let rec = wire::set_ready(&repo, &name, note.as_deref().unwrap_or(""), clear)?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&rec.ready)?);
+                    } else {
+                        print!("{}", wire::describe_ready(&rec));
+                    }
+                }
                 WireCmd::Checks { add, remove, wire: named } => {
                     let name = match named {
                         Some(n) => n,
@@ -1608,9 +1645,24 @@ fn run() -> Result<i32> {
                 Err(why) => println!("Nothing run: {why}."),
             }
         }
-        Cmd::Plug { keep_wire, checks, retries, evidence } => {
+        Cmd::Plug { keep_wire, checks, retries, evidence, dry_run } => {
             let repo = Repo::open(&cwd)?;
             let (root, name) = here(&repo, &cwd)?;
+            if dry_run {
+                let preview = plug::preview(&repo, &root, &name, &checks)?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&preview)?);
+                } else {
+                    print!("{}", plug::describe_preview(&preview));
+                }
+                // As the plug itself would end: 2 for a conflict, 1 for
+                // changes that are not committed.
+                return Ok(match (preview.conflicts.is_empty(), preview.uncommitted.is_empty()) {
+                    (false, _) => 2,
+                    (true, false) => 1,
+                    (true, true) => 0,
+                });
+            }
             let evidence = evidence.into_iter().map(|p| if p.is_absolute() { p } else { cwd.join(p) }).collect();
             let options = plug::PlugOptions { keep_wire, checks, retries, evidence };
             // Checks must not keep running if this process is killed.
@@ -1776,6 +1828,7 @@ fn run() -> Result<i32> {
             trim,
             trim_all,
             repo: named_repo,
+            take,
             command,
         } => {
             let repo = match &named_repo {
@@ -1835,19 +1888,46 @@ fn run() -> Result<i32> {
             // What else uses the machine while a timing holds every slot.
             let before = exclusive.then(|| tie.sample());
             // The limit is on holding the slots, so it starts once they are held.
+            // Where the command ran, which is where `--take` reads from.
+            let mut ran_in = cwd.clone();
             let code = match (warm, &wire_here) {
                 (true, Some((root, name))) => {
                     let index = held.iter().map(|s| s.index).min().unwrap_or(0);
                     eprintln!(
-                        "crosstalk: building in slot {index}'s warm folder ({}) with this wire's files; `--here` builds in the wire",
+                        "crosstalk: building in slot {index}'s warm folder ({}) with this wire's files. Its output stays \
+                         there and the next build may replace it: `--take <path>` copies a built file into this wire; \
+                         `--here` builds in the wire.",
                         warm::folder(&repo, index).display()
                     );
                     let (code, done) = warm::run(&repo, root, name, index, &command, limit)?;
                     eprint!("{}", warm::describe(&done));
+                    ran_in = done.ran_in;
                     code
                 }
                 _ => slots::run(&repo, &command, limit)?,
             };
+            // Taken while the slot is still held, so no other build has
+            // written there since; never from a build that failed.
+            let mut code = code;
+            let mut take_failed = false;
+            if !take.is_empty() {
+                match code {
+                    0 => {
+                        for spec in &take {
+                            match warm::take(&ran_in, &cwd, spec) {
+                                Ok(done) => eprintln!("crosstalk: took {done}"),
+                                Err(e) => {
+                                    eprintln!("crosstalk: could not take {spec}: {e:#}");
+                                    code = 1;
+                                    take_failed = true;
+                                }
+                            }
+                        }
+                    }
+                    _ => eprintln!("crosstalk: nothing taken, because the command failed: what is there is from an earlier build"),
+                }
+            }
+            let took = began.elapsed().as_secs();
             if let Some(before) = before {
                 match procs::contamination(&before, &tie.sample()) {
                     Some(c) => eprintln!("crosstalk: {}", c.describe()),
@@ -1857,7 +1937,7 @@ fn run() -> Result<i32> {
             {
                 let mut job = slots::Job::new(&who, &command.join(" "));
                 job.exclusive = exclusive;
-                slots::remember(&repo, &job, began.elapsed().as_secs(), code);
+                slots::remember(&repo, &job, took, code);
             }
             // Trim only what this build left behind while still holding its
             // slot, then release the slot immediately before any periodic or
@@ -1882,6 +1962,14 @@ fn run() -> Result<i32> {
                 eprintln!("crosstalk: build data: {}", freed.describe());
             }
             tie.finished();
+            // The last line, so that output cut short still says how it ended.
+            match take_failed {
+                true => eprintln!(
+                    "crosstalk: xt build: the command passed, but a --take FAILED (exit 1) after {}",
+                    slots::span(took)
+                ),
+                false => eprintln!("{}", slots::verdict(code, took, limit.is_some())),
+            }
             return Ok(code);
         }
         Cmd::Lock { name, command } => {

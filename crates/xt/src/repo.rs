@@ -192,6 +192,22 @@ pub struct WireRecord {
     /// counted by `xt status`, and named when the wire is removed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scratch: Vec<PathBuf>,
+    /// Marked as finished and waiting for somebody's review or go-ahead
+    /// (`xt wire ready`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready: Option<Ready>,
+}
+
+/// The mark on a wire whose work is finished and waits for somebody: the
+/// next piece of work belongs in a new wire.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Ready {
+    pub at_unix: u64,
+    /// The wire's commit when it was marked, so that later work shows.
+    pub head: String,
+    /// What it waits for, when its maker said.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
 }
 
 /// A wire removed with commits trunk did not have yet: where its work ended,

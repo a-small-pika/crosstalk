@@ -108,6 +108,20 @@ fn history(repo: &Repo) -> Vec<Past> {
         .unwrap_or_default()
 }
 
+/// The newest finished build of a wire (or of `main`).
+pub fn last_of(repo: &Repo, who: &str) -> Option<Past> {
+    history(repo).into_iter().rev().find(|p| p.who == who)
+}
+
+/// The last line of `xt build`: how the command ended, and after how long.
+pub fn verdict(code: i32, seconds: u64, limited: bool) -> String {
+    match code {
+        0 => format!("crosstalk: xt build: passed (exit 0) after {}", span(seconds)),
+        124 if limited => format!("crosstalk: xt build: STOPPED at its --max-hold (exit 124) after {}", span(seconds)),
+        code => format!("crosstalk: xt build: FAILED (exit {code}) after {}", span(seconds)),
+    }
+}
+
 /// How long a build of `what` usually takes: the middle of its last five
 /// runs that ended normally in the same wire, else anywhere.
 fn usual(past: &[Past], who: &str, what: &str) -> Option<u64> {
@@ -121,7 +135,7 @@ fn usual(past: &[Past], who: &str, what: &str) -> Option<u64> {
         .or_else(|| middle(past.iter().filter(same).map(|p| p.seconds).collect()))
 }
 
-fn span(seconds: u64) -> String {
+pub fn span(seconds: u64) -> String {
     match seconds {
         s if s < 90 => format!("{s} s"),
         s => format!("{} min", (s + 30) / 60),

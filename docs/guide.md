@@ -248,6 +248,11 @@ does not say why. For paths like that, tell Crosstalk once:
 xt init --own "projects/*/.cache"
 ```
 
+A program that follows links can also refuse to read a file it reaches through one,
+because the file's real place is outside the wire: a loader that checks that a path
+stays inside its folder, for one. `xt own --deep <folder>` makes that folder real in
+the wire; `xt init --own "<folder>/**"` does it for every new wire.
+
 Every new wire, and the scratch worktree a plug runs its checks in, then has those
 paths as real folders. `*` stands for every folder at that place, so the line above
 makes each project's folder real and leaves what is inside it linked. End a path with
@@ -279,6 +284,13 @@ is for one piece of work and a landed one only holds build output:
 - It gets new commits or edits first: the mark is dropped and it stays.
 - `xt plug --keep-wire` keeps it. `xt init --drop-after-plug off` keeps every one;
   that is how repositories set up before 0.4 behave until it is turned on.
+
+Work that is finished but has to wait before it is plugged, for a review or a
+go-ahead, can be marked: `xt wire ready "<what it waits for>"`. `xt status` then shows
+the wire as `READY`, and as `READY, CHANGED SINCE` once it has new commits or
+uncommitted changes. A session that starts in a marked wire is told to put its next
+piece of work in a new one (`xt wire new <name> --from <wire>` builds on the marked
+one). `xt wire ready --clear` takes the mark off, and a landing does too.
 
 Trunk stands for one branch, recorded when Crosstalk is set up (`xt doctor` shows it,
 `xt init --trunk-branch <name>` changes it). What the main folder has checked out
@@ -329,6 +341,18 @@ xt wire checks --add "cargo test -p game --test soak"
 Both run beside the repository's checks on the merged result, and the landing names
 them as the wire's own. `xt wire checks` lists them, and `--remove <command>` or
 `--remove all` takes them away.
+
+`xt plug --dry-run` says what a plug would do, and changes nothing: whether the wire
+merges or which files conflict, which checks would run and which would be left out,
+and the changed files that no check limited to paths covers. For those files it also
+names checks that earlier plugs added for themselves when they changed files in the
+same folders (the first two folders of each path), newest first. It exits with 2 on a
+conflict and with 1 when the wire has changes that are not committed, as the plug
+itself would refuse them. `--check` works with it, to see the list with that check in.
+
+```powershell
+xt plug --dry-run
+```
 
 A failed check can be run again on the same merged result to tell a flaky check from
 a failing one: `xt plug --retries 2`. A check that failed once still fails the plug,
@@ -553,6 +577,13 @@ of it. The number of slots defaults to one per 16 CPU cores, which is two on a
 32-core machine; `xt init --build-slots <n>` changes it. Keep quick commands out of
 `xt build`: they would wait behind full builds for no benefit.
 
+`xt build` ends with one line that says how the command ended, after everything else
+it prints: `crosstalk: xt build: passed (exit 0) after 35 s`, `FAILED (exit 101) after
+2 min`, or `STOPPED at its --max-hold (exit 124)`. Its exit code is the command's. Run
+it with nothing after it: in `xt build -- cargo test | tail`, the shell reports the
+exit code of `tail`, and `head` cuts the last line off. Claude Code's hook says so
+when a build failed inside a command that did not.
+
 `xt build --exclusive -- <command>` is for a run that needs the machine to itself,
 such as a timing. It waits in the same line. Once it is first, it keeps each slot
 that comes free, nobody behind it can take one, and it starts when the builds that
@@ -669,9 +700,10 @@ Three things keep it down:
   cache. Crates built from a fixed path (third-party ones) are shared; a workspace
   crate's build depends on the wire's path. Not tried yet. Crosstalk's own cache, below, shares workspace crates too.
 
-Commands xt runs and Claude Code sessions do not get `CARGO_TARGET_DIR`: every wire
-builds into its own `target`, and Claude Code's hook refuses a shell command that
-points Cargo's build folder outside the wire.
+Commands xt runs and Claude Code sessions do not get `CARGO_TARGET_DIR`: `cargo` run
+in a wire builds into the wire's own `target` (with [warm builds](#warm-builds) on,
+`xt build -- cargo ...` builds in its slot's folder instead), and Claude Code's hook
+refuses a shell command that points Cargo's build folder outside the wire.
 
 ### Warm builds
 
@@ -708,6 +740,13 @@ path, which keeps its `target` from build to build, whichever wire asked:
   changed while the command ran; it says which.
 - What the build makes stays in the slot's folder. Run what you built through
   `xt build` as well (`xt build -- cargo test ...`, `xt build -- cargo run ...`).
+- `xt build --take <path> -- cargo build ...` copies a built file or folder into the
+  wire at the same path once the command has passed, while the slot is still held:
+  `--take target/debug/app.exe`. `--take <path>=<where>` puts it elsewhere (a `<where>`
+  ending in `/` is a folder), and the option can be repeated. Nothing is taken from a
+  build that failed, since what is there is from an earlier build, and a path the
+  build did not make fails the command. Do not copy files out of a slot's folder by
+  hand: the next build there, by any wire, replaces them.
 - `xt build --here -- ...` builds in the wire itself; `xt build --warm -- ...` uses
   the slot's folder for one command where the setting is off. Commands other than
   `cargo` always run in the wire. `xt init --warm-builds off` removes the folders.
@@ -838,8 +877,10 @@ would be carried and what left behind.
   how it uses the wire (works in it, runs a program from it, holds a file open, names
   it in its command line), its command, when it started, whether what started it
   has ended, and the agent session it belongs to (its `XT_SESSION`, which Claude
-  Code's hook sets and every process the session starts inherits). The check changes
-  nothing. Wires started from another wire are shown under it, so a lane group reads
+  Code's hook sets and every process the session starts inherits). The command that
+  asks is not counted: its own shell, and the other side of a pipe it is in
+  (`xt status | head`), are left out while they only stand in the wire. The check changes nothing. A wire marked with
+  `xt wire ready` shows `READY`, with when it was marked and what it waits for. Wires started from another wire are shown under it, so a lane group reads
   as one, and the groups are named. Each wire shows what it owns as `xt du` last
   measured it, and its scratch folders with their size. Worktrees Crosstalk does not
   manage are counted; `--all` lists them. It ends with the last plug and the last
@@ -976,7 +1017,7 @@ none of the others:
 | PreToolUse, for Edit and Write | Makes a protected file editable before the tool touches it. In a session that works in a wire, refuses an edit aimed at the main folder, and names the same file in the wire |
 | PreToolUse, for Bash and PowerShell | Refuses, saying what to do instead: `git stash` (use `xt checkpoint`); deleting a wire's folder by hand (use `xt wire drop`); the owner's set-up and housekeeping commands; stopping a process of another agent session that is still running; `xt wire new` without a description, and `xt plug` from a wire that has none; a command that points Cargo's build folder outside the wire |
 | PostToolUse, for Edit and Write | Checkpoints the wire in the background |
-| PostToolUse and PostToolUseFailure, for Bash and PowerShell | When a command was refused a write, says whether a read-only link caused it and which `xt own` fixes it. Once per session, after Cargo built or tested outside `xt build`, says to use it |
+| PostToolUse and PostToolUseFailure, for Bash and PowerShell | When a command failed and was refused a write, says whether a read-only link caused it and which `xt own` fixes it; after a command that did not fail, only for an output line that reports a refusal and names a path that is read-only here. When a command failed saying that a path is outside its folder or behind a link, and names a path behind a read-only link, names the `xt own --deep` that makes the folder real. When `xt build` failed inside a command that did not (a pipe, `;` or `\|\| true` after it), says that the build failed and with which exit code. Once per session, after Cargo built or tested outside `xt build`, says to use it |
 
 The owner's commands (`xt init`, `xt agents install`, `xt volume` other than `status`,
 `xt gc`, `xt golden`, `xt unlock`, `xt check`, `xt wire migrate`, `xt build --trim`,
@@ -1001,7 +1042,8 @@ say which folder it starts servers in.
 | `status` | `xt status` plus the session's rules | `all` |
 | `wire_new` | `xt wire new` | `name`, `description`, `from`, `full` |
 | `wire_describe` | `xt wire describe` | `description`, `wire` |
-| `plug` | `xt plug` | `wire`, `keep_wire`, `checks`, `retries`, `evidence` |
+| `wire_ready` | `xt wire ready` | `note`, `clear`, `wire` |
+| `plug` | `xt plug` | `wire`, `keep_wire`, `checks`, `retries`, `evidence`, `dry_run` |
 | `sync` | `xt sync` | `from`, `wire` |
 | `own` | `xt own` | `paths`, `deep`, `for`, `wire` |
 | `checkpoint` | `xt checkpoint` | `restore`, `wire` |
@@ -1162,14 +1204,15 @@ and letter works with the existing settings; bases are rebuilt when next needed.
 | `xt scratch add` / `list` / `remove` | Records folders outside a wire that hold its output. `--wire <name>` |
 | `xt wire trim [<name>...]` | Removes build output that is cheap to make again |
 | `xt wire migrate <name>` | Moves an adopted worktree onto the wires' volume. `--keep <pattern>`, `--dry-run` |
-| `xt plug` | Merges the wire onto trunk, runs the checks, lands it if they pass, then removes the wire. `--keep-wire`, `--check <command>`, `--retries <n>`, `--evidence <file>` |
+| `xt wire ready ["<what it waits for>"]` | Marks a wire as finished and waiting for a review or go-ahead; `xt status` shows it. `--clear`, `--wire <name>` |
+| `xt plug` | Merges the wire onto trunk, runs the checks, lands it if they pass, then removes the wire. `--keep-wire`, `--check <command>`, `--retries <n>`, `--evidence <file>`; `--dry-run` says what would run and which changed files no check covers |
 | `xt evidence add <file>...` / `list` | Keeps files with a landing as evidence, or lists them. `--landing <last, commit or wire>`, `--all` |
 | `xt check` | Runs the trunk checks against trunk. `--if-due` |
 | `xt cache` | What the shared Rust compile cache holds, and how often it saved a compile. `--trim` removes what no wire can use (and the least recently used when the volume is short); `--clear` |
 | `xt whoami` | Shows, or with `--model`, `--session`, `--transcript` keeps, who is recorded as writing |
 | `xt sync` | Merges the latest trunk into the wire. `--from <wire, branch or commit>` merges that instead |
 | `xt own <path>...` | Makes protected paths editable. `--deep`, `--for <ref>` |
-| `xt build -- <command>` | Runs a command in a build slot, in the order asked; with warm builds on, `cargo` from a wire runs in the slot's warm folder. `--queue` shows the line with time estimates; `--exclusive` takes every slot and reports other processes' load; `--max-hold <time>` stops a command that runs too long; `--here`, `--warm`, `--warm-up`; `--trim` and `--trim-all` trim the slots' warm folders; `--repo <folder>` from outside the repository |
+| `xt build -- <command>` | Runs a command in a build slot, in the order asked; with warm builds on, `cargo` from a wire runs in the slot's warm folder, and `--take <path>[=<where>]` copies a built file into the wire. Ends with a line saying how the command ended. `--queue` shows the line with time estimates; `--exclusive` takes every slot and reports other processes' load; `--max-hold <time>` stops a command that runs too long; `--here`, `--warm`, `--warm-up`; `--trim` and `--trim-all` trim the slots' warm folders; `--repo <folder>` from outside the repository |
 | `xt lock <name> -- <command>` | Runs a command while holding a named lock |
 | `xt search <words>` | Finds words and declared names in trunk, every wire and the notes. `--what`, `--in`, `--limit` |
 | `xt index` | Brings the search index up to date and shows what it holds. `--rebuild`, `--skipped` |

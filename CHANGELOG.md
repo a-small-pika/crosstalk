@@ -3,6 +3,61 @@
 Crosstalk is a preview. Versions before 1.0 may change commands and the layout of
 `.git\crosstalk` between minor versions; the notes below say when one does.
 
+## 0.7.0
+
+From an agent's report of a working session with 0.6.1, and a review of the same
+parts. After upgrading, run `xt agents install` again in each repository: the
+`AGENTS.md` section changed.
+
+- **`xt build` says how it ended:** its last line is now
+  `crosstalk: xt build: passed (exit 0) after 35 s`, `FAILED (exit 101) after 2 min` or
+  `STOPPED at its --max-hold (exit 124)`, so output that was cut short still says. In
+  Claude Code, when a build failed inside a command that did not (a pipe such as
+  `xt build ... | tail`, a `;` or `|| true` after it), the hook says that the build
+  failed, and with which exit code.
+- **`xt build --take <path>`:** with warm builds, what a build makes stays in its slot's
+  folder, where the next build replaces it. `--take target/debug/app.exe` copies the
+  built file into the wire once the command has passed, while the slot is still held;
+  `--take <path>=<where>` puts it elsewhere. Nothing is taken from a build that failed.
+  The line a warm build starts with now says where the output is and names `--take`.
+- **`xt plug --dry-run`:** says what a plug would do and changes nothing: whether the
+  wire merges, which checks would run and which would be left out, and which changed
+  files no check limited to paths covers. For those it names the checks that earlier
+  plugs added for themselves when they changed files in the same folders. Before, the
+  uncovered files were named only once the work had landed. The MCP `plug` tool takes
+  `dry_run`.
+- **`xt wire ready`:** marks a wire whose work is finished and waits for a review or a
+  go-ahead. `xt status` shows `READY`, and `READY, CHANGED SINCE` once the wire has new
+  commits or edits; a session that starts in it is told to put the next piece of work
+  in a new wire (`xt wire new <name> --from <wire>`). `--clear` takes the mark off, and
+  a landing does too. The MCP tool is `wire_ready`.
+- **`xt status` no longer counts itself:** run as `xt status | head` from a shell in a
+  wire, it listed that shell and `head` as using the wire, called `head` a leftover
+  and offered `--stop-orphans` for it. The command that asks, the shell that ran it and
+  the other side of its pipe are now left out while they only stand in the wire, and
+  are never offered for stopping. One of them that holds a file of the wire open, or
+  runs a program from it, is still listed.
+  `xt wire drop` still refuses while that shell stands in the wire, and says that the
+  process is part of the command that is asking.
+- **The hint about a refused write needs a refused write:** in Claude Code, a command
+  that did not fail and only printed the words `Permission denied` (the guide, a log,
+  a search result) no longer gets advice to run `xt own`. After such a command the hook
+  speaks only for an output line that reports a refusal and names a path that is
+  read-only in the wire. It also no longer suggests an `xt own --deep` with no path.
+- **A read refused through a link gets a hint too:** a program that follows a link can
+  refuse the file because its real place is outside the wire. When a command fails
+  saying so (`escapes`, `symlink`, `outside of` and the like) and names a path behind
+  a read-only link, the hook names the `xt own --deep <folder>` that makes the folder
+  real. The session-start message says the same in a clause.
+- **Text for agents:** the guide no longer says both that Cargo builds into the wire's
+  own `target` and that warm builds keep their output in the slot: it says which
+  applies when, and how to get a built file out. It says that a program which refuses
+  a file it reaches through a link needs `xt own --deep <folder>`, not a command that
+  writes into the linked folder, and that `xt build` is run with nothing piped after it.
+- **Smaller:** `xt wire new --from wire/<name>` records the wire by its name, so
+  `xt status` shows the new wire under it as it does for `--from <name>`. The
+  `.sha256` file of a release ends with a line feed alone, so `sha256sum -c` accepts it.
+
 ## 0.6.1
 
 - **No more flashing windows:** on Windows, xt running with no console (the
