@@ -2169,7 +2169,9 @@ fn processes_nobody_waits_for_are_named_and_can_be_stopped_with_the_wire() {
         .status()
         .unwrap();
     assert!(started.success());
-    // And somebody's live work: its starter, this test, is still here.
+    // And somebody's live work: its starter, this test, is still here. Started
+    // later, as a separate command: one started with it would be its partner.
+    std::thread::sleep(std::time::Duration::from_millis(3500));
     let live = idle_in(&wire);
     std::thread::sleep(std::time::Duration::from_millis(500));
 
@@ -2194,6 +2196,48 @@ fn processes_nobody_waits_for_are_named_and_can_be_stopped_with_the_wire() {
     let out = lab.ok(&lab.repo, &["wire", "drop", "alpha"]);
     assert!(out.contains("Removed"), "{out}");
     assert!(!wire.exists());
+}
+
+/// Another agent's `xt build ... | grep ... | head` from Git Bash: the pipe's
+/// programs are started through a shell that ends at once, and their session
+/// cannot be read, so they look left over while the build still runs.
+#[cfg(windows)]
+#[test]
+fn the_other_side_of_a_live_commands_pipe_is_not_stopped() {
+    let lab = Lab::new("pipe-partner");
+    lab.ok(&lab.repo, &["init"]);
+    let wire = lab.wire("alpha");
+    // The pipe's reader: its starter ends at once, and it has no session.
+    let started = Command::new("cmd")
+        .args(["/C", "start", "/B", "ping", "-n", "60", "127.0.0.1"])
+        .env_remove("CLAUDE_CODE_SESSION_ID")
+        .env_remove("XT_SESSION")
+        .current_dir(&wire)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(started.success());
+    // The command it was started with, in the same folder, still running.
+    let live = idle_in(&wire);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+
+    let status = lab.ok(&lab.repo, &["status"]);
+    assert!(status.contains("IN USE") && !status.contains("--stop-orphans"), "{status}");
+    let plan = text(&lab.xt(&lab.repo, &["wire", "drop", "alpha", "--dry-run"]));
+    let partner = format!("with pid {} (", live.id());
+    assert!(plan.contains("-n 60 127.0.0.1") && plan.contains(&partner), "{plan}");
+    assert!(plan.contains("part of the same command") && !plan.contains("started by something that has ended"), "{plan}");
+    let refused = text(&lab.xt(&lab.repo, &["wire", "drop", "alpha", "--stop-orphans"]));
+    assert!(!refused.contains("Stopped first") && wire.is_dir(), "{refused}");
+
+    // Once the command has ended, nothing waits for what it left.
+    stop(live);
+    let plan = text(&lab.xt(&lab.repo, &["wire", "drop", "alpha", "--dry-run"]));
+    assert!(plan.contains("started by something that has ended") && plan.contains("-n 60"), "{plan}");
+    let out = lab.ok(&lab.repo, &["wire", "drop", "alpha", "--stop-orphans"]);
+    assert!(out.contains("Stopped first") && !wire.exists(), "{out}");
 }
 
 /// Wait up to `seconds` for `done` to hold.

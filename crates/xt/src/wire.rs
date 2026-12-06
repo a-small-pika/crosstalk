@@ -1608,6 +1608,20 @@ pub struct Holder {
     /// somebody else's use of the wire, and never stopped.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub own: bool,
+    /// A live process it was started with, in the same folder: the command
+    /// it is part of, such as the other side of a pipe. Git Bash starts the
+    /// programs of a pipeline (`xt build ... | grep ... | head`) through a
+    /// shell that ends at once, so without this they look left over while
+    /// the command still waits for them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_with: Option<Companion>,
+}
+
+/// The live process a holder was started with: see [`Holder::started_with`].
+#[derive(Serialize, Clone, Debug)]
+pub struct Companion {
+    pub pid: u32,
+    pub program: String,
 }
 
 impl Holder {
@@ -1650,6 +1664,13 @@ impl Holder {
             .started_unix
             .map(|s| format!("started {} ago", crate::checks::ago(now_unix().saturating_sub(s))))
             .unwrap_or_else(|| "started".to_string());
+        if let Some(with) = &self.started_with {
+            out.push_str(&format!(
+                "; {started} with pid {} ({}), which is still running: part of the same command (the other side of a pipe, say)",
+                with.pid, with.program
+            ));
+            return out;
+        }
         match (self.parent, self.orphan, self.desktop.is_some()) {
             (0, _, _) => {}
             (_, _, true) => out.push_str(&format!("; {started}; a desktop program a person keeps open, not an agent")),
@@ -1821,6 +1842,7 @@ impl Users {
                     desktop: crate::procs::desktop_kind(p).map(String::from),
                     harmless: false,
                     own: false,
+                    started_with: None,
                 }
             }
             // Ended between the two looks.
@@ -1839,8 +1861,27 @@ impl Users {
                 desktop: None,
                 harmless: false,
                 own: false,
+                started_with: None,
             },
         }
+    }
+
+    /// A process that is not left over, started within two seconds of `p`
+    /// in the same folder, of `p`'s session when `p` has one, and not a
+    /// window a person keeps open: what `p` was started with as one command.
+    /// The programs of a pipeline start together in the folder the command
+    /// runs in, while a watcher left behind started earlier or later than
+    /// anything still running there.
+    fn live_companion(&self, p: &crate::procs::Proc, session: Option<&str>) -> Option<&crate::procs::Proc> {
+        let (cwd, started) = (p.cwd.as_ref()?, p.started?);
+        self.procs.iter().find(|q| {
+            q.pid != p.pid
+                && q.cwd.as_ref() == Some(cwd)
+                && q.started.is_some_and(|s| s.abs_diff(started) <= 2)
+                && crate::procs::desktop_kind(q).is_none()
+                && !crate::procs::is_orphan(q, &self.procs)
+                && session.is_none_or(|s| crate::procs::session_of(q.pid).as_deref() == Some(s))
+        })
     }
 
     /// Whether `p` belongs to the command that is asking: one of the
@@ -1966,6 +2007,14 @@ impl Users {
             // a program from the wire uses it like anybody else.
             let stands = h.how.iter().all(|w| w.starts_with("works in") || w.starts_with("names the wire"));
             h.own = stands && proc.is_some_and(|p| self.of_this_command(p, h.session.as_deref(), my_session.as_deref()));
+            // Something still waits for one that was started with a live
+            // process: it is part of that one's command, not left over.
+            if h.orphan && !h.own {
+                if let Some(q) = proc.and_then(|p| self.live_companion(p, h.session.as_deref())) {
+                    h.started_with = Some(Companion { pid: q.pid, program: q.name.clone() });
+                    h.orphan = false;
+                }
+            }
             // Never stop a person's window, an interactive terminal, a process
             // of another agent session that is still running, or a part of
             // the command that is asking.

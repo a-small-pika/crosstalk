@@ -1342,7 +1342,8 @@ that shares disk space with the others. Finished work reaches trunk only through
 - When the dry run names processes that were started by something that has ended and
   only work in the wire or only read (`tail -f`, `grep`, a `sleep` loop),
   `xt wire drop <name> --stop-orphans` stops those first. It leaves alone a process of
-  another agent session that is still running, a terminal, and a desktop window. Never
+  another agent session that is still running, a terminal, a desktop window, and the
+  other side of a live command's pipe (named `started ... with pid <n>`). Never
   stop a process whose starter is still running: it is another agent's work. Claude
   Code's hook refuses `taskkill`, `Stop-Process` and `pkill` aimed at a process of
   another session that is still running.

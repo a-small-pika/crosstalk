@@ -3,6 +3,19 @@
 Crosstalk is a preview. Versions before 1.0 may change commands and the layout of
 `.git\crosstalk` between minor versions; the notes below say when one does.
 
+## 0.7.1
+
+- **Another agent's pipe is not offered for stopping:** an agent's
+  `xt build ... | grep ... | head` from Git Bash, waiting in the build queue, showed in
+  `xt status` and `xt wire drop --dry-run` as `grep.exe` and `head.exe` started by
+  something that has ended, with `--stop-orphans` offered for them. Git Bash starts a
+  pipeline's programs through a shell that ends at once, and their session cannot be
+  read, so they looked left over; stopping them would have broken that agent's build.
+  A process started within two seconds of a live process in the same folder (of the
+  same session, when it has one) is now part of that command: it is named as
+  `started ... with pid <n>`, and `--stop-orphans` leaves it alone. 0.7.0 did this
+  only for the pipe of the command that asks.
+
 ## 0.7.0
 
 From an agent's report of a working session with 0.6.1, and a review of the same

@@ -953,7 +953,11 @@ none of the others:
   `sleep` loop left by an agent that has finished. `--stop-orphans` stops those that
   work in the wire, and those that only read (`tail`, `grep`, `sleep`, `ping`,
   PowerShell's `Get-Content -Wait`) wherever they work. A process whose starter is
-  still running is never stopped: that is somebody's work. Each process is named with
+  still running is never stopped: that is somebody's work. Neither is one started
+  within two seconds of a process in the same folder that still runs, of the same
+  session when it has one: that is the other side of a pipe (`xt build ... | grep |
+  head`), whose programs Git Bash starts through a shell that ends at once. It is
+  named as `started ... with pid <n>`, part of that command. Each process is named with
   its agent session, and one of another session is marked `do not stop it`.
 - Removal never follows a link. A folder link, junction or symbolic link anywhere in
   the wire is unlinked, and what it points to (a shared `node_modules`, another
