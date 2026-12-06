@@ -2312,12 +2312,40 @@ pub(crate) fn could_hold(pattern: &str, dir: &str) -> bool {
     true
 }
 
+/// The paths of a Git listing that lie in no folder the listing also names
+/// (a folder ends in `/`), sorted. Git names a folder inside an ignored
+/// folder again when a `.gitignore` further down ignores it too, and what
+/// is in it must not be counted, copied or moved twice.
+pub(crate) fn outermost<S: AsRef<str>>(listed: &[S]) -> Vec<String> {
+    let mut sorted: Vec<&str> = listed.iter().map(|p| p.as_ref()).filter(|p| !p.is_empty()).collect();
+    // Sorted, everything under `a/` comes right after it.
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut out: Vec<String> = Vec::with_capacity(sorted.len());
+    let mut folder: Option<&str> = None;
+    for path in sorted {
+        if folder.is_some_and(|f| path.starts_with(f)) {
+            continue;
+        }
+        if path.ends_with('/') {
+            folder = Some(path);
+        }
+        out.push(path.to_string());
+    }
+    out
+}
+
+/// Whether `path` is `entry`, or lies in it when `entry` is a folder (ends in `/`).
+pub(crate) fn within(path: &str, entry: &str) -> bool {
+    path == entry || (entry.ends_with('/') && path.starts_with(entry))
+}
+
 /// The ignored paths in a wire that the keep list names: a whole ignored
 /// folder, an ignored file, or files inside an ignored folder.
 pub(crate) fn kept_among(wire: &Path, ignored: &[String], patterns: &[String]) -> Vec<String> {
     let wanted = |path: &str| patterns.iter().any(|p| crate::checks::matches(p, path));
     let mut kept = Vec::new();
-    for entry in ignored {
+    for entry in &outermost(ignored) {
         let Some(dir) = entry.strip_suffix('/') else {
             if wanted(entry) {
                 kept.push(entry.clone());
@@ -2378,12 +2406,8 @@ fn plan_for(repo: &Repo, w: &Worktree, rec: &Option<WireRecord>, options: &DropO
     let trunk = repo.trunk_commit().unwrap_or_default();
     let status = status(&w.path, &["--ignored=matching"]).unwrap_or_default();
     let uncommitted = status.lines().filter(|l| !l.starts_with("!! ")).count();
-    let mut ignored: Vec<String> = status
-        .lines()
-        .filter_map(|l| l.strip_prefix("!! "))
-        .map(|p| p.trim_matches('"').to_string())
-        .filter(|p| !same_as_main(repo, &w.path, p))
-        .collect();
+    let listed: Vec<&str> = status.lines().filter_map(|l| l.strip_prefix("!! ")).map(|p| p.trim_matches('"')).collect();
+    let mut ignored: Vec<String> = outermost(&listed).into_iter().filter(|p| !same_as_main(repo, &w.path, p)).collect();
     // The seed list's files: what the wire got as it was comes again with
     // the next wire, so only what the wire wrote itself counts, by file.
     let mut seed_changes = rec.as_ref().map(|r| crate::seed::changed(repo, r)).unwrap_or_default();
@@ -2402,8 +2426,8 @@ fn plan_for(repo: &Repo, w: &Worktree, rec: &Option<WireRecord>, options: &DropO
             kept_among(&w.path, &candidates, &patterns)
         }
     };
-    ignored.retain(|p| !kept.contains(p));
-    seed_changes.retain(|p| !kept.contains(p));
+    ignored.retain(|p| !kept.iter().any(|k| within(p, k)));
+    seed_changes.retain(|p| !kept.iter().any(|k| within(p, k)));
     let (kept_files, kept_bytes) = kept.iter().fold((0, 0), |(files, bytes), rel| {
         let path = w.path.join(rel.trim_end_matches('/'));
         match fs::symlink_metadata(&path) {
@@ -2980,4 +3004,17 @@ pub fn usage(repo: &Repo, only: Option<&str>) -> Result<Vec<Usage>> {
             }
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_listing_keeps_only_what_no_listed_folder_holds() {
+        let listed = ["art/raw/3d/", "art/raw/", "", "art/raw-2/x.bin", "art/raw/3d/", "dist/", "dist/a.js", "local.cfg"];
+        assert_eq!(outermost(&listed), ["art/raw-2/x.bin", "art/raw/", "dist/", "local.cfg"]);
+        assert!(within("art/raw/3d/", "art/raw/") && within("local.cfg", "local.cfg"));
+        assert!(!within("art/raw-2/x.bin", "art/raw/") && !within("art/raw/x", "art/raw"));
+    }
 }

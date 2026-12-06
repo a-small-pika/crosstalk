@@ -3,6 +3,16 @@
 Crosstalk is a preview. Versions before 1.0 may change commands and the layout of
 `.git\crosstalk` between minor versions; the notes below say when one does.
 
+## 0.8.1
+
+- **A folder Git names twice is seeded once:** Git lists a folder that holds nothing
+  but a folder ignored by a `.gitignore` further down, and then that folder again.
+  With the outer folder on the seed list, 0.8.0 took what was in it twice: the copy on
+  the wires' volume could not be made ("The file exists"), so every wire got a full
+  copy from the main folder instead, and `xt status` counted those files twice. Such
+  listings are now cut to the outermost folder, for the seed list and for the folders
+  `xt doctor` names, which named both.
+
 ## 0.8.0
 
 From an agent's report: wires lacked the ignored files a build needs (licensed assets,

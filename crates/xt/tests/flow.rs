@@ -3417,16 +3417,23 @@ fn lanes_land_with_their_integration_wire_and_go_as_a_group() {
 fn seeded_files_come_into_every_new_wire() {
     let lab = Lab::new("seed");
     fs::write(lab.repo.join(".gitignore"), "assets/\nlocal.cfg\n").unwrap();
+    // A folder that holds only a folder ignored further down: Git names both.
+    fs::create_dir_all(lab.repo.join("art")).unwrap();
+    fs::write(lab.repo.join("art").join(".gitignore"), "/raw/3d\n").unwrap();
     lab.commit_all(&lab.repo, "ignore assets");
+    let raw3d = lab.repo.join("art").join("raw").join("3d");
+    fs::create_dir_all(&raw3d).unwrap();
+    fs::write(raw3d.join("rock.fbx"), "rock").unwrap();
     fs::create_dir_all(lab.repo.join("assets").join("sounds")).unwrap();
     fs::write(lab.repo.join("assets").join("sounds").join("shot.wav"), "licensed").unwrap();
     fs::write(lab.repo.join("local.cfg"), "port=1\n").unwrap();
-    lab.ok(&lab.repo, &["init", "--seed", "assets/**", "--seed", "local.cfg"]);
+    lab.ok(&lab.repo, &["init", "--seed", "assets/**", "--seed", "local.cfg", "--seed", "art/raw"]);
     let out = lab.ok(&lab.repo, &["wire", "new", "alpha"]);
-    assert!(out.contains("seeded: 2 file(s)"), "{out}");
+    assert!(out.contains("seeded: 3 file(s)"), "each file once: {out}");
     let wire = lab.repo.join(".claude").join("worktrees").join("alpha");
     assert_eq!(fs::read_to_string(wire.join("assets").join("sounds").join("shot.wav")).unwrap(), "licensed");
     assert_eq!(fs::read_to_string(wire.join("local.cfg")).unwrap(), "port=1\n");
+    assert_eq!(fs::read_to_string(wire.join("art").join("raw").join("3d").join("rock.fbx")).unwrap(), "rock");
     assert_eq!(lab.git(&wire, &["status", "--porcelain"]), "", "seeded files stay ignored");
     assert!(!lab.root.join("repo.xt").join("seed").exists(), "no copy where the main folder can be used");
     lab.ok(&lab.repo, &["init", "--seed", "none"]);
@@ -3436,7 +3443,7 @@ fn seeded_files_come_into_every_new_wire() {
     // likely inputs; caches are not.
     fs::write(lab.repo.join(".gitignore"), "assets/\nlocal.cfg\nrenders/\n.cache/\n").unwrap();
     lab.commit_all(&lab.repo, "ignore renders");
-    for dir in ["renders", ".cache"] {
+    for dir in ["renders", ".cache", "art/raw/3d"] {
         fs::create_dir_all(lab.repo.join(dir)).unwrap();
         for i in 0..1000 {
             fs::write(lab.repo.join(dir).join(format!("{i}.png")), "x").unwrap();
@@ -3444,6 +3451,7 @@ fn seeded_files_come_into_every_new_wire() {
     }
     let doctor = lab.ok(&lab.repo, &["doctor"]);
     assert!(doctor.contains("renders/ (1000 files") && !doctor.contains(".cache/"), "{doctor}");
+    assert!(doctor.contains("art/raw/ (1001 files") && !doctor.contains("art/raw/3d/"), "{doctor}");
     lab.ok(&lab.repo, &["init", "--seed", "renders"]);
     let doctor = lab.ok(&lab.repo, &["doctor"]);
     assert!(!doctor.contains("renders/ (") && doctor.contains("Seed list    renders"), "{doctor}");
@@ -3455,21 +3463,31 @@ fn seeded_files_come_from_one_copy_that_follows_the_main_folder() {
     // As where the main folder is on another volume than the wires.
     lab.env.push(("XT_SEED_COPY", "1"));
     fs::write(lab.repo.join(".gitignore"), "assets/\nlocal.cfg\n").unwrap();
+    // A folder that holds only a folder ignored further down: Git names both,
+    // and the copy must take what is in them once.
+    fs::create_dir_all(lab.repo.join("art")).unwrap();
+    fs::write(lab.repo.join("art").join(".gitignore"), "/raw/3d\n").unwrap();
     lab.commit_all(&lab.repo, "ignore assets");
+    let raw3d = lab.repo.join("art").join("raw").join("3d");
+    fs::create_dir_all(&raw3d).unwrap();
+    fs::write(raw3d.join("rock.fbx"), "rock").unwrap();
     let assets = lab.repo.join("assets");
     fs::create_dir_all(assets.join("sounds")).unwrap();
     fs::write(assets.join("sounds").join("shot.wav"), "licensed").unwrap();
     fs::write(assets.join("level.bin"), "level one").unwrap();
     fs::write(lab.repo.join("local.cfg"), "port=1\n").unwrap();
     let read = if cfg!(windows) { "type assets\\sounds\\shot.wav" } else { "cat assets/sounds/shot.wav" };
-    lab.ok(&lab.repo, &["init", "--seed", "assets", "--seed", "local.cfg", "--check", read]);
+    lab.ok(&lab.repo, &["init", "--seed", "assets", "--seed", "local.cfg", "--seed", "art/raw", "--check", read]);
     let copy = lab.root.join("repo.xt").join("seed");
 
     let out = lab.ok(&lab.repo, &["wire", "new", "alpha"]);
-    assert!(out.contains("seeded: 3 file(s)") && out.contains("copy first took 3 changed file(s)"), "{out}");
+    assert!(out.contains("seeded: 4 file(s)") && out.contains("copy first took 4 changed file(s)"), "{out}");
     assert_eq!(fs::read_to_string(copy.join("assets").join("level.bin")).unwrap(), "level one");
     let alpha = lab.repo.join(".claude").join("worktrees").join("alpha");
     assert_eq!(fs::read_to_string(alpha.join("assets").join("level.bin")).unwrap(), "level one");
+    assert_eq!(fs::read_to_string(alpha.join("art").join("raw").join("3d").join("rock.fbx")).unwrap(), "rock");
+    let status = lab.ok(&lab.repo, &["status"]);
+    assert!(status.contains(": 4 file(s)") && status.contains("in 3 path(s)"), "each file counted once: {status}");
 
     // The copy follows the main folder: changed and new files come, gone ones go.
     fs::write(assets.join("level.bin"), "level one, second cut").unwrap();

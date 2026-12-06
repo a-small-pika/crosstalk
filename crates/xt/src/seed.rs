@@ -459,8 +459,9 @@ pub fn unseeded(repo: &Repo) -> Vec<Root> {
     else {
         return Vec::new();
     };
-    let candidates: Vec<String> = listed
-        .split('\0')
+    let listed: Vec<&str> = listed.split('\0').collect();
+    let candidates: Vec<String> = crate::wire::outermost(&listed)
+        .into_iter()
         .filter(|l| l.ends_with('/'))
         .filter(|dir| {
             let d = dir.trim_end_matches('/');
@@ -473,7 +474,6 @@ pub fn unseeded(repo: &Repo) -> Vec<Root> {
                 && !path.join("CACHEDIR.TAG").is_file()
                 && !crosstalks
         })
-        .map(String::from)
         .collect();
     let mut out: Vec<Root> = candidates
         .par_iter()
