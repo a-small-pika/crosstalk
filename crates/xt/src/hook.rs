@@ -224,6 +224,10 @@ fn owner_command_in(command: &str) -> Option<String> {
         let second = rest.get(1).map(String::as_str).unwrap_or("");
         // Its own options only: not those of the command after `--`.
         let has = |flag: &str| rest.iter().take_while(|w| *w != "--").any(|w| w == flag);
+        // Reading about an owner's command changes nothing.
+        if has("--help") || has("-h") || sub == "help" {
+            return None;
+        }
         let owners = match sub {
             "init" | "gc" | "golden" | "unlock" | "check" => true,
             "volume" => second != "status",
@@ -1103,6 +1107,10 @@ its own branch that shares disk space with the others. Work reaches trunk only t
   time as `xt lock <name> -- <command>`.
 - If a write is refused inside a wire, or a program refuses a file it reaches through a
   link, run `xt own <path>` (`--deep` for a folder).
+- Files Git ignores that builds need (licensed assets, generated bundles) reach wires
+  only through the owner's seed list, which `xt status` names; `xt wire seed` brings it
+  into a wire that lacks it. If one is missing, ask the owner to add it rather than
+  copying it in by hand. Seeded files you add or change do not land with a plug.
 - Find code, declared names and notes anywhere, linked folders and other wires included,
   with `xt search <words>`. Leave findings with `xt note add <topic> "<text>"` (an entry
   naming files is marked `Possibly stale` once trunk changes them); track work with
@@ -1142,6 +1150,25 @@ that shares disk space with the others. Finished work reaches trunk only through
 - Commit in your wire as usual. Do not use `git stash`: stashes are shared between all
   worktrees (Claude Code's hook refuses it). `xt checkpoint` saves uncommitted work as a
   commit off your branch, and `xt checkpoint --restore` brings the latest one back.
+
+### Files Git ignores
+
+- A wire holds what Git tracks, plus the build output it was given. Files Git ignores
+  that a build or test needs (licensed assets, a generated bundle) come only through the
+  repository's seed list, which the owner sets. `xt status` names the list and what it
+  holds, and says when a wire lacks part of it.
+- `xt wire seed` brings the list's files into a wire that lacks them (one made before
+  they were on the list, say); files the wire has are left alone. They arrive as
+  clones: no room taken, and editing one changes nothing anywhere else. The gate lane
+  and the trunk checks get them too.
+- When a build fails for want of an ignored file the main folder has, do not copy it
+  in by hand: that is a full copy in every wire, gigabytes for assets. Ask the owner to
+  put it on the seed list, then run `xt wire seed`.
+- Files you add or change under the seed list's paths are your work, but Git does not
+  carry them. `xt plug` lands the commits, says which of these files it left behind and
+  keeps the wire; `xt plug --dry-run` names them first; `xt wire drop` refuses without
+  `--force`. The owner copies the ones to keep into the main folder, where new wires get
+  them from.
 
 ### Say what your wire is for, and who you are
 
@@ -1332,7 +1359,8 @@ that shares disk space with the others. Finished work reaches trunk only through
   nobody's work, and safe to close, but the wire cannot be removed until it lets go.
   Ask the person whose window it is; xt never stops it.
 - Files Git ignores go with the wire and are not saved, except those the repository's
-  keep list names, which are moved out first. Add more for one removal with
+  keep list names, which are moved out first. What you wrote under the seed list's
+  paths needs `--force` (see above). Add more for one removal with
   `xt wire drop <name> --keep "<pattern>"`, such as `--keep "**/report*.txt"`. The
   dry run says how much that moves; above the repository's limit (1 GB unless set) the
   removal is refused unless you add `--allow-large-keep`, so narrow the pattern first.
@@ -1350,9 +1378,10 @@ that shares disk space with the others. Finished work reaches trunk only through
 - Set-up and housekeeping (`xt init`, `xt agents install`, `xt volume` other than
   `status`, `xt gc`, `xt golden`, `xt unlock`, `xt check`, `xt wire migrate`,
   `xt build --trim`, `xt cache --trim`) belong to the repository's owner: do not run them
-  unless asked. Claude Code's hook refuses them; when the owner did ask, run the command
-  as `XT_OWNER=1 xt ...` (in PowerShell, `$env:XT_OWNER=1; xt ...`). Builds
-  and plugs give back room on their own when the volume is short. `xt status` shows how
+  unless asked (their `--help` is fine). Claude Code's hook refuses them; when the owner
+  did ask, run the command as `XT_OWNER=1 xt ...` (in PowerShell,
+  `$env:XT_OWNER=1; xt ...`). Builds and plugs give back room on their own when the
+  volume is short. `xt status` shows how
   the last trunk check (`xt check`) went.
 - Many commands take `--json`. If a `crosstalk` MCP server is connected, its tools do
   the same things from outside a sandboxed shell. If your session's permission rules
@@ -1410,6 +1439,11 @@ mod tests {
             ("xt cache --trim", Some("xt cache --trim")),
             ("xt check", Some("xt check")),
             ("xt volume status", None),
+            ("xt golden --help", None),
+            ("xt init -h", None),
+            ("xt help gc", None),
+            ("xt build --trim -- cargo --help", Some("xt build --trim")),
+            ("xt wire seed", None),
             ("xt agents guide", None),
             ("xt wire new a --description \"run xt gc\"", None),
             ("xt build -- cargo sweep --trim", None),

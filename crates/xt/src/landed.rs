@@ -60,6 +60,19 @@ pub fn after_landing(repo: &Repo, root: &Path, name: &str, commit: &str, keep: b
     if head != commit && !git_ok(&repo.main, ["merge-base", "--is-ancestor", &head, &trunk]) {
         return After::Kept { why: "it has new commits since the plug began".into() };
     }
+    // Assets it made or changed where the seed list puts files: Git did not
+    // carry them, so removing the wire would lose them.
+    let seeded = repo.record(name).map(|rec| crate::seed::changed(repo, &rec)).unwrap_or_default();
+    if !seeded.is_empty() {
+        return After::Kept {
+            why: format!(
+                "{} file(s) under the seed list's paths are new or changed in it, and Git did not carry them ({}). The \
+                 owner copies the ones to keep into the main folder; `xt wire drop {name} --force` then removes it",
+                seeded.len(),
+                crate::checks::name_some(&seeded, 4)
+            ),
+        };
+    }
     let users = wire::Users::look(repo);
     if let Some(used) = users.of_quickly(root) {
         let why = short_why(&used);
@@ -169,7 +182,7 @@ pub fn remove_if_free(repo: &Repo, users: &wire::Users, name: &str) -> Freed {
         Ok(d) => Freed::Removed(wire::describe_drop(&d)),
         Err(e) => {
             let text = format!("{e:#}");
-            if text.contains("keep list") || text.contains("scratch folders") {
+            if text.contains("keep list") || text.contains("scratch folders") || text.contains("seed list") {
                 unqueue(repo, name);
                 return Freed::Done(format!("could not remove automatically: {}", text.lines().next().unwrap_or("")));
             }

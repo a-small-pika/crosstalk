@@ -3,6 +3,39 @@
 Crosstalk is a preview. Versions before 1.0 may change commands and the layout of
 `.git\crosstalk` between minor versions; the notes below say when one does.
 
+## 0.8.0
+
+From an agent's report: wires lacked the ignored files a build needs (licensed assets,
+generated bundles), so an agent copied 5.4 GB into its wire by hand. After upgrading,
+run `xt agents install` again in each repository: the `AGENTS.md` section changed.
+
+- **The seed list is cloned from one copy:** `xt init --seed` already brought files Git
+  ignores into new wires, but straight from the main folder, so where the main folder
+  is on another volume than the wires each wire got a full copy. One copy is now kept
+  on the wires' volume, compared with the main folder by size and write time at each
+  use (changed and new files copied, gone ones dropped), and wires get clones of it.
+  Where the main folder can share blocks with the wires, files still come straight
+  from it. `xt wire new` says what came and what the copy took; `xt du` counts the copy
+  and `xt gc` removes it once the list is empty.
+- **Seeded where checks run:** the gate lane and the trunk-check folder get the seed
+  list's files too, so a check sees what a wire sees.
+- **`xt wire seed`:** brings the list's files into a wire that lacks some, such as one
+  made before a path was added. Files the wire has are left alone, and a file the
+  wire's commit tracks is never replaced. The MCP tool is `wire_seed`.
+- **Said where it is looked for:** `xt status` and `xt doctor` name the list, how much
+  it holds and how the copy stands, and `xt status` says when a wire lacks part of it.
+  `xt doctor` names the largest folders Git ignores in the main folder that no wire
+  gets, caches left out: likely missing inputs.
+- **A wire's own assets are not lost:** files a wire adds or changes under the list's
+  paths are its work, and Git does not carry them. `xt plug --dry-run` and `xt plug`
+  name them, a plug that lands keeps the wire instead of removing it, and
+  `xt wire drop` refuses without `--force`. Unchanged seeded files are no longer listed
+  as ignored files a removal deletes.
+- **`--help` of the owner's commands** (`xt golden --help`, `xt init -h`) is no longer
+  refused by Claude Code's hook.
+- The agent text in `AGENTS.md` and `xt agents guide` says how ignored inputs reach
+  wires, and to ask the owner instead of copying them by hand.
+
 ## 0.7.1
 
 - **Another agent's pipe is not offered for stopping:** an agent's

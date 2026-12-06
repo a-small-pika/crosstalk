@@ -20,6 +20,7 @@ mod plug;
 mod procs;
 mod repo;
 mod rustcache;
+mod seed;
 mod setup;
 mod slots;
 mod status;
@@ -140,9 +141,12 @@ enum Cmd {
         /// many GB unless `--allow-large-keep` is given (default 1).
         #[arg(long)]
         keep_limit_gb: Option<u64>,
-        /// Files Git ignores that every new wire gets from the main folder,
-        /// such as licensed assets or local settings: patterns as for --keep
-        /// (repeatable; `none` clears the list).
+        /// Files Git ignores that every new wire, the gate lane and the
+        /// trunk checks get from the main folder, such as licensed assets or
+        /// a bundle a build needs: patterns as for --keep (repeatable; the
+        /// list is replaced, so name every path; `none` clears it). When the
+        /// main folder cannot share blocks with the wires, one copy is kept
+        /// on the wires' volume and each wire gets clones of it.
         #[arg(long)]
         seed: Vec<String>,
         /// Warn when the wires' volume has less than this many GB free, and
@@ -536,6 +540,15 @@ enum WireCmd {
         /// Take the mark off.
         #[arg(long)]
         clear: bool,
+        /// The wire, by name.
+        #[arg(long)]
+        wire: Option<String>,
+    },
+    /// Bring the seed list's files (files Git ignores that every wire gets,
+    /// `xt init --seed`) into a wire that lacks some, such as one made
+    /// before they were on the list. Files it has are left as they are.
+    /// Default: this wire.
+    Seed {
         /// The wire, by name.
         #[arg(long)]
         wire: Option<String>,
@@ -1347,8 +1360,8 @@ fn run() -> Result<i32> {
                     if !made.record.linked.is_empty() {
                         println!("  linked to the base: {}", made.record.linked.join(", "));
                     }
-                    if made.seeded.files > 0 {
-                        println!("  seeded from the main folder: {} files, {}", made.seeded.files, human(made.seeded.bytes));
+                    if let Some(line) = seed::describe(&made.seeded) {
+                        println!("  {line}");
                     }
                     for failed in &made.seeded.failed {
                         eprintln!("crosstalk: not seeded: {failed}");
@@ -1402,6 +1415,27 @@ fn run() -> Result<i32> {
                         println!("{}", serde_json::to_string_pretty(&rec.ready)?);
                     } else {
                         print!("{}", wire::describe_ready(&rec));
+                    }
+                }
+                WireCmd::Seed { wire: named } => {
+                    let name = match named {
+                        Some(n) => n,
+                        None => here(&repo, &cwd).context("name the wire with --wire, or run this inside it")?.1,
+                    };
+                    let (rec, seeded) = wire::seed(&repo, &name)?;
+                    for failed in &seeded.failed {
+                        eprintln!("crosstalk: not seeded: {failed}");
+                    }
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&seeded)?);
+                    } else {
+                        match seed::describe(&seeded) {
+                            Some(line) => println!("Wire {}: {line}.", rec.name),
+                            None => println!("Wire {}: the seed list ({}) names nothing in the main folder.", rec.name, repo.cfg.seed.join(", ")),
+                        }
+                    }
+                    if !seeded.failed.is_empty() {
+                        return Ok(1);
                     }
                 }
                 WireCmd::Checks { add, remove, wire: named } => {
@@ -2331,6 +2365,7 @@ fn du(repo: &Repo, only: Option<&str>, json: bool) -> Result<()> {
             ("warm build folders", xt.join("slots")),
             ("bases", xt.join("base")),
             ("kept files", xt.join("kept")),
+            ("seed copy", xt.join("seed")),
             ("trunk-check folder", trunkcheck::folder(repo)),
             ("gate lane", xt.join("gate")),
         ],

@@ -276,6 +276,9 @@ pub fn run(repo: &Repo) -> Result<()> {
                 repo.cfg.xt_dir.join("kept").display()
             );
         }
+        if !repo.cfg.seed.is_empty() {
+            println!("Seed list    {}", crate::seed::describe_state(repo, crate::seed::state(repo).as_ref()));
+        }
         let outputs = crate::cargo::goldens(repo);
         if !outputs.is_empty() {
             println!(
@@ -327,6 +330,26 @@ pub fn run(repo: &Repo) -> Result<()> {
         notes.push(format!(
             "Package caches and temporary files stay on the system drive. `xt init --cache-dir {}` moves them to the volume for commands xt runs and for Claude Code sessions.",
             crate::cache::default_dir(&repo.cfg.xt_dir).display()
+        ));
+    }
+    // Inputs a build may need that no wire gets: agents find out by a failed
+    // build and copy gigabytes by hand.
+    let unseeded = crate::seed::unseeded(repo);
+    if !unseeded.is_empty() {
+        let named: Vec<String> = unseeded
+            .iter()
+            .take(5)
+            .map(|r| {
+                let over = if r.files >= 100_000 { "over " } else { "" };
+                format!("{} ({over}{} files, {})", r.path, r.files, crate::repo::human(r.bytes))
+            })
+            .collect();
+        notes.push(format!(
+            "Folders Git ignores in the main folder that new wires do not get, largest first: {}. If a build or test needs \
+             one, put it on the seed list, `xt init --seed \"<folder>\"` (name every path: the list is replaced), and every \
+             new wire gets clones of it. Caches are left out of this list: folders holding CACHEDIR.TAG, `node_modules`, \
+             and names starting with `.`.",
+            named.join("; ")
         ));
     }
     if crate::setup::instructions_are_stale(repo) {

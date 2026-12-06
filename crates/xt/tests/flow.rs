@@ -11,6 +11,8 @@ static NEXT: AtomicU32 = AtomicU32::new(0);
 struct Lab {
     root: PathBuf,
     repo: PathBuf,
+    /// Set for every `xt` this lab runs.
+    env: Vec<(&'static str, &'static str)>,
 }
 
 impl Lab {
@@ -31,7 +33,7 @@ impl Lab {
             fs::write(repo.join("docs").join(format!("d{i}.md")), format!("doc {i}\n")).unwrap();
             fs::write(repo.join("docs").join("guide").join(format!("g{i}.md")), format!("guide {i}\n")).unwrap();
         }
-        let lab = Lab { root, repo };
+        let lab = Lab { root, repo, env: Vec::new() };
         lab.git(&lab.repo, &["init", "-q", "-b", "main"]);
         for (k, v) in [("user.name", "Tester"), ("user.email", "t@example.com"), ("core.autocrlf", "false")] {
             lab.git(&lab.repo, &["config", k, v]);
@@ -67,6 +69,7 @@ impl Lab {
             .env_remove("CI")
             // Run from Claude Code, the tests would be signed with its session.
             .env_remove("CLAUDE_CODE_SESSION_ID")
+            .envs(self.env.iter().copied())
             .args(args)
             .output()
             .unwrap()
@@ -789,7 +792,8 @@ fn mcp_offers_every_tool_and_acts_on_a_named_wire_from_the_main_folder() {
         names,
         [
             "status", "wire_new", "plug", "sync", "own", "checkpoint", "note_add", "note_search", "search", "task_list",
-            "task_add", "task_update", "wire_drop", "wire_checks", "scratch_add", "evidence_add", "wire_describe", "wire_ready"
+            "task_add", "task_update", "wire_drop", "wire_checks", "scratch_add", "evidence_add", "wire_describe", "wire_ready",
+            "wire_seed"
         ]
     );
     for t in tools {
@@ -3419,13 +3423,111 @@ fn seeded_files_come_into_every_new_wire() {
     fs::write(lab.repo.join("local.cfg"), "port=1\n").unwrap();
     lab.ok(&lab.repo, &["init", "--seed", "assets/**", "--seed", "local.cfg"]);
     let out = lab.ok(&lab.repo, &["wire", "new", "alpha"]);
-    assert!(out.contains("seeded from the main folder: 2 files"), "{out}");
+    assert!(out.contains("seeded: 2 file(s)"), "{out}");
     let wire = lab.repo.join(".claude").join("worktrees").join("alpha");
     assert_eq!(fs::read_to_string(wire.join("assets").join("sounds").join("shot.wav")).unwrap(), "licensed");
     assert_eq!(fs::read_to_string(wire.join("local.cfg")).unwrap(), "port=1\n");
     assert_eq!(lab.git(&wire, &["status", "--porcelain"]), "", "seeded files stay ignored");
+    assert!(!lab.root.join("repo.xt").join("seed").exists(), "no copy where the main folder can be used");
     lab.ok(&lab.repo, &["init", "--seed", "none"]);
     assert!(!lab.ok(&lab.repo, &["wire", "new", "beta"]).contains("seeded"));
+
+    // Large ignored folders that no wire gets are named by the doctor, as
+    // likely inputs; caches are not.
+    fs::write(lab.repo.join(".gitignore"), "assets/\nlocal.cfg\nrenders/\n.cache/\n").unwrap();
+    lab.commit_all(&lab.repo, "ignore renders");
+    for dir in ["renders", ".cache"] {
+        fs::create_dir_all(lab.repo.join(dir)).unwrap();
+        for i in 0..1000 {
+            fs::write(lab.repo.join(dir).join(format!("{i}.png")), "x").unwrap();
+        }
+    }
+    let doctor = lab.ok(&lab.repo, &["doctor"]);
+    assert!(doctor.contains("renders/ (1000 files") && !doctor.contains(".cache/"), "{doctor}");
+    lab.ok(&lab.repo, &["init", "--seed", "renders"]);
+    let doctor = lab.ok(&lab.repo, &["doctor"]);
+    assert!(!doctor.contains("renders/ (") && doctor.contains("Seed list    renders"), "{doctor}");
+}
+
+#[test]
+fn seeded_files_come_from_one_copy_that_follows_the_main_folder() {
+    let mut lab = Lab::new("seed-copy");
+    // As where the main folder is on another volume than the wires.
+    lab.env.push(("XT_SEED_COPY", "1"));
+    fs::write(lab.repo.join(".gitignore"), "assets/\nlocal.cfg\n").unwrap();
+    lab.commit_all(&lab.repo, "ignore assets");
+    let assets = lab.repo.join("assets");
+    fs::create_dir_all(assets.join("sounds")).unwrap();
+    fs::write(assets.join("sounds").join("shot.wav"), "licensed").unwrap();
+    fs::write(assets.join("level.bin"), "level one").unwrap();
+    fs::write(lab.repo.join("local.cfg"), "port=1\n").unwrap();
+    let read = if cfg!(windows) { "type assets\\sounds\\shot.wav" } else { "cat assets/sounds/shot.wav" };
+    lab.ok(&lab.repo, &["init", "--seed", "assets", "--seed", "local.cfg", "--check", read]);
+    let copy = lab.root.join("repo.xt").join("seed");
+
+    let out = lab.ok(&lab.repo, &["wire", "new", "alpha"]);
+    assert!(out.contains("seeded: 3 file(s)") && out.contains("copy first took 3 changed file(s)"), "{out}");
+    assert_eq!(fs::read_to_string(copy.join("assets").join("level.bin")).unwrap(), "level one");
+    let alpha = lab.repo.join(".claude").join("worktrees").join("alpha");
+    assert_eq!(fs::read_to_string(alpha.join("assets").join("level.bin")).unwrap(), "level one");
+
+    // The copy follows the main folder: changed and new files come, gone ones go.
+    fs::write(assets.join("level.bin"), "level one, second cut").unwrap();
+    fs::write(assets.join("sounds").join("step.wav"), "step").unwrap();
+    fs::remove_file(lab.repo.join("local.cfg")).unwrap();
+    let out = lab.ok(&lab.repo, &["wire", "new", "beta"]);
+    assert!(out.contains("copy first took 2 changed file(s)") && out.contains("dropped 1"), "{out}");
+    assert!(!copy.join("local.cfg").exists());
+    let beta = lab.repo.join(".claude").join("worktrees").join("beta");
+    assert_eq!(fs::read_to_string(beta.join("assets").join("level.bin")).unwrap(), "level one, second cut");
+    assert_eq!(fs::read_to_string(alpha.join("assets").join("level.bin")).unwrap(), "level one", "a wire keeps its own");
+
+    let status = lab.ok(&lab.repo, &["status"]);
+    assert!(status.contains("Seed list") && status.contains("a copy on the wires' volume"), "{status}");
+    assert!(!status.contains("lacks files the seed list"), "{status}");
+
+    // A wire that lacks them says so, and gets them back; what it has stays.
+    fs::remove_dir_all(beta.join("assets")).unwrap();
+    let status = lab.ok(&lab.repo, &["status"]);
+    assert!(status.contains("lacks files the seed list") && status.contains("xt wire seed --wire beta"), "{status}");
+    fs::create_dir_all(beta.join("assets")).unwrap();
+    fs::write(beta.join("assets").join("level.bin"), "beta's own level").unwrap();
+    let out = lab.ok(&beta, &["wire", "seed"]);
+    assert!(out.contains("seeded: 2 file(s)"), "{out}");
+    assert_eq!(fs::read_to_string(beta.join("assets").join("sounds").join("step.wav")).unwrap(), "step");
+    assert_eq!(fs::read_to_string(beta.join("assets").join("level.bin")).unwrap(), "beta's own level");
+    fs::remove_file(beta.join("assets").join("level.bin")).unwrap();
+
+    // What a wire writes there is its own work: a plug names it, lands the
+    // commits through a gate lane that has the files too, and keeps the wire.
+    fs::write(alpha.join("assets").join("made.wav"), "made here").unwrap();
+    let dry = lab.xt(&alpha, &["wire", "drop", "alpha", "--dry-run"]);
+    let said = String::from_utf8_lossy(&dry.stdout);
+    assert_eq!(dry.status.code(), Some(4), "{said}");
+    assert!(said.contains("BLOCKED") && said.contains("assets/made.wav"), "{said}");
+    fs::write(alpha.join("src").join("lib.txt"), "two\n").unwrap();
+    lab.commit_all(&alpha, "change lib");
+    let preview = lab.ok(&alpha, &["plug", "--dry-run"]);
+    assert!(preview.contains("NOT LANDED BY A PLUG") && preview.contains("assets/made.wav"), "{preview}");
+    let plugged = lab.xt(&alpha, &["plug"]);
+    let (out, err) = (String::from_utf8_lossy(&plugged.stdout), String::from_utf8_lossy(&plugged.stderr));
+    assert!(plugged.status.success() && out.contains("Landed"), "{out}{err}");
+    assert!(err.contains("assets/made.wav") && out.contains("It was kept") && out.contains("seed list"), "{out}{err}");
+    assert!(alpha.join("assets").join("made.wav").is_file());
+
+    // Removing it needs force.
+    let refused = lab.xt(&lab.repo, &["wire", "drop", "alpha"]);
+    assert!(!refused.status.success() && String::from_utf8_lossy(&refused.stderr).contains("seed list"));
+    lab.ok(&lab.repo, &["wire", "drop", "alpha", "--force"]);
+    assert!(!alpha.exists());
+    // An unchanged wire goes without asking.
+    let out = lab.ok(&lab.repo, &["wire", "drop", "beta"]);
+    assert!(!out.contains("assets"), "seeded files the wire did not write are not named: {out}");
+
+    // Without a list, the copy goes with `xt gc`.
+    lab.ok(&lab.repo, &["init", "--seed", "none"]);
+    lab.ok(&lab.repo, &["gc"]);
+    assert!(!copy.exists());
 }
 
 #[test]

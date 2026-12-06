@@ -194,6 +194,13 @@ fn tools() -> Value {
                 "clear": { "type": "boolean", "description": "Take the mark off" },
                 "wire": wire.clone()
             } }
+        },
+        {
+            "name": "wire_seed",
+            "description": "Bring the repository's seed list (files Git ignores that every wire gets, such as licensed assets or a generated bundle a build needs) into a wire that lacks some, as clones. Files the wire has are left as they are. When a build needs an ignored file the list does not name, ask the owner to add it rather than copying it in by hand.",
+            "inputSchema": { "type": "object", "properties": {
+                "wire": wire.clone()
+            } }
         }
     ])
 }
@@ -627,6 +634,21 @@ fn call(name: &str, args: &Value, cwd: &Path) -> Result<String> {
             let clear = args["clear"].as_bool().unwrap_or(false);
             let rec = wire::set_ready(&repo, &wire_name, args["note"].as_str().unwrap_or(""), clear)?;
             Ok(wire::describe_ready(&rec))
+        }
+        "wire_seed" => {
+            let (_, wire_name) = target(&repo, &cwd, args)?;
+            let (rec, seeded) = wire::seed(&repo, &wire_name)?;
+            let mut text = match crate::seed::describe(&seeded) {
+                Some(line) => format!("Wire {}: {line}.", rec.name),
+                None => format!("Wire {}: the seed list ({}) names nothing in the main folder.", rec.name, repo.cfg.seed.join(", ")),
+            };
+            for failed in &seeded.failed {
+                text.push_str(&format!("\nNot seeded: {failed}"));
+            }
+            match seeded.failed.is_empty() {
+                true => Ok(text),
+                false => anyhow::bail!("{text}"),
+            }
         }
         other => anyhow::bail!("unknown tool `{other}`"),
     }

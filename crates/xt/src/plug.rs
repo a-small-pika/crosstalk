@@ -340,6 +340,10 @@ pub struct Preview {
     /// Checks earlier plugs added for themselves for files in the same
     /// folders as the uncovered ones.
     pub suggested: Vec<Suggestion>,
+    /// Files under the seed list's paths that the wire wrote itself: Git
+    /// ignores them, so they do not land, and the wire is kept after landing.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub seed_changes: Vec<String>,
 }
 
 /// Look at what a plug would do. Nothing is merged, run or moved, and the
@@ -361,6 +365,7 @@ pub fn preview(repo: &Repo, root: &Path, name: &str, extra: &[String]) -> Result
         skipped: Vec::new(),
         uncovered: Vec::new(),
         suggested: Vec::new(),
+        seed_changes: repo.record(name).map(|r| crate::seed::changed(repo, &r)).unwrap_or_default(),
     };
     if commits == 0 {
         return Ok(preview);
@@ -403,6 +408,12 @@ pub fn describe_preview(p: &Preview) -> String {
             "  NOT READY: {} uncommitted change(s) ({}). A plug refuses to start with them: commit them first.\n",
             p.uncommitted.len(),
             checks::name_some(&p.uncommitted, 4)
+        ));
+    }
+    if !p.seed_changes.is_empty() {
+        out.push_str(&format!(
+            "  NOT LANDED BY A PLUG: {}. After landing the wire is kept, so that they are not lost.\n",
+            crate::seed::describe_changed(&p.seed_changes)
         ));
     }
     if p.commits == 0 {
@@ -607,6 +618,15 @@ fn follow_wire(repo: &Repo, root: &Path, head: &str, commit: &str) -> (bool, Str
 pub fn plug(repo: &Repo, root: &Path, name: &str, options: &PlugOptions) -> Result<Outcome> {
     let keep_wire = options.keep_wire;
     crate::evidence::validate(&options.evidence).context("Nothing was plugged.")?;
+    if let Some(rec) = repo.record(name) {
+        let seeded = crate::seed::changed(repo, &rec);
+        if !seeded.is_empty() {
+            eprintln!(
+                "crosstalk: {}. This plug lands the commits only, and keeps the wire afterwards.",
+                crate::seed::describe_changed(&seeded)
+            );
+        }
+    }
     let head = git(root, ["rev-parse", "HEAD"]).ok();
     let mut outcome = plug_in_queue(repo, root, name, options)?;
     if let Outcome::Landed {
@@ -797,6 +817,10 @@ fn in_lane(job: &Job, lane: &Path, commit: Option<&str>, made: &wire::Materializ
     // Checks often write beside their inputs: the folders the repository
     // names are real in the lane as they are in a wire.
     wire::own_listed(repo, lane);
+    // The files Git ignores that every wire gets, the checks get too.
+    for failed in crate::seed::fill(repo, lane).failed {
+        eprintln!("crosstalk: not seeded into the gate lane: {failed}");
+    }
     // The lane's files are all in place: now their times can be put right.
     let build_output = match &made.cargo {
         Some(restored) => {

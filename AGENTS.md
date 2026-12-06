@@ -29,8 +29,10 @@ Built:
   hand or with `--link-auto`; `--own` lists paths made real in every wire, `--keep`
   ignored files to move out when a wire is removed, `--kept-days` how long they stay,
   `--keep-limit-gb` above which a removal is refused without `--allow-large-keep`,
-  `--seed` ignored files cloned from the main folder into every new wire),
-  `wire new|describe|list|drop|trim|migrate|checks` (each wire has an 8-to-32-word
+  `--seed` ignored files cloned into every new wire, the gate lane and the trunk-check
+  folder, from a copy on the wires' volume kept level with the main folder when the main
+  folder cannot share blocks with them: `seed.rs`),
+  `wire new|describe|list|drop|trim|migrate|checks|seed` (each wire has an 8-to-32-word
   description; new fills in Git LFS pointer files where it can, as does each new base,
   and names any left; drop takes several names, `--group` for a wire and its lanes,
   names each process using a wire, found

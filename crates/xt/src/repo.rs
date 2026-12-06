@@ -196,6 +196,9 @@ pub struct WireRecord {
     /// (`xt wire ready`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ready: Option<Ready>,
+    /// What the seed list brought into it, and when (`seed.rs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seeded: Option<crate::seed::Mark>,
 }
 
 /// The mark on a wire whose work is finished and waits for somebody: the

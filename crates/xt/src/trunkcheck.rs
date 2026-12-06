@@ -79,6 +79,7 @@ pub fn prepare(repo: &Repo, at: &Path, commit: &str) -> Result<()> {
         git(at, ["-c", quiet.as_str(), "checkout", "--quiet", "--force", "--detach", commit])
             .context("bringing the trunk-check folder to trunk")?;
         git(at, ["clean", "-fdq"])?;
+        seed(repo, at);
         return Ok(());
     }
     if registered {
@@ -90,7 +91,16 @@ pub fn prepare(repo: &Repo, at: &Path, commit: &str) -> Result<()> {
     }
     // Every folder a real copy: nothing links into a base that may go.
     crate::wire::materialize(repo, at, commit, None, true, false, true).context("making the trunk-check folder")?;
+    seed(repo, at);
     Ok(())
+}
+
+/// The files Git ignores that every wire gets, the trunk checks get too.
+/// One the folder has already stays as it is.
+fn seed(repo: &Repo, at: &Path) {
+    for failed in crate::seed::fill(repo, at).failed {
+        eprintln!("crosstalk: not seeded into the trunk-check folder: {failed}");
+    }
 }
 
 /// Run the trunk checks against trunk as it is now. With `if_due`, nothing

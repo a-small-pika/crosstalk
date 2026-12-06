@@ -21,18 +21,10 @@ pub struct Created {
     pub record: WireRecord,
     pub base_built: bool,
     pub cargo: Option<cargo::Restored>,
-    /// Files the seed list brought from the main folder.
-    pub seeded: Seeded,
+    /// Files the seed list brought in.
+    pub seeded: crate::seed::Seeded,
     /// Files Git LFS tracks that are still pointers in the wire.
     pub lfs_pointers: Vec<String>,
-}
-
-#[derive(Default, Serialize)]
-pub struct Seeded {
-    pub files: u64,
-    pub bytes: u64,
-    /// Seed paths that could not be brought, with why.
-    pub failed: Vec<String>,
 }
 
 fn slashes(p: &str) -> String {
@@ -510,15 +502,12 @@ pub fn create(repo: &Repo, name: &str, from: Option<&str>, verify: bool, full: b
         let _t = crate::trace::span("owned paths");
         own_listed(repo, &path);
     }
-    let seeded = {
-        let _t = crate::trace::span("seed");
-        seed(repo, &path)
-    };
+    let seeded = crate::seed::fill(repo, &path);
     let lfs_pointers = {
         let _t = crate::trace::span("lfs pointers");
         fill_lfs(&path)
     };
-    let record = WireRecord {
+    let mut record = WireRecord {
         name: name.to_string(),
         path,
         branch,
@@ -551,60 +540,28 @@ pub fn create(repo: &Repo, name: &str, from: Option<&str>, verify: bool, full: b
         checks: Vec::new(),
         scratch: Vec::new(),
         ready: None,
+        seeded: None,
     };
+    crate::seed::mark(&mut record, &seeded);
     repo.save_record(&record)?;
     let _ = crate::web::write(repo);
     Ok(Created { record, base_built: made.base_built, cargo: made.cargo, seeded, lfs_pointers })
 }
 
-/// Bring the files Git ignores that the seed list names from the main folder
-/// into a new wire, as clones where the volume allows: licensed assets that
-/// may not be committed, local settings. A linked folder on the way is made
-/// real first, so the base is never written.
-pub fn seed(repo: &Repo, wire: &Path) -> Seeded {
-    let mut out = Seeded::default();
+/// Bring the seed list's files into an existing wire that lacks some: one
+/// made before they were on the list, say. Files it has are left alone.
+pub fn seed(repo: &Repo, name: &str) -> Result<(WireRecord, crate::seed::Seeded)> {
+    let mut rec = record_named(repo, name)?;
     if repo.cfg.seed.is_empty() {
-        return out;
+        bail!(
+            "this repository has no seed list, so there is nothing to bring. The owner sets one: \
+             `xt init --seed \"<path>\"`, for files Git ignores that every wire needs"
+        );
     }
-    // Ignored folders come back whole (`dir/`), so this stays one quick call.
-    let listed = match git(&repo.main, ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory"]) {
-        Ok(l) => l,
-        Err(e) => {
-            out.failed.push(format!("the main folder's ignored files could not be listed: {e:#}"));
-            return out;
-        }
-    };
-    let ignored: Vec<String> = listed.lines().filter(|l| !l.is_empty()).map(|l| l.trim_matches('"').to_string()).collect();
-    let found = kept_among(&repo.main, &ignored, &repo.cfg.seed);
-    let cloner = Cloner::for_paths(&repo.main, wire);
-    for rel in &found {
-        let rel = rel.trim_end_matches('/');
-        let (from, to) = (repo.main.join(rel), wire.join(rel));
-        if fs::symlink_metadata(&to).is_ok() {
-            continue;
-        }
-        let brought = (|| -> Result<(u64, u64)> {
-            if let Some(parent) = Path::new(rel).parent().filter(|p| !p.as_os_str().is_empty()) {
-                own(wire, parent, false)?;
-                fs::create_dir_all(wire.join(parent))?;
-            }
-            if from.is_dir() {
-                let s = fsclone::clone_tree(&from, &to, &cloner, &|_, _| true)?;
-                Ok((s.files, s.bytes))
-            } else {
-                cloner.clone_file(&from, &to)?;
-                Ok((1, fs::metadata(&to).map(|m| m.len()).unwrap_or(0)))
-            }
-        })();
-        match brought {
-            Ok((files, bytes)) => {
-                out.files += files;
-                out.bytes += bytes;
-            }
-            Err(e) => out.failed.push(format!("{rel}: {e:#}")),
-        }
-    }
-    out
+    let seeded = crate::seed::fill(repo, &rec.path);
+    crate::seed::mark(&mut rec, &seeded);
+    repo.save_record(&rec)?;
+    Ok((rec, seeded))
 }
 
 /// The files Git LFS tracks that are still pointer files under `root`: Git
@@ -1296,6 +1253,7 @@ pub fn adopt(repo: &Repo, path: &Path) -> Result<WireRecord> {
         checks: Vec::new(),
         scratch: Vec::new(),
         ready: None,
+        seeded: None,
     };
     repo.save_record(&record)?;
     Ok(record)
@@ -1447,7 +1405,9 @@ pub fn migrate(repo: &Repo, name: &str, keep: &[String], dry_run: bool) -> Resul
         give_back();
         return Err(e.context("nothing was moved; the old worktree is as it was"));
     }
-    let record = WireRecord {
+    // What the keep list did not carry over, the seed list may have.
+    let seeded = crate::seed::fill(repo, &to);
+    let mut record = WireRecord {
         name: rec.name.clone(),
         path: to.clone(),
         branch: branch.clone().unwrap_or_else(|| "(detached)".into()),
@@ -1465,7 +1425,9 @@ pub fn migrate(repo: &Repo, name: &str, keep: &[String], dry_run: bool) -> Resul
         checks: rec.checks.clone(),
         scratch: rec.scratch.clone(),
         ready: None,
+        seeded: rec.seeded.clone(),
     };
+    crate::seed::mark(&mut record, &seeded);
     repo.save_record(&record)?;
     out.old_left = remove_worktree(repo, &w.path).err().map(|e| format!("{e:#}"));
     Ok(out)
@@ -2184,6 +2146,11 @@ pub struct DropPlan {
     /// not saved by a checkpoint. Copies of the main folder's own files are
     /// left out, and so is what is kept.
     pub ignored: Vec<String>,
+    /// Files under the seed list's paths that the wire wrote itself and the
+    /// keep list does not keep: Git does not carry them, so removing the
+    /// wire deletes them. That needs force.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub seed_changes: Vec<String>,
     /// Ignored files and folders on the keep list, which are moved out
     /// before the wire is removed.
     pub kept: Vec<String>,
@@ -2256,7 +2223,11 @@ pub struct DropOptions {
 impl DropPlan {
     /// Whether a removal would be refused.
     pub fn blocked(&self, force: bool) -> bool {
-        self.in_use || (self.uncommitted > 0 && !force) || self.keep_too_large || self.scratch_undecided
+        self.in_use
+            || (self.uncommitted > 0 && !force)
+            || (!self.seed_changes.is_empty() && !force)
+            || self.keep_too_large
+            || self.scratch_undecided
     }
 }
 
@@ -2328,7 +2299,7 @@ fn name_some(names: &[String]) -> String {
 /// Whether some path below the folder `dir` could match `pattern`, judged by
 /// the pattern's parts up to its first `**`. Saves walking a build folder of
 /// many thousands of files for a keep list that names another place.
-fn could_hold(pattern: &str, dir: &str) -> bool {
+pub(crate) fn could_hold(pattern: &str, dir: &str) -> bool {
     let pattern = pattern.replace('\\', "/");
     for (part, name) in pattern.split('/').filter(|p| !p.is_empty()).zip(dir.split('/').filter(|p| !p.is_empty())) {
         if part == "**" {
@@ -2343,7 +2314,7 @@ fn could_hold(pattern: &str, dir: &str) -> bool {
 
 /// The ignored paths in a wire that the keep list names: a whole ignored
 /// folder, an ignored file, or files inside an ignored folder.
-fn kept_among(wire: &Path, ignored: &[String], patterns: &[String]) -> Vec<String> {
+pub(crate) fn kept_among(wire: &Path, ignored: &[String], patterns: &[String]) -> Vec<String> {
     let wanted = |path: &str| patterns.iter().any(|p| crate::checks::matches(p, path));
     let mut kept = Vec::new();
     for entry in ignored {
@@ -2413,9 +2384,26 @@ fn plan_for(repo: &Repo, w: &Worktree, rec: &Option<WireRecord>, options: &DropO
         .map(|p| p.trim_matches('"').to_string())
         .filter(|p| !same_as_main(repo, &w.path, p))
         .collect();
+    // The seed list's files: what the wire got as it was comes again with
+    // the next wire, so only what the wire wrote itself counts, by file.
+    let mut seed_changes = rec.as_ref().map(|r| crate::seed::changed(repo, r)).unwrap_or_default();
+    if let Some(mark) = rec.as_ref().and_then(|r| r.seeded.as_ref()) {
+        let covered = |p: &str| {
+            let p = p.trim_end_matches('/');
+            mark.roots.iter().map(|r| r.trim_end_matches('/')).any(|r| p == r || p.starts_with(&format!("{r}/")))
+        };
+        ignored.retain(|p| !covered(p));
+    }
     let patterns: Vec<String> = repo.cfg.keep.iter().chain(keep).cloned().collect();
-    let kept = if patterns.is_empty() { Vec::new() } else { kept_among(&w.path, &ignored, &patterns) };
+    let kept = match patterns.is_empty() {
+        true => Vec::new(),
+        false => {
+            let candidates: Vec<String> = ignored.iter().chain(&seed_changes).cloned().collect();
+            kept_among(&w.path, &candidates, &patterns)
+        }
+    };
     ignored.retain(|p| !kept.contains(p));
+    seed_changes.retain(|p| !kept.contains(p));
     let (kept_files, kept_bytes) = kept.iter().fold((0, 0), |(files, bytes), rel| {
         let path = w.path.join(rel.trim_end_matches('/'));
         match fs::symlink_metadata(&path) {
@@ -2481,6 +2469,7 @@ fn plan_for(repo: &Repo, w: &Worktree, rec: &Option<WireRecord>, options: &DropO
         in_use_why,
         holders: in_use.holders,
         ignored,
+        seed_changes,
         kept,
         kept_to,
         kept_files,
@@ -2542,6 +2531,12 @@ pub fn describe_plan(p: &DropPlan, options: &DropOptions) -> String {
         n => out.push_str(&format!(
             "  BLOCKED: {n} uncommitted file(s). Commit them, or use force (a checkpoint is saved first).\n"
         )),
+    }
+    if !p.seed_changes.is_empty() {
+        out.push_str(&match force {
+            true => format!("  {}. With force they are deleted with the wire.\n", crate::seed::describe_changed(&p.seed_changes)),
+            false => format!("  BLOCKED: {}. Force deletes them with the wire.\n", crate::seed::describe_changed(&p.seed_changes)),
+        });
     }
     if let Some(to) = &p.kept_to {
         match p.keep_too_large {
@@ -2791,6 +2786,12 @@ fn drop_wire_unturned(repo: &Repo, name_or_path: &str, options: &DropOptions) ->
             plan.uncommitted
         );
     }
+    if !plan.seed_changes.is_empty() && !force {
+        bail!(
+            "{}. Nothing was removed; force deletes them with the wire.",
+            crate::seed::describe_changed(&plan.seed_changes)
+        );
+    }
     let mut stopped = Vec::new();
     if options.stop_orphans && !plan.orphans.is_empty() {
         for h in plan.holders.iter().filter(|h| h.stoppable) {
@@ -2914,7 +2915,7 @@ fn drop_wire_unturned(repo: &Repo, name_or_path: &str, options: &DropOptions) ->
         branch: w.branch,
         unlanded: plan.unlanded,
         checkpoint,
-        ignored: plan.ignored,
+        ignored: plan.ignored.into_iter().chain(plan.seed_changes).collect(),
         kept: plan.kept,
         kept_to: plan.kept_to,
         kept_files: plan.kept_files,

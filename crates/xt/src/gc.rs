@@ -216,6 +216,14 @@ pub fn run(repo: &Repo, landed: bool) -> Result<Report> {
             }
         }
     }
+    // The seed list's copy on the wires' volume, once nothing is seeded from it.
+    let copy = repo.cfg.xt_dir.join("seed");
+    if copy.is_dir() && (repo.cfg.seed.is_empty() || crate::seed::copy_dir(repo).is_none()) {
+        if let Ok(_turn) = crate::slots::acquire_quiet(repo, "seed") {
+            report.bytes += fsclone::measure(&copy).1;
+            let _ = fs::remove_dir_all(&copy);
+        }
+    }
     // Kept compiles nobody has used for a while.
     report.cache_days = match repo.cfg.rust_cache_days {
         0 => 14,

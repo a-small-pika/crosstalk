@@ -51,6 +51,9 @@ pub struct WireStatus {
     /// Marked as finished and waiting for somebody (`xt wire ready`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ready: Option<ReadyState>,
+    /// Paths on the seed list that it does not have (`xt wire seed`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub seed_missing: Vec<String>,
 }
 
 /// A wire's ready mark, as it stands now.
@@ -131,6 +134,9 @@ pub struct Report {
     /// largest first.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub largest: Vec<(String, u64)>,
+    /// The seed list and what it last found, when there is one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seed: Option<String>,
 }
 
 pub fn gather(repo: &Repo, cwd: &Path) -> Result<Report> {
@@ -160,6 +166,10 @@ pub fn gather(repo: &Repo, cwd: &Path) -> Result<Report> {
     let users = wire::Users::look(repo);
     let landings = crate::checks::records(repo);
     let sizes = measured(repo);
+    let seed_state = match repo.cfg.seed.is_empty() {
+        true => None,
+        false => crate::seed::state(repo),
+    };
     // Read while the wires are looked at: they need none of it.
     let (wires, (open_tasks, volume)) = rayon::join(
         || {
@@ -210,6 +220,10 @@ pub fn gather(repo: &Repo, cwd: &Path) -> Result<Report> {
                         note: r.note.clone(),
                         changed: uncommitted > 0 || !heads.iter().any(|(p, h)| *p == w_fold && *h == r.head),
                     });
+                    let seed_missing = match (&seed_state, exists) {
+                        (Some(s), true) => crate::seed::missing(s, &w.path),
+                        _ => Vec::new(),
+                    };
                     let clean = exists && uncommitted == 0 && ahead == 0;
                     let landed = clean
                         && landings.iter().any(|r| r.wire == w.name && r.state == "landed" && r.when_unix >= created);
@@ -225,6 +239,7 @@ pub fn gather(repo: &Repo, cwd: &Path) -> Result<Report> {
                         owns,
                         scratch,
                         ready,
+                        seed_missing,
                         name: w.name,
                         path: w.path,
                         branch: w.branch,
@@ -276,6 +291,7 @@ pub fn gather(repo: &Repo, cwd: &Path) -> Result<Report> {
         open_tasks,
         measured_unix,
         largest,
+        seed: (!repo.cfg.seed.is_empty()).then(|| crate::seed::describe_state(repo, seed_state.as_ref())),
     })
 }
 
@@ -371,6 +387,13 @@ pub fn render(report: &Report, all: bool) -> String {
             };
             out.push_str(&format!("      {indent}scratch {} ({size})\n", path.display()));
         }
+        if !w.seed_missing.is_empty() {
+            out.push_str(&format!(
+                "      {indent}lacks files the seed list gives every wire: {}. `xt wire seed --wire {}` brings them.\n",
+                crate::checks::name_some(&w.seed_missing, 3),
+                w.name
+            ));
+        }
         if let Some(r) = w.ready.as_ref().filter(|_| !w.landed) {
             let when = crate::checks::ago(now_unix().saturating_sub(r.at_unix));
             let note = if r.note.is_empty() { String::new() } else { format!(": {}", r.note) };
@@ -420,6 +443,9 @@ pub fn render(report: &Report, all: bool) -> String {
             "Lane groups: {}. `xt wire drop <wire> --group` removes one, lanes first.\n",
             groups.join(", ")
         ));
+    }
+    if let Some(seed) = &report.seed {
+        out.push_str(&format!("Seed list (files Git ignores that every wire gets): {seed}.\n"));
     }
     let removable = report.wires.iter().filter(|w| w.landed && w.removable && !w.queued).count();
     if removable > 0 {

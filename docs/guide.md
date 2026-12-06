@@ -166,22 +166,51 @@ outside that length is refused. A wire made without one is recorded as not
 described, and the session note asks its agent for one. `xt wire list` and the
 [page of notes and tasks](#a-page-of-notes-tasks-and-wires) show them.
 
-Files Git ignores that every wire needs but that may not be committed (licensed
-assets, local settings) can come from the main folder into each new wire: the keep
-list in reverse.
-
-```powershell
-xt init --seed "assets/licensed/**" --seed "local.cfg"
-```
-
-A linked folder on the way is made the wire's own first, so the base is never
-written; the files are clones where the volume allows. `xt wire new` says how many
-came, and `--seed none` clears the list.
-
 Where the repository uses Git LFS, each new base fills in the contents of its LFS
-pointer files when Git LFS is installed, and a new wire fills in any it still has.
+pointer files when Git LFS is installed, and a new wire fills in any it still has, so
+files Git LFS tracks are real contents in a wire, cloned from the base like any other.
 Pointer files that are left (Git LFS missing, or contents not fetched) are named by
 `xt wire new` and `xt doctor`, with what to run.
+
+#### Files Git ignores: the seed list
+
+A wire holds what Git tracks, plus saved build output. Files Git ignores that a build
+or test needs (licensed assets that may not be committed, a generated bundle, local
+settings) come from the main folder into every new wire through the seed list: the
+keep list in reverse.
+
+```powershell
+xt init --seed "samples/demo/datafiles" --seed "local.cfg"
+```
+
+Each `--seed` names a file or a folder, with `*` and `**` as for the keep list. The
+list is replaced each time, so name every path; `--seed none` clears it. Only files Git
+ignores are brought, never tracked ones.
+
+- **Clones, made once.** Where the main folder can share blocks with the wires, the
+  files are cloned straight from it. Where it cannot (on Windows, the main folder on
+  NTFS and the wires on a Dev Drive), one copy is kept on the wires' volume, beside the
+  bases, and every wire gets clones of that copy: gigabytes of assets cross volumes
+  once, not once per wire, and take no room in the wires.
+- **Kept up to date.** Each use first compares the copy with the main folder by size
+  and write time: a changed or new file is copied again, and one the main folder no
+  longer has is dropped. `xt wire new` says what came and what the copy took.
+- **Everywhere a build runs.** The gate lane and the trunk-check folder get the files
+  too, so a check sees what a wire sees. A linked folder on the way is made the wire's
+  own first, so the base is never written.
+- **Older wires.** `xt status` names the list and says when a wire lacks part of it,
+  such as one made before the path was added; `xt wire seed` (in the wire, or
+  `--wire <name>`) brings what is missing and leaves what the wire has alone.
+- **A wire's own changes.** Seeded files are the wire's own clones: editing one changes
+  nothing anywhere else. What a wire adds or changes under the list's paths is its
+  work, which Git does not carry. `xt plug --dry-run` and `xt plug` name those files;
+  the plug lands the commits and keeps the wire; `xt wire drop` refuses without
+  `--force`. Copy what should stay into the main folder, where new wires get it.
+- **Finding what is missing.** `xt doctor` names the largest folders Git ignores in the
+  main folder that no wire gets, leaving out caches (folders holding `CACHEDIR.TAG`, as
+  Cargo's `target` does, `node_modules`, and names starting with `.`). Those are the
+  likely missing inputs.
+- `xt du` counts the copy as `seed copy`; `xt gc` removes it once the list is empty.
 
 ### Who wrote it
 
@@ -1047,6 +1076,7 @@ say which folder it starts servers in.
 | `wire_new` | `xt wire new` | `name`, `description`, `from`, `full` |
 | `wire_describe` | `xt wire describe` | `description`, `wire` |
 | `wire_ready` | `xt wire ready` | `note`, `clear`, `wire` |
+| `wire_seed` | `xt wire seed` | `wire` |
 | `plug` | `xt plug` | `wire`, `keep_wire`, `checks`, `retries`, `evidence`, `dry_run` |
 | `sync` | `xt sync` | `from`, `wire` |
 | `own` | `xt own` | `paths`, `deep`, `for`, `wire` |
@@ -1202,6 +1232,7 @@ and letter works with the existing settings; bases are rebuilt when next needed.
 | `xt agents install` / `print` / `instructions` / `guide` | Connects agents, shows the hook settings, prints the `AGENTS.md` section, or prints the details for agents. `--mcp`, `--antigravity`, `--instructions`, `--shared` |
 | `xt wire new <name>` | Creates a wire. `--description "<8 to 32 words>"`, `--from <wire, branch or commit>`, `--verify`, `--full`, `--no-build-output` |
 | `xt wire describe "<words>"` | Says what a wire is for. `--wire <name>` |
+| `xt wire seed` | Brings the seed list's files into a wire that lacks some; files it has stay. `--wire <name>` |
 | `xt wire list` | Lists every worktree of the repository, with what each wire is for |
 | `xt wire drop <name>...` | Removes wires. `--dry-run` shows what would happen; `--force` saves uncommitted work as a checkpoint, then removes it; `--keep <pattern>` moves ignored files out first; `--allow-large-keep`; `--scratch keep\|delete`; `--group` takes the lanes too; `--stop-orphans` stops processes nothing waits for |
 | `xt wire checks` | Lists, or with `--add <command>` and `--remove <command or all>` sets, the checks this wire's plug runs beside the repository's. `--wire <name>` |
