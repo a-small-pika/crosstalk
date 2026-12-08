@@ -1171,6 +1171,21 @@ pub fn own_listed(repo: &Repo, root: &Path) -> Owned {
 }
 
 /// Own every folder that merging or checking out `reference` would write to.
+/// Make the files `git diff <spec>` names (old and new names of a rename
+/// both) the wire's own, as [`own`] does for each.
+pub fn own_diff(root: &Path, spec: &[String]) -> Result<Owned> {
+    let mut args: Vec<&str> = vec!["diff", "--name-only", "--no-renames", "-z"];
+    args.extend(spec.iter().map(String::as_str));
+    let changed = git(root, args)?;
+    let mut total = Owned::default();
+    for file in changed.split('\0').filter(|l| !l.is_empty()) {
+        let got = own(root, Path::new(file), false)?;
+        total.files += got.files;
+        total.folders.extend(got.folders);
+    }
+    Ok(total)
+}
+
 pub fn own_for(root: &Path, reference: &str) -> Result<Owned> {
     let changed = git(root, ["diff", "--name-only", "-z", &format!("HEAD...{reference}")])?;
     let mut total = Owned::default();
@@ -2925,6 +2940,8 @@ fn drop_wire_unturned(repo: &Repo, name_or_path: &str, options: &DropOptions) ->
     // Who last said who they are there: a new wire of the same name is another's.
     if let Some(rec) = &rec {
         crate::ident::forget_wire(repo, &rec.name);
+        // Evidence waiting for a landing that will not come.
+        crate::evidence::forget_waiting(repo, &rec.name);
     }
     let freed = room().saturating_sub(room_before);
     let host_regained = match (file_before, file_size()) {

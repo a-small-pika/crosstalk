@@ -162,6 +162,67 @@ pub fn uncovered(run: &[Check], changed: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// The check list with some removed and some added, the rest kept in their
+/// order. `remove` names checks by their number in the list as it was (from
+/// 1, as `xt init --show` lists them) or by their command; a check added that
+/// is there already is not added twice.
+pub fn edit(list: Vec<Check>, remove: &[String], add: Vec<Check>) -> Result<Vec<Check>> {
+    let mut gone = vec![false; list.len()];
+    for which in remove {
+        let which = which.trim();
+        let at = match which.parse::<usize>() {
+            Ok(n) if (1..=list.len()).contains(&n) => Some(n - 1),
+            Ok(n) => anyhow::bail!("there is no check {n}: there are {} (`xt init --show` numbers them)", list.len()),
+            Err(_) => list.iter().position(|c| c.run == which),
+        };
+        match at {
+            Some(i) => gone[i] = true,
+            None => anyhow::bail!("no check runs `{which}`: give its number as `xt init --show` lists them, or its command exactly"),
+        }
+    }
+    let mut out: Vec<Check> = list.into_iter().zip(gone).filter(|(_, g)| !g).map(|(c, _)| c).collect();
+    for c in add {
+        if !out.iter().any(|o| o.run == c.run && o.paths == c.paths) {
+            out.push(c);
+        }
+    }
+    Ok(out)
+}
+
+/// The usual time of each check, by command: the middle of its runs that
+/// passed in the last plugs on record.
+pub fn usual_seconds(repo: &Repo) -> std::collections::HashMap<String, u64> {
+    let mut times: std::collections::HashMap<String, Vec<u64>> = std::collections::HashMap::new();
+    for record in records(repo).iter().rev() {
+        for c in record.checks.iter().filter(|c| c.passed && c.failures == 0) {
+            let seen = times.entry(c.command.clone()).or_default();
+            if seen.len() < 9 {
+                seen.push(c.seconds);
+            }
+        }
+    }
+    times
+        .into_iter()
+        .map(|(command, mut s)| {
+            s.sort_unstable();
+            (command, s[s.len() / 2])
+        })
+        .collect()
+}
+
+/// Put checks in the order a plug runs them: shortest first by their usual
+/// time, so that a quick check that fails does so before a long build runs
+/// (a plug stops at the first failure). A check with no time on record is
+/// new, and goes first; equal times keep the order given. The repository
+/// can keep the order given (`xt init --check-order given`).
+pub fn order(repo: &Repo, run: &mut [Check]) {
+    if repo.cfg.checks_in_given_order || run.len() < 2 {
+        return;
+    }
+    let usual = usual_seconds(repo);
+    run.sort_by_key(|c| usual.get(&c.run).copied().unwrap_or(0));
+}
+
 /// A short list for people: the first few names, then how many more.
 pub fn name_some(names: &[String], first: usize) -> String {
     let mut out = names.iter().take(first).map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
@@ -429,36 +490,6 @@ pub fn describe_last(record: &Record, evidence: &[PathBuf], now: u64) -> String 
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_pattern_covers_a_file_a_folder_or_names_with_stars() {
-        assert!(matches("crates", "crates/xt/src/main.rs"));
-        assert!(matches("crates/", "crates/xt/src/main.rs"));
-        assert!(matches("crates/**", "crates/xt/src/main.rs"));
-        assert!(matches("crates/*/src", "crates/xt/src/main.rs"));
-        assert!(matches("**/*.rs", "crates/xt/src/main.rs"));
-        assert!(matches("**/*.rs", "build.rs"));
-        assert!(matches("samples\\demo\\**", "samples/demo/demo.project"));
-        assert!(matches("Cargo.lock", "Cargo.lock"));
-        assert!(matches("docs/**/*.md", "docs/a/b/c.md"));
-        assert!(!matches("crates", "crates.md"));
-        assert!(!matches("crates/xt", "crates/xtra/lib.rs"));
-        assert!(!matches("*.rs", "crates/xt/src/main.rs"), "a star stays within one name");
-        assert!(!matches("docs/**/*.md", "docs/a/b/c.txt"));
-        assert!(!matches("", "anything"));
-    }
-
-    #[test]
-    fn a_check_without_paths_always_applies() {
-        let changed = vec!["docs/readme.md".to_string()];
-        assert!(Check::always("cargo test").applies(&changed));
-        assert!(Check::always("cargo test").applies(&[]));
-        let limited = Check::limited("crates/**, samples/demo", "cargo run").unwrap();
-        assert_eq!(limited.paths, ["crates/**", "samples/demo"]);
-        assert!(!limited.applies(&changed));
-        assert!(limited.applies(&["samples/demo/a.cfg".to_string()]));
-        assert!(Check::limited(" , ", "cargo run").is_err());
-    }
-
     fn plug(wire: &str, when_unix: u64, passed: bool) -> Record {
         serde_json::from_value(serde_json::json!({
             "when_unix": when_unix, "wire": wire, "state": if passed { "landed" } else { "failed" },
@@ -491,6 +522,36 @@ mod tests {
         let said = context(&records, "menu-rework");
         assert!(said.contains("this wire's last plug that ran it") && !said.contains("trunk"), "{said}");
         assert_eq!(context(&[], "x"), "");
+    }
+
+    #[test]
+    fn a_pattern_covers_a_file_a_folder_or_names_with_stars() {
+        assert!(matches("crates", "crates/xt/src/main.rs"));
+        assert!(matches("crates/", "crates/xt/src/main.rs"));
+        assert!(matches("crates/**", "crates/xt/src/main.rs"));
+        assert!(matches("crates/*/src", "crates/xt/src/main.rs"));
+        assert!(matches("**/*.rs", "crates/xt/src/main.rs"));
+        assert!(matches("**/*.rs", "build.rs"));
+        assert!(matches("samples\\demo\\**", "samples/demo/demo.project"));
+        assert!(matches("Cargo.lock", "Cargo.lock"));
+        assert!(matches("docs/**/*.md", "docs/a/b/c.md"));
+        assert!(!matches("crates", "crates.md"));
+        assert!(!matches("crates/xt", "crates/xtra/lib.rs"));
+        assert!(!matches("*.rs", "crates/xt/src/main.rs"), "a star stays within one name");
+        assert!(!matches("docs/**/*.md", "docs/a/b/c.txt"));
+        assert!(!matches("", "anything"));
+    }
+
+    #[test]
+    fn a_check_without_paths_always_applies() {
+        let changed = vec!["docs/readme.md".to_string()];
+        assert!(Check::always("cargo test").applies(&changed));
+        assert!(Check::always("cargo test").applies(&[]));
+        let limited = Check::limited("crates/**, samples/demo", "cargo run").unwrap();
+        assert_eq!(limited.paths, ["crates/**", "samples/demo"]);
+        assert!(!limited.applies(&changed));
+        assert!(limited.applies(&["samples/demo/a.cfg".to_string()]));
+        assert!(Check::limited(" , ", "cargo run").is_err());
     }
 
     #[test]

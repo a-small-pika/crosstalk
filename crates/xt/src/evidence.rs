@@ -6,6 +6,8 @@
 //!
 //! Files are copied into Crosstalk's state, one folder per landed commit, so
 //! they outlive the wire and the scratch folder they were written in.
+//! Evidence given in a wire before it lands waits with the wire, and goes
+//! with its landing when it plugs, whoever plugs it.
 
 use anyhow::{bail, Context, Result};
 use std::fs;
@@ -28,7 +30,13 @@ fn folder(repo: &Repo, commit: &str) -> PathBuf {
 /// Check that every evidence path is an existing file within [`MAX_FILE`].
 pub fn validate(files: &[PathBuf]) -> Result<()> {
     for file in files {
-        let meta = fs::metadata(file).with_context(|| format!("the evidence file {} cannot be read", file.display()))?;
+        let meta = fs::metadata(file).with_context(|| {
+            format!(
+                "the evidence file {} cannot be read. Evidence is a file (a log, timings, a picture); for a few words \
+                 of what you verified, give them as a note instead: --evidence-note \"<text>\" (`xt evidence add --note`)",
+                file.display()
+            )
+        })?;
         if !meta.is_file() {
             bail!("{} is not a file: give the files themselves, or an archive of a folder", file.display());
         }
@@ -54,8 +62,80 @@ pub fn add(repo: &Repo, commit: &str, files: &[PathBuf]) -> Result<Vec<PathBuf>>
 
 /// As [`add`], without rewriting the notes web page (for callers that write it once).
 pub fn add_quiet(repo: &Repo, commit: &str, files: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    copy_into(&folder(repo, commit), files)
+}
+
+/// Where evidence given in a wire waits until the wire lands.
+fn waiting_folder(repo: &Repo, wire: &str) -> PathBuf {
+    root(repo).join("waiting").join(crate::repo::dir_name(wire))
+}
+
+/// Keep copies of `files` with `wire` until it lands; see [`land_waiting`].
+pub fn add_waiting(repo: &Repo, wire: &str, files: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    copy_into(&waiting_folder(repo, wire), files)
+}
+
+/// Keep `text` as a note of evidence: with the landing of `commit`, or
+/// waiting with `wire`. A note is a file like any other evidence.
+pub fn add_note(repo: &Repo, to: Target, text: &str) -> Result<PathBuf> {
+    let text = text.trim();
+    if text.is_empty() {
+        bail!("the note is empty: say what you verified, how, and what it showed");
+    }
+    // Written under its own name first, so that it is kept as `note.md`.
+    let scratch = root(repo).join(format!(".note-{}", std::process::id()));
+    fs::create_dir_all(&scratch)?;
+    let file = scratch.join("note.md");
+    fs::write(&file, format!("{text}\n"))?;
+    let kept = match to {
+        Target::Landing(commit) => add_quiet(repo, commit, std::slice::from_ref(&file)),
+        Target::Waiting(wire) => add_waiting(repo, wire, std::slice::from_ref(&file)),
+    };
+    let _ = fs::remove_dir_all(&scratch);
+    Ok(kept?.remove(0))
+}
+
+/// Where evidence goes.
+pub enum Target<'a> {
+    /// With the landing of this commit.
+    Landing(&'a str),
+    /// With this wire, until it lands.
+    Waiting(&'a str),
+}
+
+/// The evidence waiting with `wire`, oldest first.
+pub fn waiting(repo: &Repo, wire: &str) -> Vec<PathBuf> {
+    files_in(&waiting_folder(repo, wire))
+}
+
+/// Move what waits with `wire` to the landing of `commit`. Returns where
+/// each file is kept now.
+pub fn land_waiting(repo: &Repo, wire: &str, commit: &str) -> Vec<PathBuf> {
+    let from = waiting_folder(repo, wire);
+    let files = files_in(&from);
+    if files.is_empty() {
+        return Vec::new();
+    }
+    match copy_into(&folder(repo, commit), &files) {
+        Ok(kept) => {
+            let _ = fs::remove_dir_all(&from);
+            kept
+        }
+        Err(e) => {
+            eprintln!("crosstalk: the evidence waiting with wire {wire} could not be moved to its landing: {e:#}");
+            Vec::new()
+        }
+    }
+}
+
+/// Forget what waits with a wire that is removed without landing.
+pub fn forget_waiting(repo: &Repo, wire: &str) {
+    let _ = fs::remove_dir_all(waiting_folder(repo, wire));
+}
+
+fn copy_into(dir: &Path, files: &[PathBuf]) -> Result<Vec<PathBuf>> {
     validate(files)?;
-    let dir = folder(repo, commit);
+    let dir = dir.to_path_buf();
     fs::create_dir_all(&dir)?;
     let mut kept = Vec::new();
     for file in files {
@@ -81,7 +161,11 @@ pub fn of(repo: &Repo, commit: &str) -> Vec<PathBuf> {
     if commit.is_empty() {
         return Vec::new();
     }
-    let mut out: Vec<(std::time::SystemTime, PathBuf)> = fs::read_dir(folder(repo, commit))
+    files_in(&folder(repo, commit))
+}
+
+fn files_in(dir: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<(std::time::SystemTime, PathBuf)> = fs::read_dir(dir)
         .map(|d| {
             d.flatten()
                 .filter(|e| e.path().is_file())

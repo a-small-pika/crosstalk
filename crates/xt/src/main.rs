@@ -99,12 +99,39 @@ enum Cmd {
         /// --check-when "crates/**,Cargo.lock" "cargo test".
         #[arg(long, num_args = 2, value_names = ["PATHS", "COMMAND"])]
         check_when: Vec<String>,
+        /// Add a check to the ones set before, keeping them (repeatable).
+        #[arg(long, value_name = "COMMAND")]
+        add_check: Vec<String>,
+        /// Add a check limited to paths, keeping the others: the paths, then
+        /// the command, as for --check-when (repeatable).
+        #[arg(long, num_args = 2, value_names = ["PATHS", "COMMAND"])]
+        add_check_when: Vec<String>,
+        /// Remove one check, keeping the others: its number as `xt init
+        /// --show` lists them, or its command (repeatable).
+        #[arg(long, value_name = "N|COMMAND")]
+        remove_check: Vec<String>,
+        /// The order plugs run checks in: `fastest` (the default: by how long
+        /// each usually takes, shortest first, so that a quick check that
+        /// fails does so before a long build) or `given`.
+        #[arg(long, value_name = "fastest|given")]
+        check_order: Option<String>,
         /// A path programs write to inside a linked folder, made real in every
-        /// new wire and in the gate lane (repeatable; `none` clears the list).
-        /// `*` stands for every folder at that place, as in "projects/*/.cache";
-        /// end with `/**` to include everything below.
+        /// new wire (repeatable; `none` clears the list; the gate lane and
+        /// build slots hold real copies of everything). `*` stands for every
+        /// folder at that place, as in "projects/*/.cache"; end with `/**` to
+        /// include everything below.
         #[arg(long)]
         own: Vec<String>,
+        /// Add a path to the owned list, keeping the rest (repeatable).
+        #[arg(long)]
+        add_own: Vec<String>,
+        /// Remove a path from the owned list, keeping the rest (repeatable).
+        #[arg(long)]
+        remove_own: Vec<String>,
+        /// Print the setup's lists (checks numbered) and the whole of them as
+        /// one `xt init` command, and change nothing. Given alone.
+        #[arg(long, exclusive = true)]
+        show: bool,
         /// Files Git ignores that are worth keeping when a wire is removed,
         /// such as "**/report*.txt" (repeatable; `none` clears the list). They
         /// are moved to a folder under `kept` in Crosstalk's own folder.
@@ -228,9 +255,14 @@ enum Cmd {
         retries: u32,
         /// A file to keep with the landing as evidence of what was verified
         /// outside the checks: a long run's log, timings, picture diffs
-        /// (repeatable).
-        #[arg(long)]
+        /// (repeatable). Evidence given earlier in the wire with `xt evidence
+        /// add` goes with the landing too.
+        #[arg(long, value_name = "FILE")]
         evidence: Vec<PathBuf>,
+        /// A few words of what was verified and how, kept with the landing as
+        /// a note (repeatable).
+        #[arg(long, value_name = "TEXT")]
+        evidence_note: Vec<String>,
         /// Say what a plug would do and change nothing: whether it merges,
         /// which checks would run, and which changed files no check covers.
         #[arg(long)]
@@ -757,16 +789,23 @@ enum VolumeCmd {
 
 #[derive(Subcommand)]
 enum EvidenceCmd {
-    /// Copy files to keep with a landing (200 MB each at most).
+    /// Copy files to keep with a landing (200 MB each at most). In a wire,
+    /// they wait with the wire and go with its landing when it plugs,
+    /// whoever plugs it; `--landing` names one that has happened.
     Add {
-        #[arg(required = true)]
+        #[arg(required_unless_present = "note")]
         files: Vec<PathBuf>,
-        /// The landing: `last` (the default), a landed commit, or the wire
-        /// that landed.
+        /// A few words of what was verified and how, kept as a note.
+        #[arg(long, value_name = "TEXT")]
+        note: Option<String>,
+        /// A landing that has happened: `last`, a landed commit, or the wire
+        /// that landed. Default: in a wire, its own coming landing; in the
+        /// main folder, the last landing.
         #[arg(long)]
         landing: Option<String>,
     },
-    /// List what is kept with a landing, or with every landing.
+    /// List what is kept with a landing, or with every landing; in a wire,
+    /// also what waits to go with its landing.
     List {
         /// The landing: `last` (the default), a landed commit, or the wire
         /// that landed.
@@ -935,7 +974,14 @@ fn run() -> Result<i32> {
             real,
             check,
             check_when,
+            add_check,
+            add_check_when,
+            remove_check,
+            check_order,
             own,
+            add_own,
+            remove_own,
+            show,
             keep,
             build_slots,
             check_timeout,
@@ -960,6 +1006,13 @@ fn run() -> Result<i32> {
             trunk_check_max_age,
         } => {
             let mut repo = Repo::discover(&cwd)?;
+            if show {
+                if !repo.initialised {
+                    bail!("Crosstalk is not set up in this repository yet: `xt init` sets it up");
+                }
+                print!("{}", show_setup(&repo));
+                return Ok(0);
+            }
             let first = !repo.initialised;
             let on_off = |value: &str, option: &str| -> Result<bool> {
                 match value {
@@ -991,6 +1044,14 @@ fn run() -> Result<i32> {
             }
             if let Some(v) = &feedback {
                 repo.cfg.feedback = on_off(v, "feedback")?;
+                changed = true;
+            }
+            if let Some(v) = &check_order {
+                repo.cfg.checks_in_given_order = match v.as_str() {
+                    "fastest" => false,
+                    "given" => true,
+                    _ => bail!("--check-order is `fastest` or `given`"),
+                };
                 changed = true;
             }
             if let Some(v) = &incremental {
@@ -1089,6 +1150,45 @@ fn run() -> Result<i32> {
             let mut checks: Vec<checks::Check> = check.iter().map(|c| checks::Check::always(c)).collect();
             for pair in check_when.as_chunks::<2>().0 {
                 checks.push(checks::Check::limited(&pair[0], &pair[1])?);
+            }
+            // One check added or removed, the others kept. Stored here, since
+            // `init` keeps the list as it is when given none.
+            if !add_check.is_empty() || !add_check_when.is_empty() || !remove_check.is_empty() {
+                let mut adds: Vec<checks::Check> = add_check.iter().map(|c| checks::Check::always(c)).collect();
+                for pair in add_check_when.as_chunks::<2>().0 {
+                    adds.push(checks::Check::limited(&pair[0], &pair[1])?);
+                }
+                let start = match checks.is_empty() {
+                    true => repo.cfg.checks.clone(),
+                    false => std::mem::take(&mut checks),
+                };
+                repo.cfg.checks = checks::edit(start, &remove_check, adds)?;
+                std::fs::create_dir_all(&repo.state)?;
+                repo.save_config()?;
+            }
+            let mut own = own;
+            if !add_own.is_empty() || !remove_own.is_empty() {
+                let tidy = |p: &str| p.trim().replace('\\', "/").trim_matches('/').to_string();
+                let mut list: Vec<String> = match own.iter().any(|p| p == "none") {
+                    true => Vec::new(),
+                    false if own.is_empty() => repo.cfg.owned.clone(),
+                    false => own.iter().map(|p| tidy(p)).collect(),
+                };
+                for gone in remove_own.iter().map(|p| tidy(p)) {
+                    if !list.contains(&gone) {
+                        bail!("`{gone}` is not among the owned paths ({}): `xt init --show` lists them", list.join(", "));
+                    }
+                    list.retain(|p| *p != gone);
+                }
+                for added in add_own.iter().map(|p| tidy(p)) {
+                    if !list.contains(&added) {
+                        list.push(added);
+                    }
+                }
+                repo.cfg.owned = list;
+                std::fs::create_dir_all(&repo.state)?;
+                repo.save_config()?;
+                own = Vec::new();
             }
             init(&cwd, wires_root, xt_dir, link, link_all, link_auto, hardlink, real, checks, own, keep, build_slots, trunk_branch, default_cache)?;
             if warm_builds.as_deref() == Some("off") {
@@ -1514,6 +1614,34 @@ fn run() -> Result<i32> {
                     if !made.record.linked.is_empty() {
                         println!("  linked to the base: {}", made.record.linked.join(", "));
                     }
+                    // Files hard-linked to the base are read-only in place
+                    // too: an editor that writes into a file is refused.
+                    let hard: Vec<String> = match repo.cfg.hard && !full {
+                        false => Vec::new(),
+                        true => std::fs::read_dir(&made.record.path)
+                            .into_iter()
+                            .flatten()
+                            .flatten()
+                            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()) && !links::is_link(&e.path()))
+                            .map(|e| e.file_name().to_string_lossy().into_owned())
+                            .filter(|n| {
+                                !n.starts_with('.')
+                                    && n != "target"
+                                    && !made.record.linked.contains(n)
+                                    && !repo.cfg.real.iter().any(|r| r.trim_matches('/') == n)
+                            })
+                            .collect(),
+                    };
+                    if !hard.is_empty() {
+                        println!("  files hard-linked to the base: those in {}", hard.join(", "));
+                    }
+                    if !made.record.linked.is_empty() || !hard.is_empty() {
+                        println!(
+                            "  These are read-only until made the wire's own: `xt own <path>` (`--deep` for a folder) \
+                             before editing. Claude Code's edits do it themselves; a tool that writes into the file \
+                             in place is refused."
+                        );
+                    }
                     if let Some(line) = seed::describe(&made.seeded) {
                         println!("  {line}");
                     }
@@ -1833,7 +1961,7 @@ fn run() -> Result<i32> {
                 Err(why) => println!("Nothing run: {why}."),
             }
         }
-        Cmd::Plug { keep_wire, checks, retries, evidence, dry_run } => {
+        Cmd::Plug { keep_wire, checks, retries, evidence, evidence_note, dry_run } => {
             let repo = Repo::open(&cwd)?;
             let (root, name) = here(&repo, &cwd)?;
             if dry_run {
@@ -1852,7 +1980,7 @@ fn run() -> Result<i32> {
                 });
             }
             let evidence = evidence.into_iter().map(|p| if p.is_absolute() { p } else { cwd.join(p) }).collect();
-            let options = plug::PlugOptions { keep_wire, checks, retries, evidence };
+            let options = plug::PlugOptions { keep_wire, checks, retries, evidence, evidence_notes: evidence_note };
             // Checks must not keep running if this process is killed.
             let tie = procs::Tie::new();
             let outcome = plug::plug(&repo, &root, &name, &options)?;
@@ -1871,24 +1999,53 @@ fn run() -> Result<i32> {
         Cmd::Evidence { cmd } => {
             let repo = Repo::open(&cwd)?;
             match cmd {
-                EvidenceCmd::Add { files, landing } => {
-                    let record = evidence::landing(&repo, landing.as_deref())?;
+                EvidenceCmd::Add { files, note, landing } => {
                     let files: Vec<PathBuf> =
                         files.into_iter().map(|p| if p.is_absolute() { p } else { cwd.join(p) }).collect();
-                    let kept = evidence::add(&repo, &record.commit, &files)?;
-                    println!(
-                        "Kept with the landing of wire {} ({}):",
-                        record.wire,
-                        &record.commit[..record.commit.len().min(10)]
-                    );
+                    // In a wire, its own coming landing: the last landing is
+                    // someone else's.
+                    let wire_here = here(&repo, &cwd).ok().map(|(_, name)| name);
+                    let mut kept = Vec::new();
+                    match (landing.as_deref(), wire_here) {
+                        (None, Some(name)) => {
+                            evidence::validate(&files)?;
+                            kept.extend(evidence::add_waiting(&repo, &name, &files)?);
+                            if let Some(text) = &note {
+                                kept.push(evidence::add_note(&repo, evidence::Target::Waiting(&name), text)?);
+                            }
+                            println!(
+                                "Kept with wire {name}; it goes with the wire's landing when it plugs, whoever plugs it \
+                                 (`xt evidence list` shows what waits):"
+                            );
+                        }
+                        (which, _) => {
+                            let record = evidence::landing(&repo, which)?;
+                            evidence::validate(&files)?;
+                            kept.extend(evidence::add(&repo, &record.commit, &files)?);
+                            if let Some(text) = &note {
+                                kept.push(evidence::add_note(&repo, evidence::Target::Landing(&record.commit), text)?);
+                            }
+                            println!(
+                                "Kept with the landing of wire {} ({}){}:",
+                                record.wire,
+                                &record.commit[..record.commit.len().min(10)],
+                                if which.is_none() { ", the last landing (`--landing` names another)" } else { "" }
+                            );
+                        }
+                    }
                     for k in kept {
                         println!("  {}", k.display());
                     }
                 }
                 EvidenceCmd::List { landing, all } => {
-                    let found: Vec<(String, String, Vec<PathBuf>)> = match all {
-                        true => evidence::all(&repo),
-                        false => {
+                    let wire_here = here(&repo, &cwd).ok().map(|(_, name)| name);
+                    let found: Vec<(String, String, Vec<PathBuf>)> = match (all, landing.is_none(), wire_here) {
+                        (true, _, _) => evidence::all(&repo),
+                        (false, true, Some(name)) => {
+                            let files = evidence::waiting(&repo, &name);
+                            vec![(name, String::new(), files)]
+                        }
+                        _ => {
                             let r = evidence::landing(&repo, landing.as_deref())?;
                             let files = evidence::of(&repo, &r.commit);
                             vec![(r.wire, r.commit, files)]
@@ -1904,7 +2061,10 @@ fn run() -> Result<i32> {
                         println!("No evidence is kept with {}.", if all { "any landing" } else { "that landing" });
                     } else {
                         for (wire, commit, files) in found {
-                            println!("Wire {wire} ({}):", &commit[..commit.len().min(10)]);
+                            match commit.is_empty() {
+                                true => println!("Wire {wire}, waiting to go with its landing:"),
+                                false => println!("Wire {wire} ({}):", &commit[..commit.len().min(10)]),
+                            }
                             for f in files {
                                 println!("  {}", f.display());
                             }
@@ -2324,6 +2484,61 @@ fn tier_line(repo: &Repo) -> &'static str {
         Tier::Shared => "Storage: SHARED. Wires share blocks with their base.",
         Tier::Plain => "Storage: PLAIN. Every wire is a full copy; `xt doctor` explains why.",
     }
+}
+
+/// `xt init --show`: the lists `xt init` replaces as a whole, the checks
+/// numbered for `--remove-check`, and all of them as one command to edit.
+fn show_setup(repo: &Repo) -> String {
+    let quote = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
+    let mut out = String::new();
+    let mut command = vec!["xt init".to_string()];
+    match repo.cfg.checks.is_empty() {
+        true => out.push_str("Checks: none.\n"),
+        false => {
+            out.push_str(&format!(
+                "Checks, in the order given (plugs run them {}):\n",
+                match repo.cfg.checks_in_given_order {
+                    true => "in this order: --check-order given",
+                    false => "shortest first by their usual time: --check-order fastest",
+                }
+            ));
+            for (i, c) in repo.cfg.checks.iter().enumerate() {
+                out.push_str(&format!("  {}. {}\n", i + 1, c.describe()));
+                command.push(match c.paths.is_empty() {
+                    true => format!("--check {}", quote(&c.run)),
+                    false => format!("--check-when {} {}", quote(&c.paths.join(",")), quote(&c.run)),
+                });
+            }
+        }
+    }
+    let lists: [(&str, &str, &[String]); 4] = [
+        ("Owned paths", "--own", &repo.cfg.owned),
+        ("Seeded paths", "--seed", &repo.cfg.seed),
+        ("Kept paths", "--keep", &repo.cfg.keep),
+        ("Trunk checks", "--trunk-check", &[]),
+    ];
+    for (title, option, list) in lists {
+        let list: Vec<String> = match option {
+            "--trunk-check" => repo.cfg.trunk_checks.iter().map(|c| c.run.clone()).collect(),
+            _ => list.to_vec(),
+        };
+        if list.is_empty() {
+            continue;
+        }
+        out.push_str(&format!("{title}: {}\n", list.join(", ")));
+        command.extend(list.iter().map(|item| format!("{option} {}", quote(item))));
+    }
+    if command.len() > 1 {
+        out.push_str(&format!(
+            "\nAs one command (Git Bash quoting; each option replaces its whole list):\n  {}\n",
+            command.join(" \\\n    ")
+        ));
+    }
+    out.push_str(
+        "\nTo change one item and keep the rest: `xt init --add-check <command>`, `--add-check-when <paths> <command>`, \
+         `--remove-check <number>`, `--add-own <path>`, `--remove-own <path>`.\n",
+    );
+    out
 }
 
 #[allow(clippy::too_many_arguments)]

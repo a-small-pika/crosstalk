@@ -3,6 +3,49 @@
 Crosstalk is a preview. Versions before 1.0 may change commands and the layout of
 `.git\crosstalk` between minor versions; the notes below say when one does.
 
+## 0.10.0
+
+After upgrading, run `xt agents install` again in each repository: the `AGENTS.md`
+section changed. The first plug after the upgrade makes the gate lane anew as a folder
+of real copies (clones where the volume shares blocks), so it takes longer than the
+plugs after it.
+
+- **The gate lane is laid out like a build slot:** checks ran in a lane made anew for
+  each plug, with large folders linked to the base, so a program that refuses files
+  reached through a link failed a check in the plug that had passed under `xt build`.
+  The lane now holds real copies of every file and is kept from plug to plug, with a
+  record of the commit it holds, so each plug writes only the files that differ from
+  the last one. Files Git ignores that a check leaves there stay, as in a slot.
+- **Quick checks first:** a plug runs its checks shortest first, by the median of each
+  check's recent passing runs, and checks with no passing run first of all, so a
+  five-second lint that fails no longer waits behind a three-minute build.
+  `xt plug --dry-run` lists them in that order. `xt init --check-order given` keeps
+  the order given.
+- **One check or owned path at a time:** `xt init --add-check`, `--add-check-when`,
+  `--remove-check <number or command>`, `--add-own` and `--remove-own` change one item
+  and keep the rest, where `--check` and `--own` replace the whole list. `xt init
+  --show` lists the checks, numbered, and the other lists, and prints the whole setup
+  as one `xt init` command to edit; it changes nothing, and agents may run it.
+- **Evidence waits with the wire:** in a wire, `xt evidence add` filed the files under
+  the last landing, another wire's. It now keeps them with the wire, and they go with
+  its landing when it plugs, whoever plugs it, so a wire that waits for review can
+  carry what was verified. `xt evidence list` in a wire shows what waits; dropping a
+  wire that never landed drops it. `--landing` still names a landing that happened.
+- **Evidence as a note:** `xt evidence add --note "<text>"` and `xt plug
+  --evidence-note "<text>"` keep a few words of what was verified by hand, where
+  `--evidence` takes only files. A file that cannot be read says so and names the
+  note options. MCP: `evidence_note` on `plug`, `note` and `wire` on `evidence_add`.
+- **Git commands that write through links:** a `git cherry-pick` in a wire stopped
+  half way when it reached a read-only file linked to the base. Claude Code's hook now
+  makes the files a `git cherry-pick`, `merge`, `rebase`, `revert`, `checkout`,
+  `switch`, `reset` or `restore` will write the wire's own before the command runs,
+  and when one still stops on a file it cannot unlink, says how to abort it and to run
+  `xt own --for <commit>`. The `AGENTS.md` section says the same for other agents.
+- **`xt wire new` names hard-linked files:** it named the linked folders only, so an
+  edit to a hard-linked file elsewhere was refused unexpectedly. It now names the
+  folders whose files are hard links too, and says that both are read-only until
+  owned.
+
 ## 0.9.2
 
 - **The session's environment file stays one block:** Claude Code reuses one

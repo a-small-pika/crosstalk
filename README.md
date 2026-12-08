@@ -49,8 +49,9 @@ flowchart LR
   hard links of the base, so a wire costs almost nothing until it changes something.
   Very large folders can be linked whole.
 - **The plug queue** lands one wire at a time. It merges inside Git's object store,
-  brings a scratch worktree at a fixed path to the merged commit, runs the checks
-  there with warm build output, and moves trunk only if they all pass. A conflict or
+  brings a gate lane kept at a fixed path to the merged commit, writing only what
+  differs, runs the checks there, quickest first, with warm build output, and moves
+  trunk only if they all pass. A conflict or
   failure leaves trunk untouched and tells the agent what to do.
 - **Shared state** lives in the repository's own `.git`: notes and tasks that every
   agent can read and write, checkpoints of uncommitted work, and a record of every
@@ -61,8 +62,9 @@ flowchart LR
 - **Cheap, fast worktrees** on a ReFS Dev Drive, which `xt volume create` makes in a
   file. Without one, Crosstalk still works and each wire is a plain copy.
 - **Checked landings:** checks with time limits, checks limited to the paths they
-  cover, per-wire extra checks, retries to tell flaky checks from failing ones, and a
-  report of what each landing did and did not test.
+  cover, per-wire extra checks, retries to tell flaky checks from failing ones,
+  evidence of what was verified by hand, and a report of what each landing did and
+  did not test.
 - **Build sharing for Rust:** a compile cache shared by every wire, build folders that
   stay warm between agents, saved build output for new wires, and build slots so
   agents take turns instead of all compiling at once.

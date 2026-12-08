@@ -389,7 +389,9 @@ pub fn preview(repo: &Repo, root: &Path, name: &str, extra: &[String]) -> Result
         None => Coverage { run: all.clone(), skipped: Vec::new(), uncovered: Vec::new() },
     };
     preview.changed = changed.unwrap_or_default();
-    preview.would_run = cov.run.iter().map(Check::describe).collect();
+    let mut run = cov.run.clone();
+    checks::order(repo, &mut run);
+    preview.would_run = run.iter().map(Check::describe).collect();
     preview.skipped = cov.skipped;
     preview.uncovered = cov.uncovered;
     // Where checks are limited to paths, the files they miss; where none
@@ -472,6 +474,8 @@ pub struct PlugOptions {
     pub retries: u32,
     /// Files to keep with the landing.
     pub evidence: Vec<PathBuf>,
+    /// Notes to keep with the landing, as files of evidence.
+    pub evidence_notes: Vec<String>,
 }
 
 /// What one plug is doing, for the steps that share it.
@@ -496,6 +500,8 @@ struct Job<'a> {
     retries: u32,
     /// Files to keep with the landing as evidence of what was verified.
     evidence: Vec<PathBuf>,
+    /// Notes to keep with it, as files of evidence.
+    evidence_notes: Vec<String>,
     /// Whether `--keep-wire` was passed.
     keep_wire: bool,
 }
@@ -506,14 +512,16 @@ impl Job<'_> {
     /// (`xt plug --check`, `xt wire check add`) run with the repository's.
     fn checks_for(&self, merged: &str) -> Coverage {
         let all = all_checks(self.repo, &self.own_checks);
-        if all.iter().all(|c| c.paths.is_empty()) {
-            return Coverage { run: all, skipped: Vec::new(), uncovered: Vec::new() };
-        }
-        match changed_by(self.repo, self.from, merged) {
-            Some(changed) => cover(all, &changed),
-            // Not knowing what changed, every check runs.
-            None => Coverage { run: all, skipped: Vec::new(), uncovered: Vec::new() },
-        }
+        let mut cov = match all.iter().all(|c| c.paths.is_empty()) {
+            true => Coverage { run: all, skipped: Vec::new(), uncovered: Vec::new() },
+            false => match changed_by(self.repo, self.from, merged) {
+                Some(changed) => cover(all, &changed),
+                // Not knowing what changed, every check runs.
+                None => Coverage { run: all, skipped: Vec::new(), uncovered: Vec::new() },
+            },
+        };
+        checks::order(self.repo, &mut cov.run);
+        cov
     }
 
     fn record(&self, state: &str, commit: &str, checks: &[CheckRun], cov: &Coverage, build_output: &str) {
@@ -553,13 +561,20 @@ impl Job<'_> {
         self.record("landed", commit, &checks, &cov, &build_output);
         // Evidence is kept with the landing; a file that cannot be kept never
         // fails a plug that passed.
-        let evidence = match self.evidence.is_empty() {
-            true => Vec::new(),
-            false => crate::evidence::add_quiet(repo, commit, &self.evidence).unwrap_or_else(|e| {
+        // What was given in the wire before it plugged goes with it too.
+        let mut evidence = crate::evidence::land_waiting(repo, self.name, commit);
+        if !self.evidence.is_empty() {
+            evidence.extend(crate::evidence::add_quiet(repo, commit, &self.evidence).unwrap_or_else(|e| {
                 eprintln!("crosstalk: the evidence could not be kept: {e:#}");
                 Vec::new()
-            }),
-        };
+            }));
+        }
+        for note in &self.evidence_notes {
+            match crate::evidence::add_note(repo, crate::evidence::Target::Landing(commit), note) {
+                Ok(kept) => evidence.push(kept),
+                Err(e) => eprintln!("crosstalk: the evidence note could not be kept: {e:#}"),
+            }
+        }
         // `commit` was made on top of `onto`, so a folder at `onto` is behind it.
         let (main_followed, main_note) = follow_main(repo, &from.branch, commit, &from.onto);
         let will_drop = repo.cfg.drop_after_plug && !self.keep_wire;
@@ -685,6 +700,7 @@ fn plug_in_queue(repo: &Repo, root: &Path, name: &str, options: &PlugOptions) ->
         own_checks: own_checks(repo, name, &options.checks),
         retries: options.retries,
         evidence: options.evidence.clone(),
+        evidence_notes: options.evidence_notes.clone(),
         keep_wire: options.keep_wire,
     };
     // Two questions for Git, asked at the same time: is there anything to
@@ -739,14 +755,26 @@ fn plug_in_queue(repo: &Repo, root: &Path, name: &str, options: &PlugOptions) ->
         }
     }
 
-    // The lane always sits at the same path, so that build output saved from
-    // it stays valid for the next one. Files written from here on are the
-    // lane's own, which is how their times are told from the base's.
+    // The lane is kept from plug to plug at one path, a folder of real copies
+    // like a build slot's: checks see the files as builds in a slot do (no
+    // links a program could refuse), its build output stays valid, and only
+    // what differs from the last plug is written. Made whole the first time,
+    // or when what it holds is unknown; files written from here on are then
+    // the lane's own, which is how their times are told from the base's.
     let before = SystemTime::now();
     let lane = cargo::lane_path(repo);
-    let made = wire::materialize(repo, &lane, &from.onto, None, false, false, true).context("preparing the gate lane")?;
-    let outcome = in_lane(&job, &lane, commit.as_deref(), &made, before);
-    wire::dematerialize(repo, &lane);
+    let made = crate::warm::bring_lane(repo, &lane, commit.as_deref().unwrap_or(&from.onto))
+        .context("preparing the gate lane")?;
+    if let Some(made) = &made {
+        let _ = crate::repo::atomic_write(lane_base_file(repo), made.base_commit.as_bytes());
+    }
+    let outcome = in_lane(&job, &lane, commit.as_deref(), made.as_ref(), before);
+    match &outcome {
+        // What the checks left is put on record, so that the next plug
+        // rewrites it; after an error what the lane holds is unknown.
+        Ok(_) => crate::warm::lane_checked(&lane, repo),
+        Err(_) => crate::warm::forget_lane(repo),
+    }
     // A failure may not be the wire's: say what else was in the merge.
     match outcome {
         Ok(Outcome::Failed { check, log, tail, volume_full }) if from.direct > 0 && !volume_full => Ok(Outcome::Failed {
@@ -789,17 +817,18 @@ fn build_output_note(restored: &cargo::Restored, settled: &cargo::Settled) -> St
     )
 }
 
-fn in_lane(job: &Job, lane: &Path, commit: Option<&str>, made: &wire::Materialized, before: SystemTime) -> Result<Outcome> {
+/// Where the commit of the base the gate lane was last made whole from is
+/// kept: the saved build output records file times against it.
+fn lane_base_file(repo: &Repo) -> PathBuf {
+    repo.state.join("slots").join("held").join("lane-base")
+}
+
+fn in_lane(job: &Job, lane: &Path, commit: Option<&str>, made: Option<&wire::Materialized>, before: SystemTime) -> Result<Outcome> {
     let (repo, head) = (job.repo, job.head);
-    wire::own_for(lane, head)?;
     let merged = match commit {
-        // The merge commit exists: bring the lane's files to it. The lane was
-        // made at `onto` a moment ago, so only what the merge changed is
-        // written. The checks then run on the very commit that will land.
-        Some(commit) => {
-            wire::move_to(repo, lane, commit).context("bringing the gate lane to the merged commit")?;
-            commit.to_string()
-        }
+        // The merge commit exists, and the lane was brought to it: the
+        // checks run on the very commit that will land.
+        Some(commit) => commit.to_string(),
         // An older Git: merge in the lane itself.
         None => {
             if git(lane, ["merge", "--no-ff", "--no-edit", "-m", &job.message, head]).is_err() {
@@ -822,21 +851,25 @@ fn in_lane(job: &Job, lane: &Path, commit: Option<&str>, made: &wire::Materializ
         return job.land(&merged, Vec::new(), cov, String::new());
     }
     let run = cov.run.clone();
-    // Checks often write beside their inputs: the folders the repository
-    // names are real in the lane as they are in a wire.
-    wire::own_listed(repo, lane);
     // The files Git ignores that every wire gets, the checks get too.
     for failed in crate::seed::fill(repo, lane).failed {
         eprintln!("crosstalk: not seeded into the gate lane: {failed}");
     }
     // The lane's files are all in place: now their times can be put right.
-    let build_output = match &made.cargo {
+    let build_output = match made.and_then(|m| m.cargo.as_ref()) {
         Some(restored) => {
             let settled = cargo::settle_times(repo, lane, restored, &merged, before);
             build_output_note(restored, &settled)
         }
+        None if made.is_none() && lane.join("target").is_dir() => {
+            "kept in the gate lane from the last plug; only files that differ from it were written".to_string()
+        }
         None => String::new(),
     };
+    let base_commit = made
+        .map(|m| m.base_commit.clone())
+        .or_else(|| fs::read_to_string(lane_base_file(repo)).ok().map(|s| s.trim().to_string()))
+        .unwrap_or_else(|| job.from.onto.clone());
 
     let logs = repo.state.join("logs");
     fs::create_dir_all(&logs)?;
@@ -915,7 +948,7 @@ fn in_lane(job: &Job, lane: &Path, commit: Option<&str>, made: &wire::Materializ
     // output. Saved before trunk moves, so the next wire made from the new
     // trunk finds it.
     if lane.join("target").is_dir()
-        && cargo::save(repo, lane, Some(cargo::LaneSource { commit: &merged, base: &made.base_commit })).is_ok()
+        && cargo::save(repo, lane, Some(cargo::LaneSource { commit: &merged, base: &base_commit })).is_ok()
     {
         // Every change to the lockfile leaves an output behind.
         for old in crate::gc::old_goldens(repo) {

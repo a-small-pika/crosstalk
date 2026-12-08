@@ -104,23 +104,63 @@ const QUICK_LIMIT: usize = 2000;
 /// Bring slot `index`'s folder to `commit`: only the paths that can differ
 /// when what it holds is on record, else the whole folder.
 fn bring(repo: &Repo, index: usize, at: &Path, commit: &str) -> Result<()> {
-    let record = held_file(repo, index);
-    let held: Option<Held> = fs::read(&record).ok().and_then(|b| serde_json::from_slice(&b).ok());
+    bring_at(repo, &held_file(repo, index), at, commit).map(|_| ())
+}
+
+/// As [`bring`], for the folder whose record is `record`. Returns what was
+/// made when the folder had to be made whole.
+fn bring_at(repo: &Repo, record: &Path, at: &Path, commit: &str) -> Result<Option<crate::wire::Materialized>> {
+    let held: Option<Held> = fs::read(record).ok().and_then(|b| serde_json::from_slice(&b).ok());
     // From here the record no longer says what the folder holds, until the
     // command has run and it is written again.
-    let _ = fs::remove_file(&record);
+    let _ = fs::remove_file(record);
     if let Some(held) = held {
         if head_of(at).as_deref() == Some(held.head.as_str()) {
-            let _t = crate::trace::span("warm build folder, changed paths only");
+            let _t = crate::trace::span("kept build folder, changed paths only");
             match quick(repo, at, &held, commit) {
-                Ok(()) => return Ok(()),
+                Ok(()) => return Ok(None),
                 Err(e) if crate::trace::on() => eprintln!("[trace] the whole folder instead: {e:#}"),
                 Err(_) => {}
             }
         }
     }
-    let _t = crate::trace::span("warm build folder, every file");
-    crate::trunkcheck::prepare(repo, at, commit)
+    let _t = crate::trace::span("kept build folder, every file");
+    crate::trunkcheck::prepare_made(repo, at, commit)
+}
+
+/// The record of what the gate lane holds; see [`Held`].
+fn lane_record(repo: &Repo) -> PathBuf {
+    repo.state.join("slots").join("held").join("lane.json")
+}
+
+/// Bring the gate lane to `commit`. It is kept from plug to plug like a
+/// build slot's folder, of real copies laid out as builds see them, so only
+/// what differs from the last plug is written and its build output stays
+/// valid. Returns what was made when it had to be made whole.
+pub fn bring_lane(repo: &Repo, at: &Path, commit: &str) -> Result<Option<crate::wire::Materialized>> {
+    bring_at(repo, &lane_record(repo), at, commit)
+}
+
+/// After a plug's checks: put on record what the gate lane holds, so that the
+/// next plug rewrites only what differs.
+pub fn lane_checked(at: &Path, repo: &Repo) {
+    let Some(commit) = head_of(at) else { return };
+    let Ok(listing) = git(at, ["status", "--porcelain", "-z", "--untracked-files=all"]) else { return };
+    let mut held = Held { head: commit.clone(), ..Held::default() };
+    for (state, rel) in entries(&listing) {
+        match state.starts_with("??") {
+            true => held.untracked.push(rel),
+            false => held.tracked.push(rel),
+        }
+    }
+    if head_of(at).as_deref() == Some(commit.as_str()) {
+        keep_record_at(&lane_record(repo), held);
+    }
+}
+
+/// Forget what the gate lane holds, as when it is removed.
+pub fn forget_lane(repo: &Repo) {
+    let _ = fs::remove_file(lane_record(repo));
 }
 
 /// Bring the folder from what `held` says it holds to `commit`, touching
@@ -262,7 +302,10 @@ fn after_command(at: &Path, commit: &str, since: SystemTime) -> (Vec<String>, Op
 /// Put on record what slot `index`'s folder holds; see [`Held`].
 fn keep_record(repo: &Repo, index: usize, held: Option<Held>) {
     let Some(held) = held else { return };
-    let record = held_file(repo, index);
+    keep_record_at(&held_file(repo, index), held);
+}
+
+fn keep_record_at(record: &Path, held: Held) {
     if let Some(dir) = record.parent() {
         let _ = fs::create_dir_all(dir);
     }

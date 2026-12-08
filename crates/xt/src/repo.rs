@@ -129,6 +129,9 @@ pub struct Config {
     /// for the owner to pass on. Off unless the owner turns it on.
     #[serde(default)]
     pub feedback: bool,
+    /// Run plug checks in the order given, not shortest first.
+    #[serde(default)]
+    pub checks_in_given_order: bool,
 }
 
 impl Config {
@@ -447,6 +450,7 @@ impl Repo {
             rust_cache_days: 0,
             warm_builds: None,
             feedback: false,
+            checks_in_given_order: false,
         }
     }
 

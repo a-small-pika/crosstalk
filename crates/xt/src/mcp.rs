@@ -90,7 +90,8 @@ fn base_tools() -> Value {
                 "dry_run": { "type": "boolean", "description": "Change nothing: say whether it merges, which checks would run, and which changed files no check covers" },
                 "checks": { "type": "array", "items": { "type": "string" }, "description": "Commands to run for this plug only, beside the repository's checks and the wire's own (wire_checks), such as a soak test only this work needs; recorded with the landing" },
                 "retries": { "type": "integer", "minimum": 0, "description": "Run a failed check up to this many times more, to tell a flaky check from a failing one. A check that failed once still fails the plug" },
-                "evidence": { "type": "array", "items": { "type": "string" }, "description": "Files to keep with the landing as evidence of what was verified outside the checks: a long run's log, timings, picture diffs (200 MB each at most)" }
+                "evidence": { "type": "array", "items": { "type": "string" }, "description": "Files to keep with the landing as evidence of what was verified outside the checks: a long run's log, timings, picture diffs (200 MB each at most). Evidence given earlier with evidence_add in the wire goes with the landing too" },
+                "evidence_note": { "type": "string", "description": "A few words of what was verified by hand and how, kept with the landing as a note" }
             })) }
         },
         {
@@ -210,11 +211,13 @@ fn base_tools() -> Value {
         },
         {
             "name": "evidence_add",
-            "description": "Keep files with a landing that has already happened, as evidence of what was verified outside its checks (plug's evidence does this while plugging). Status and the notes page point to them.",
-            "inputSchema": { "type": "object", "required": ["files"], "properties": {
+            "description": "Keep files, or a note, as evidence of what was verified outside the checks. For a wire (given, or the session's), they wait with it and go with its landing when it plugs, whoever plugs it; with `landing`, they go with a landing that has happened. Status and the notes page point to them.",
+            "inputSchema": { "type": "object", "properties": signed(json!({
                 "files": { "type": "array", "items": { "type": "string" }, "description": "Files, absolute or relative to the session folder, 200 MB each at most" },
-                "landing": { "type": "string", "description": "`last` (the default), a landed commit, or the wire that landed" }
-            } }
+                "note": { "type": "string", "description": "A few words of what was verified and how, kept as a note" },
+                "wire": wire.clone(),
+                "landing": { "type": "string", "description": "A landing that has happened: `last`, a landed commit, or the wire that landed. Default: the wire's coming landing; outside a wire, the last landing" }
+            })) }
         },
         {
             "name": "wire_describe",
@@ -427,6 +430,7 @@ fn call(name: &str, args: &Value, cwd: &Path) -> Result<String> {
                 checks: strings(&args["checks"]),
                 retries: args["retries"].as_u64().unwrap_or(0).min(10) as u32,
                 evidence: strings(&args["evidence"]).iter().map(|p| resolve(base, p)).collect(),
+                evidence_notes: args["evidence_note"].as_str().map(|n| vec![n.to_string()]).unwrap_or_default(),
             };
             let outcome = plug::plug(&repo, &root, &wire_name, &options)?;
             let text = plug::describe(&outcome);
@@ -650,15 +654,36 @@ fn call(name: &str, args: &Value, cwd: &Path) -> Result<String> {
             ))
         }
         "evidence_add" => {
-            let record = crate::evidence::landing(&repo, args["landing"].as_str())?;
             let files: Vec<PathBuf> = strings(&args["files"]).iter().map(|p| resolve(&cwd, p)).collect();
-            let kept = crate::evidence::add(&repo, &record.commit, &files)?;
-            Ok(format!(
-                "Kept with the landing of wire {} ({}): {}",
-                record.wire,
-                &record.commit[..record.commit.len().min(10)],
-                kept.iter().map(|k| k.display().to_string()).collect::<Vec<_>>().join(", ")
-            ))
+            let note = args["note"].as_str().filter(|n| !n.trim().is_empty());
+            if files.is_empty() && note.is_none() {
+                anyhow::bail!("give `files`, a `note`, or both");
+            }
+            crate::evidence::validate(&files)?;
+            let wire_here = match args["landing"].as_str() {
+                Some(_) => None,
+                None => target(&repo, &cwd, args).ok().map(|(_, name)| name),
+            };
+            let landed = match &wire_here {
+                Some(_) => None,
+                None => Some(crate::evidence::landing(&repo, args["landing"].as_str())?),
+            };
+            let (to, said) = match (&wire_here, &landed) {
+                (Some(name), _) => (crate::evidence::Target::Waiting(name), format!("Kept with wire {name}, to go with its landing when it plugs")),
+                (None, Some(r)) => (
+                    crate::evidence::Target::Landing(&r.commit),
+                    format!("Kept with the landing of wire {} ({})", r.wire, &r.commit[..r.commit.len().min(10)]),
+                ),
+                (None, None) => unreachable!("a landing is looked up when no wire is named"),
+            };
+            let mut kept = match &to {
+                crate::evidence::Target::Waiting(name) => crate::evidence::add_waiting(&repo, name, &files)?,
+                crate::evidence::Target::Landing(commit) => crate::evidence::add(&repo, commit, &files)?,
+            };
+            if let Some(text) = note {
+                kept.push(crate::evidence::add_note(&repo, to, text)?);
+            }
+            Ok(format!("{said}: {}", kept.iter().map(|k| k.display().to_string()).collect::<Vec<_>>().join(", ")))
         }
         "wire_describe" => {
             let text = args["description"].as_str().context("`description` is required")?;

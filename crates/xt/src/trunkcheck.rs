@@ -66,11 +66,30 @@ pub fn folder(repo: &Repo) -> PathBuf {
 
 /// Bring the trunk-check worktree to `commit`, making it the first time.
 pub fn prepare(repo: &Repo, at: &Path, commit: &str) -> Result<()> {
+    prepare_made(repo, at, commit).map(|_| ())
+}
+
+/// Whether a folder links to a base anywhere at its top, as a wire or a gate
+/// lane made before lanes were kept: such a folder is made again whole.
+pub fn links_at_top(repo: &Repo, at: &Path) -> bool {
+    let bases = crate::procs::fold(&repo.cfg.xt_dir.join("base"));
+    fs::read_dir(at).into_iter().flatten().flatten().any(|e| {
+        let path = e.path();
+        crate::links::is_link(&path)
+            && crate::links::target(&path).is_ok_and(|t| crate::procs::fold(&t).starts_with(&bases))
+    })
+}
+
+/// As [`prepare`], for a kept folder of real copies (the trunk-check folder,
+/// a build slot's, the gate lane). Returns what was made when the folder had
+/// to be made whole, with the build output it was given; `None` when an
+/// existing one was brought to `commit`.
+pub fn prepare_made(repo: &Repo, at: &Path, commit: &str) -> Result<Option<crate::wire::Materialized>> {
     let registered = crate::git::worktrees(&repo.main)
         .unwrap_or_default()
         .iter()
         .any(|w| crate::procs::fold(&w.path) == crate::procs::fold(at));
-    if registered && at.join(".git").is_file() {
+    if registered && at.join(".git").is_file() && !links_at_top(repo, at) {
         let none = repo.state.join("no-hooks");
         fs::create_dir_all(&none)?;
         let quiet = format!("core.hooksPath={}", none.to_string_lossy().replace('\\', "/"));
@@ -80,7 +99,7 @@ pub fn prepare(repo: &Repo, at: &Path, commit: &str) -> Result<()> {
             .context("bringing the trunk-check folder to trunk")?;
         git(at, ["clean", "-fdq"])?;
         seed(repo, at);
-        return Ok(());
+        return Ok(None);
     }
     // Also when the listing missed it: a registration whose folder has gone
     // (a rebuilt volume) is locked, and stops `worktree add` below. Removing
@@ -91,9 +110,10 @@ pub fn prepare(repo: &Repo, at: &Path, commit: &str) -> Result<()> {
         let _ = fs::remove_dir_all(at);
     }
     // Every folder a real copy: nothing links into a base that may go.
-    crate::wire::materialize(repo, at, commit, None, true, false, true).context("making the trunk-check folder")?;
+    let made = crate::wire::materialize(repo, at, commit, None, true, false, true)
+        .with_context(|| format!("making the folder {}", at.display()))?;
     seed(repo, at);
-    Ok(())
+    Ok(Some(made))
 }
 
 /// The files Git ignores that every wire gets, the trunk checks get too.

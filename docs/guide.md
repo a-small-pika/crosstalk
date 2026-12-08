@@ -255,7 +255,8 @@ everything itself. `xt init --link-auto` picks a kind per top-level folder:
 
 Files at the top level are always real, because tools rewrite lockfiles in place. To
 choose yourself: `--link <folder>` (repeatable), `--link-all`, `--hardlink`,
-`--real <folder>` (repeatable).
+`--real <folder>` (repeatable). `xt wire new` names the linked folders and the
+folders whose files are hard links, and says that both are read-only until owned.
 
 ### Shared disk space
 
@@ -266,9 +267,12 @@ copied, because sharing them costs more than it saves.
 ### Making files editable: `xt own`
 
 `xt own <path>` turns a protected path into a private, writable one. `--deep` does a
-whole folder. `xt own --for <ref>` prepares everything a merge or checkout of `<ref>`
-would write. A refused edit, "Permission denied" or "Access is denied" inside a wire
-means `xt own` is needed.
+whole folder. `xt own --for <ref>` prepares everything a merge, cherry-pick, rebase or
+checkout of `<ref>` would write. A refused edit, "Permission denied" or "Access is
+denied" inside a wire means `xt own` is needed. In Claude Code, the hook does this
+before a `git cherry-pick`, `merge`, `rebase`, `revert`, `checkout`, `switch`, `reset`
+or `restore` runs in a wire with linked folders; when Git still stops half way on a
+file it cannot unlink, the hook says how to abort and what to own.
 
 Claude Code's Edit and Write tools do this by themselves. A program does not: a test
 that writes its output beside its input in a linked folder is refused, and its error
@@ -292,8 +296,11 @@ Git ignores inside them.
 
 ### The plug queue
 
-`xt plug` merges the wire onto trunk in a scratch worktree, runs every check there,
-and moves trunk only if all pass. One plug runs at a time; others wait, and are told
+`xt plug` merges the wire onto trunk in a scratch worktree, the gate lane, runs every
+check there, and moves trunk only if all pass. The gate lane holds real copies of
+every file, like a build slot's folder, so a check that passes under `xt build`
+sees the same files in the plug; a program that refuses files reached through a link
+finds none there. One plug runs at a time; others wait, and are told
 which wire is plugging and which check it is on. `xt status` shows a running plug
 too. Each check has a time limit. A plug that passes its checks also saves its build
 output for new wires.
@@ -355,7 +362,17 @@ on trunk. The landing names the checks it left out, and says so plainly when no
 check covered the change. When some checks are limited to paths, it also names the
 changed files that none of them covered: only the checks that run on every change
 (often a format or type check) looked at those. `--check` and `--check-when` together
-make up the list: giving either replaces it, so repeat the checks you want to keep.
+make up the list: giving either replaces it. To change one check and keep the rest,
+use `--add-check "<command>"`, `--add-check-when "<paths>" "<command>"` and
+`--remove-check <number or command>`. `xt init --show` lists the checks, numbered, with
+the other lists (owned, seeded and kept paths, trunk checks), and prints the whole
+setup as one `xt init` command to copy and edit; it changes nothing.
+
+Plugs run the checks shortest first, by how long each took in its recent passing runs
+(the median of up to nine), and ones with no passing run yet first of all, so a quick
+check that fails does so before a long build has run. `xt plug --dry-run` lists them
+in that order. `xt init --check-order given` runs them in the order given instead, and
+`--check-order fastest` goes back.
 
 A change can need a check the repository does not run, such as a soak test or a
 benchmark. Add it for one plug, or for every plug of the wire:
@@ -393,10 +410,20 @@ wire's own changes; when other wires have failed it since it last passed, it is 
 failing on trunk too. `xt doctor` lists each check that has failed.
 
 What was verified outside the checks (a long run's log, timings before and after,
-picture diffs) can be kept with the landing as evidence:
+picture diffs, or a few words on what was tried by hand) can be kept with the landing
+as evidence. In a wire, `xt evidence add` keeps it with the wire, and it goes with the
+wire's landing when it plugs, whoever plugs it, so a wire that waits for review can
+carry it:
 
 ```powershell
-xt plug --evidence soak.log --evidence timings.csv
+xt evidence add soak.log --note "played the first level, no stalls"
+```
+
+At the plug, `--evidence <file>` and `--evidence-note "<text>"` do the same, and after
+a landing `--landing` names it:
+
+```powershell
+xt plug --evidence timings.csv --evidence-note "checked the menus by hand"
 ```
 
 ```powershell
@@ -404,8 +431,11 @@ xt evidence add review.png --landing <wire or commit>
 ```
 
 The files are copied into Crosstalk's state, one folder per landed commit, so they
-outlive the wire (200 MB each at most). `xt status`, `xt evidence list [--all]` and
-the notes page point to them.
+outlive the wire (200 MB each at most); a note is kept as a file of its own. In the
+main folder, `xt evidence add` with no `--landing` adds to the last landing. `xt status`,
+`xt evidence list [--all]` and the notes page point to them; in a wire, `xt evidence
+list` shows what waits for its landing. Dropping a wire that never landed drops what
+waited with it.
 
 Each plug that reaches its checks is put on record: the commit that was checked,
 each check with its time, whether it passed and where its log is, the checks left
@@ -1096,9 +1126,9 @@ back into a report). `xt doctor` says whether feedback is on and how many entrie
 | WorktreeRemove | Removes it, unless it still holds work |
 | SessionStart | Tells the agent where it is, the main rules, and which notes and open tasks exist; asks for the wire's description when it has none, and for the model when it is not known; where feedback is on, says how to write it; gives the session's shell `XT_SESSION` and `XT_TRANSCRIPT`, rewriting its own block of Claude Code's environment file each time, so a session resumed many times does not pile up copies |
 | PreToolUse, for Edit and Write | Makes a protected file editable before the tool touches it. In a session that works in a wire, refuses an edit aimed at the main folder, and names the same file in the wire |
-| PreToolUse, for Bash and PowerShell | Refuses, saying what to do instead: `git stash` (use `xt checkpoint`); deleting a wire's folder by hand (use `xt wire drop`); the owner's set-up and housekeeping commands; stopping a process of another agent session that is still running; `xt wire new` without a description, and `xt plug` from a wire that has none; a command that points Cargo's build folder outside the wire |
+| PreToolUse, for Bash and PowerShell | Refuses, saying what to do instead: `git stash` (use `xt checkpoint`); deleting a wire's folder by hand (use `xt wire drop`); the owner's set-up and housekeeping commands; stopping a process of another agent session that is still running; `xt wire new` without a description, and `xt plug` from a wire that has none; a command that points Cargo's build folder outside the wire. Before a `git cherry-pick`, `merge`, `rebase`, `revert`, `checkout`, `switch`, `reset` or `restore` in a wire with linked folders, makes the files it will write the wire's own |
 | PostToolUse, for Edit and Write | Checkpoints the wire in the background |
-| PostToolUse and PostToolUseFailure, for Bash and PowerShell | When a command failed and was refused a write, says whether a read-only link caused it and which `xt own` fixes it; after a command that did not fail, only for an output line that reports a refusal and names a path that is read-only here. When a command failed saying that a path is outside its folder or behind a link, and names a path behind a read-only link, names the `xt own --deep` that makes the folder real. When `xt build` failed inside a command that did not (a pipe, `;` or `\|\| true` after it), says that the build failed and with which exit code. Once per session, after Cargo built or tested outside `xt build`, says to use it |
+| PostToolUse and PostToolUseFailure, for Bash and PowerShell | When a command failed and was refused a write, says whether a read-only link caused it and which `xt own` fixes it (for a Git command that stopped half way, also how to abort it and `xt own --for <commit>`); after a command that did not fail, only for an output line that reports a refusal and names a path that is read-only here. When a command failed saying that a path is outside its folder or behind a link, and names a path behind a read-only link, names the `xt own --deep` that makes the folder real. When `xt build` failed inside a command that did not (a pipe, `;` or `\|\| true` after it), says that the build failed and with which exit code. Once per session, after Cargo built or tested outside `xt build`, says to use it |
 
 The owner's commands (`xt init`, `xt agents install`, `xt volume` other than `status`,
 `xt gc`, `xt golden`, `xt unlock`, `xt check`, `xt wire migrate`, `xt build --trim`,
@@ -1127,7 +1157,7 @@ say which folder it starts servers in.
 | `wire_seed` | `xt wire seed` | `wire` |
 | `feedback` | `xt feedback add`, offered only where feedback is on | `text`, `kind`, `about`, `same_as`, `wire` |
 | `feedback_list` | `xt feedback list` and `guide`, offered only where feedback is on | `guide`, `all`, `id` |
-| `plug` | `xt plug` | `wire`, `keep_wire`, `checks`, `retries`, `evidence`, `dry_run` |
+| `plug` | `xt plug` | `wire`, `keep_wire`, `checks`, `retries`, `evidence`, `evidence_note`, `dry_run` |
 | `sync` | `xt sync` | `from`, `wire` |
 | `own` | `xt own` | `paths`, `deep`, `for`, `wire` |
 | `checkpoint` | `xt checkpoint` | `restore`, `wire` |
@@ -1140,7 +1170,7 @@ say which folder it starts servers in.
 | `wire_drop` | `xt wire drop` | `name`, `dry_run`, `force`, `stop_orphans`, `keep`, `allow_large_keep`, `scratch`, `group` |
 | `wire_checks` | `xt wire checks` | `add`, `remove`, `wire` |
 | `scratch_add` | `xt scratch add` | `path`, `wire` |
-| `evidence_add` | `xt evidence add` | `files`, `landing` |
+| `evidence_add` | `xt evidence add` | `files`, `note`, `wire`, `landing` |
 
 A tool that acts on one wire uses the wire the server was started in. `wire` names
 another, so the tools also work when the session started in the main folder. The
@@ -1238,9 +1268,13 @@ xt init --cache-dir X:\cache
   commit, so the checks run on the very commit that lands.
 - **Warm checks.** The gate lane always sits at the same path, so build output saved
   from one passing plug is fully valid for the next: Cargo rebuilds only what changed.
-  The lane is made anew for each plug, so its file and folder times are put right
-  first: files the saved output was built from get back the time they had then,
-  changed ones get the time of now, every folder the lane made gets a time older
+  The lane is kept from plug to plug, with a record of the commit it holds, so a plug
+  rewrites only the files that differ from the last one, as a build slot does. Files
+  Git ignores that a check left there stay, as in a slot. Where the lane is made
+  anew (the first plug, a lane an older xt made with links, or when its record does
+  not match), its file and folder times are put right first: files the saved output
+  was built from get back the time they had then, changed ones get the time of now,
+  every folder the lane made gets a time older
   than any build, and a folder that gained or lost a file gets the time of now. A
   build script that watches a folder (`rerun-if-changed=<folder>`) then runs again
   only when something in it changed: a plug that changes no Rust no longer rebuilds
@@ -1288,7 +1322,7 @@ and letter works with the existing settings; bases are rebuilt when next needed.
 
 | Command | What it does |
 |---|---|
-| `xt init [options]` | Sets up a repository, or changes its settings. `--check`, `--check-when`, `--own`, `--keep`, `--keep-limit-gb`, `--seed`, `--cache-dir <folder or none>`, `--feedback on\|off` |
+| `xt init [options]` | Sets up a repository, or changes its settings. `--check`, `--check-when`, `--add-check`, `--add-check-when`, `--remove-check <n or command>`, `--check-order fastest\|given`, `--own`, `--add-own`, `--remove-own`, `--keep`, `--keep-limit-gb`, `--seed`, `--cache-dir <folder or none>`, `--feedback on\|off`; `--show` prints the setup as one command |
 | `xt agents install` / `print` / `instructions` / `guide` | Connects agents, shows the hook settings, prints the `AGENTS.md` section, or prints the details for agents. `--mcp`, `--antigravity`, `--instructions`, `--shared` |
 | `xt wire new <name>` | Creates a wire. `--description "<8 to 32 words>"`, `--from <wire, branch or commit>`, `--verify`, `--full`, `--no-build-output` |
 | `xt wire describe "<words>"` | Says what a wire is for. `--wire <name>` |
@@ -1300,8 +1334,8 @@ and letter works with the existing settings; bases are rebuilt when next needed.
 | `xt wire trim [<name>...]` | Removes build output that is cheap to make again |
 | `xt wire migrate <name>` | Moves an adopted worktree onto the wires' volume. `--keep <pattern>`, `--dry-run` |
 | `xt wire ready ["<what it waits for>"]` | Marks a wire as finished and waiting for a review or go-ahead; `xt status` shows it. `--clear`, `--wire <name>` |
-| `xt plug` | Merges the wire onto trunk, runs the checks, lands it if they pass, then removes the wire. `--keep-wire`, `--check <command>`, `--retries <n>`, `--evidence <file>`; `--dry-run` says what would run and which changed files no check covers |
-| `xt evidence add <file>...` / `list` | Keeps files with a landing as evidence, or lists them. `--landing <last, commit or wire>`, `--all` |
+| `xt plug` | Merges the wire onto trunk, runs the checks, lands it if they pass, then removes the wire. `--keep-wire`, `--check <command>`, `--retries <n>`, `--evidence <file>`, `--evidence-note "<text>"`; `--dry-run` says what would run and which changed files no check covers |
+| `xt evidence add <file>...` / `list` | Keeps files, or a note (`--note "<text>"`), with a landing as evidence, or lists them. In a wire they wait with it and go with its landing. `--landing <last, commit or wire>`, `--all` |
 | `xt check` | Runs the trunk checks against trunk. `--if-due` |
 | `xt cache` | What the shared Rust compile cache holds, and how often it saved a compile. `--trim` removes what no wire can use (and the least recently used when the volume is short); `--clear` |
 | `xt whoami` | Shows, or with `--model`, `--session`, `--transcript` keeps, who is recorded as writing |

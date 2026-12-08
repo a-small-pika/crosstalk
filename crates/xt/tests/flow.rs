@@ -1717,19 +1717,25 @@ fn paths_the_repository_owns_are_writable_in_every_wire_and_in_the_gate_lane() {
     assert!(!out_in(&lab.base_tree()).exists(), "nothing reached the base");
     assert_eq!(lab.git(&after, &["status", "--porcelain"]), "", "and the wire is still clean");
 
-    // A check that writes there passes in the gate lane.
-    let write = if cfg!(windows) { "mkdir docs\\guide\\out" } else { "mkdir docs/guide/out" };
+    // The gate lane holds real copies, as a build slot does: a check that
+    // writes inside the linked folder passes there, owned paths or not.
+    lab.ok(&lab.repo, &["init", "--own", "none"]);
+    let write = if cfg!(windows) { "mkdir docs\\guide\\out\\x" } else { "mkdir docs/guide/out docs/guide/out/x" };
     lab.ok(&lab.repo, &["init", "--check", write]);
     append(&after.join("src").join("lib.txt"), "two\n").unwrap();
     lab.commit_all(&after, "add two");
     let out = lab.ok(&after, &["plug", "--keep-wire"]);
     assert!(out.contains("Landed"), "{out}");
+    let lane = lab.root.join("repo.xt").join("gate").join("lane");
+    assert!(lane.join("docs").join("guide").join("out").join("x").is_dir(), "the lane is kept");
+    assert!(!out_in(&lab.base_tree()).exists(), "nothing reached the base");
 
-    // Without the list, the same check is refused there.
-    lab.ok(&lab.repo, &["init", "--own", "none"]);
+    // The next plug finds what the last one's checks left that Git ignores,
+    // as a build in a slot does.
     append(&after.join("src").join("lib.txt"), "three\n").unwrap();
     lab.commit_all(&after, "add three");
-    assert_eq!(lab.xt(&after, &["plug", "--keep-wire"]).status.code(), Some(3));
+    assert_eq!(lab.xt(&after, &["plug", "--keep-wire"]).status.code(), Some(3), "mkdir of a folder that is there fails");
+    assert_eq!(fs::read_to_string(lane.join("src").join("lib.txt")).unwrap().replace("\r\n", "\n"), "one\ntwo\nthree\n");
 }
 
 /// The times recorded with the gate lane's saved build output, by file.
@@ -1785,25 +1791,24 @@ fn the_gate_lane_rebuilds_only_what_changed_since_its_build_output_was_saved() {
     assert!(!lab.repo.join(".claude").join("worktrees").join("light").join("target").exists(), "no build output");
     assert!(lab.wire("full-output").join("target").exists(), "saved build output is restored by default");
 
-    // 2. Trunk still differs from the base in the same two files, so the
-    //    next lane writes them again. Their content is what the output was
-    //    built from, so they get their old times back and nothing that
-    //    depends on them is rebuilt.
+    // 2. The lane is kept: the next plug writes only what differs from the
+    //    last, so the files it does not touch keep the times the output was
+    //    built with, and nothing that depends on them is rebuilt.
     append(&two.join("src").join("other.txt"), "more\n").unwrap();
     lab.commit_all(&two, "two");
     let landed = plug(&two);
     let note = landed["build_output"].as_str().unwrap();
-    assert!(note.contains("2 unchanged file(s) kept their build time, 0 changed file(s) were marked new"), "{note}");
-    // The lane made its folders anew; they are given an old time, so a build
-    // script that watches a folder does not run again. Only `src`, where a
-    // file was added, counts as changed.
-    assert!(!note.contains(" 0 folder(s) the lane made"), "{note}");
-    assert!(note.contains("1 that gained or lost a file"), "{note}");
+    assert!(note.contains("kept in the gate lane from the last plug"), "{note}");
     let second = saved_file_times(&lab);
     for file in ["lib/a.txt", "src/lib.txt"] {
         assert_eq!(second[file], first[file], "{file} has the time it had when the output was built");
     }
     assert!(second["src/other.txt"] > first["src/lib.txt"], "what the plug changed is new");
+
+    // The lane goes, as with a volume made again: the next plug makes it
+    // whole from the saved output, and puts its files' times right.
+    let lane = lab.root.join("repo.xt").join("gate").join("lane");
+    fs::remove_dir_all(&lane).unwrap();
 
     // 3. A file goes back to what the base has, in a plug no check covers:
     //    nothing is built or saved.
@@ -3676,4 +3681,84 @@ fn a_registration_left_by_a_gone_folder_does_not_stop_a_new_wire() {
     let wire = lab.wire("again");
     assert_eq!(lab.git(&wire, &["branch", "--show-current"]), "wire/again");
     assert_eq!(lab.git(&wire, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn evidence_given_in_a_wire_goes_with_its_landing() {
+    let lab = Lab::new("evidence-waits");
+    lab.ok(&lab.repo, &["init"]);
+    let wire = lab.wire("ew");
+    append(&wire.join("src").join("lib.txt"), "two\n").unwrap();
+    lab.commit_all(&wire, "two");
+
+    // Kept in the wire before it plugs: a file and a note.
+    let log = lab.root.join("bench.log");
+    fs::write(&log, "frame time 8 ms, was 11 ms\n").unwrap();
+    let added = lab.ok(&wire, &["evidence", "add", log.to_str().unwrap(), "--note", "played the level by hand"]);
+    assert!(added.contains("Kept with wire ew") && added.contains("bench.log"), "{added}");
+    let waiting = lab.ok(&wire, &["evidence", "list"]);
+    assert!(waiting.contains("waiting to go with its landing") && waiting.contains("bench.log"), "{waiting}");
+    assert!(!lab.xt(&wire, &["evidence", "add"]).status.success(), "files or a note are needed");
+
+    // The plug takes it along, with a note of its own.
+    let out = lab.ok(&wire, &["plug", "--evidence-note", "no new warnings"]);
+    assert!(out.contains("Kept with the landing as evidence") && out.contains("bench.log"), "{out}");
+    let listed = lab.ok(&lab.repo, &["evidence", "list"]);
+    assert!(listed.contains("Wire ew") && listed.contains("bench.log"), "{listed}");
+    let notes: Vec<String> = listed
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.ends_with(".md"))
+        .map(|l| fs::read_to_string(l).unwrap())
+        .collect();
+    let notes = notes.join("\n");
+    assert!(notes.contains("played the level by hand") && notes.contains("no new warnings"), "{notes}");
+}
+
+#[test]
+fn init_changes_one_check_or_owned_path_and_shows_the_whole_setup() {
+    let lab = Lab::new("init-edit");
+    assert!(!lab.xt(&lab.repo, &["init", "--show"]).status.success(), "nothing to show before init");
+    lab.ok(&lab.repo, &["init", "--check", "git --version", "--check-when", "src/**", "git status --short"]);
+    lab.ok(&lab.repo, &["init", "--add-check", "git rev-parse HEAD", "--add-own", "docs/guide"]);
+    let shown = lab.ok(&lab.repo, &["init", "--show"]);
+    assert!(shown.contains("1. ") && shown.contains("3. ") && shown.contains("git rev-parse HEAD"), "{shown}");
+    assert!(shown.contains("Owned paths: docs/guide"), "{shown}");
+    assert!(shown.contains("--check-when 'src/**' 'git status --short'"), "{shown}");
+
+    // By number or by command; one that is not there is refused.
+    lab.ok(&lab.repo, &["init", "--remove-check", "1", "--remove-check", "git rev-parse HEAD", "--remove-own", "docs/guide"]);
+    let shown = lab.ok(&lab.repo, &["init", "--show"]);
+    assert!(!shown.contains("git --version") && !shown.contains("rev-parse") && !shown.contains("Owned paths"), "{shown}");
+    assert!(shown.contains("1. ") && shown.contains("git status --short"), "{shown}");
+    assert!(!lab.xt(&lab.repo, &["init", "--remove-check", "7"]).status.success());
+    assert!(!lab.xt(&lab.repo, &["init", "--remove-own", "nowhere"]).status.success());
+    assert!(!lab.xt(&lab.repo, &["init", "--show", "--check", "true"]).status.success(), "--show is given alone");
+
+    lab.ok(&lab.repo, &["init", "--check-order", "given"]);
+    assert!(lab.ok(&lab.repo, &["init", "--show"]).contains("--check-order given"));
+}
+
+#[test]
+fn plugs_run_the_quickest_checks_first_once_they_know_how_long_each_takes() {
+    let lab = Lab::new("check-order");
+    let slow = if cfg!(windows) { "ping -n 3 127.0.0.1" } else { "sleep 2" };
+    lab.ok(&lab.repo, &["init", "--check", slow, "--check", "git --version"]);
+    let wire = lab.wire("first");
+    append(&wire.join("src").join("lib.txt"), "two\n").unwrap();
+    lab.commit_all(&wire, "two");
+    lab.ok(&wire, &["plug"]);
+
+    let wire = lab.wire("second");
+    append(&wire.join("src").join("lib.txt"), "three\n").unwrap();
+    lab.commit_all(&wire, "three");
+    let preview = lab.ok(&wire, &["plug", "--dry-run"]);
+    let (quick, long) = (preview.find("git --version").unwrap(), preview.find(slow).unwrap());
+    assert!(quick < long, "{preview}");
+
+    // In the order given, when asked.
+    lab.ok(&lab.repo, &["init", "--check-order", "given"]);
+    let preview = lab.ok(&wire, &["plug", "--dry-run"]);
+    let (quick, long) = (preview.find("git --version").unwrap(), preview.find(slow).unwrap());
+    assert!(long < quick, "{preview}");
 }

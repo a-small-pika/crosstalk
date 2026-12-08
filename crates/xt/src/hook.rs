@@ -215,6 +215,74 @@ fn uses_git_stash(command: &str) -> bool {
     })
 }
 
+/// Git commands that write the files of another commit into the worktree.
+const GIT_WRITES: [&str; 8] = ["cherry-pick", "merge", "rebase", "revert", "checkout", "switch", "reset", "restore"];
+
+/// What each Git command in `command` will write, as `git diff` arguments:
+/// a pick or merge brings what the other side changed, a revert what the
+/// commit changed, the rest move to another commit's files.
+pub fn git_writes_in(command: &str) -> Vec<Vec<String>> {
+    let mut out = Vec::new();
+    for words in simple_commands(command) {
+        let Some(rest) = after_program(&words, "git") else { continue };
+        // `git -C <folder>` works in another folder: left alone.
+        if words.iter().any(|w| w == "-C") {
+            continue;
+        }
+        let Some(sub) = rest.first() else { continue };
+        let options = || rest[1..].iter().take_while(|w| *w != "--");
+        let revs: Vec<&str> = options().map(String::as_str).filter(|w| !w.starts_with('-')).collect();
+        match sub.as_str() {
+            "cherry-pick" | "merge" => {
+                for rev in revs {
+                    let tip = rev.rsplit("..").next().unwrap_or(rev);
+                    out.push(vec![format!("HEAD...{tip}")]);
+                }
+            }
+            "revert" => out.extend(revs.iter().map(|rev| vec![format!("{rev}^!")])),
+            "rebase" | "checkout" | "switch" | "reset" => {
+                out.extend(revs.first().map(|rev| vec!["HEAD".to_string(), rev.to_string()]));
+            }
+            "restore" => {
+                let mut source = None;
+                let mut it = options();
+                while let Some(w) = it.next() {
+                    if let Some(v) = w.strip_prefix("--source=") {
+                        source = Some(v.to_string());
+                    } else if w == "--source" || w == "-s" {
+                        source = it.next().cloned();
+                    }
+                }
+                out.extend(source.map(|rev| vec!["HEAD".to_string(), rev]));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Before a Git command that writes another commit's files into a wire
+/// (a pick, merge, rebase, revert, checkout, switch, reset or restore), make
+/// those files the wire's own. Git cannot replace a file in a folder linked
+/// to the base, and stops part way when it meets one: some files written,
+/// others not, and the operation sometimes not recorded to abort.
+fn own_before_git(repo: &Repo, command: &str, cwd: &Path) {
+    let Some((root, _)) = wire::locate(repo, cwd) else { return };
+    if repo.records().into_iter().find(|r| r.path == root).is_none_or(|r| r.linked.is_empty()) {
+        return;
+    }
+    let mut folders = 0;
+    for spec in git_writes_in(command) {
+        // A word Git does not take as a commit is left alone.
+        if let Ok(owned) = wire::own_diff(&root, &spec) {
+            folders += owned.folders.len();
+        }
+    }
+    if folders > 0 {
+        eprintln!("crosstalk: made {folders} linked folder(s) editable for the files Git is about to write");
+    }
+}
+
 /// The housekeeping command the line runs that belongs to the repository's
 /// owner, such as `xt gc`, as it would be named to the agent.
 fn owner_command_in(command: &str) -> Option<String> {
@@ -224,8 +292,9 @@ fn owner_command_in(command: &str) -> Option<String> {
         let second = rest.get(1).map(String::as_str).unwrap_or("");
         // Its own options only: not those of the command after `--`.
         let has = |flag: &str| rest.iter().take_while(|w| *w != "--").any(|w| w == flag);
-        // Reading about an owner's command changes nothing.
-        if has("--help") || has("-h") || sub == "help" {
+        // Reading about an owner's command changes nothing, and neither does
+        // reading the setup (`xt init --show`, which takes no other option).
+        if has("--help") || has("-h") || sub == "help" || (sub == "init" && has("--show")) {
             return None;
         }
         let owners = match sub {
@@ -404,7 +473,8 @@ fn guard_shell(input: &serde_json::Value) -> Result<()> {
         && (["taskkill", "stop-process", "spps", "pkill", "killall"].iter().any(|w| lower.contains(w))
             || (powershell && lower.contains("kill")));
     let wire_rules = !by_owner && command.contains("xt") && (command.contains("plug") || command.contains("new"));
-    if !stash && owner.is_none() && !removal && !target && !stops && !wire_rules {
+    let git_writes = command.contains("git") && GIT_WRITES.iter().any(|w| command.contains(w));
+    if !stash && owner.is_none() && !removal && !target && !stops && !wire_rules && !git_writes {
         return Ok(());
     }
     let cwd = input_cwd(input);
@@ -459,6 +529,9 @@ fn guard_shell(input: &serde_json::Value) -> Result<()> {
             ));
             return Ok(());
         }
+    }
+    if git_writes {
+        own_before_git(&repo, command, &cwd);
     }
     if !target {
         return Ok(());
@@ -565,7 +638,17 @@ fn explain_refusal(input: &serde_json::Value) -> Option<String> {
     strings(&input["tool_response"], &mut said);
     strings(&input["error"], &mut said);
     let lower = said.to_lowercase();
-    let refused = ["access is denied", "permission denied", "os error 5)", "eacces", "eperm", "read-only file system"];
+    // Git says `unable to unlink old '<path>': Invalid argument` when it
+    // cannot replace a file in a folder linked to the base.
+    let refused = [
+        "access is denied",
+        "permission denied",
+        "os error 5)",
+        "eacces",
+        "eperm",
+        "read-only file system",
+        "unable to unlink old",
+    ];
     let failed = command_failed(input);
     // A program that follows a link and then finds the file outside its own
     // folder refuses to read it, in words of its own. Only a guess, so only
@@ -666,6 +749,16 @@ fn explain_refusal(input: &serde_json::Value) -> Option<String> {
             )
         });
     }
+    // Git stopped part way through writing another commit's files.
+    let git_part_way = failed && !git_writes_in(command).is_empty();
+    let git_note = match git_part_way {
+        true => " Git may have stopped part way: `git status` shows what it wrote. `git cherry-pick --abort`, \
+                 `git merge --abort`, `git rebase --abort` or `git revert --abort` undo it when Git recorded the \
+                 operation; otherwise put back what it wrote (`git checkout -- <files>`, and remove the new files it \
+                 added). Then run `xt own --for <commit>`, which makes everything a pick, merge or checkout of that \
+                 commit would write editable, and run the Git command again.",
+        false => "",
+    };
     let note = match (fixes.is_empty(), linked.is_empty()) {
         (true, _) if !failed => return None,
         (false, _) => format!(
@@ -682,7 +775,7 @@ fn explain_refusal(input: &serde_json::Value) -> Option<String> {
             .to_string(),
         (true, true) => return None,
     };
-    Some(note)
+    Some(format!("{note}{git_note}"))
 }
 
 /// After a command that ran `xt build` and did not fail as a whole: when the
@@ -820,7 +913,8 @@ pub fn context_for(cwd: &Path, model_known: bool) -> Option<String> {
              long-running command from its folder. Commit here; when done, `xt plug` merges onto trunk, runs the \
              checks and lands only if they pass (after a conflict: `xt sync`, resolve, commit, plug again; a full \
              volume is not a failed check). A landing proves only what its checks test: add one with \
-             `--check \"<command>\"`, attach what you verified by hand with `--evidence <file>`. Once landed, the \
+             `--check \"<command>\"`; keep what you verified by hand with `xt evidence add <file>` or \
+             `--note \"<text>\"`, which goes with this wire's landing. Once landed, the \
              wire is removed: start the next piece in a new one. Heavy builds and tests: `xt build -- <command>`, \
              with nothing piped after it (its last line says how it ended). \
              Uncommitted work: `xt checkpoint`, not `git stash`. If the shell refuses an `xt` command, the \
@@ -1181,14 +1275,16 @@ its own branch that shares disk space with the others. Work reaches trunk only t
 - Land with `xt plug`: it merges onto trunk, runs the checks and lands only if they pass.
   A landing proves only what its checks test: `xt plug --dry-run` names the checks and
   the changed files none covers; test what you changed, add checks with `--check`, and
-  attach what you verified by hand with `--evidence`. After a conflict: `xt sync`,
-  resolve, commit, plug again.
+  keep what you verified by hand: `xt evidence add <file>` or `--note "<text>"` in the
+  wire goes with its landing, whoever plugs it. After a conflict: `xt sync`, resolve,
+  commit, plug again.
 - Share the machine: heavy builds and test suites as `xt build -- <command>` (quick
   commands directly), with nothing piped after it: its last line says how it ended.
   Timings as `xt build --exclusive -- <command>`; things only one agent may use at a
   time as `xt lock <name> -- <command>`.
 - If a write is refused inside a wire, or a program refuses a file it reaches through a
-  link, run `xt own <path>` (`--deep` for a folder).
+  link, run `xt own <path>` (`--deep` for a folder). Before a `git cherry-pick`, `merge`,
+  `rebase` or `checkout` of another commit, run `xt own --for <commit>`.
 - Files Git ignores that builds need (licensed assets, generated bundles) reach wires
   only through the owner's seed list, which `xt status` names; `xt wire seed` brings it
   into a wire that lacks it. If one is missing, ask the owner to add it rather than
@@ -1299,9 +1395,12 @@ that shares disk space with the others. Finished work reaches trunk only through
   the landing. `xt plug --retries 1` runs a failed check once more to tell a flaky
   check from a failing one; a flaky check still fails the plug, and the result says
   how often that check has failed before, and in which wires.
-- Keep what you verified outside the checks with the landing: `xt plug --evidence
-  <file>` (repeatable: a long run's log, timings, picture diffs), or after it
-  `xt evidence add <file>`. `xt status` and the notes page point to it.
+- Keep what you verified outside the checks with the landing. In the wire,
+  `xt evidence add <file>` (a long run's log, timings, picture diffs) or
+  `xt evidence add --note "<text>"` keeps it with the wire, and it goes with the
+  landing whoever plugs it. `xt plug --evidence <file>` and `--evidence-note "<text>"`
+  attach it at the plug; `xt evidence add --landing <commit>` adds to a landing after
+  it. `xt status` and the notes page point to it.
 - A wire is for one piece of work. After a landing it is removed, or, while your session
   or another process is still in it, removed as soon as nothing uses it (unless it gets
   new commits or edits first). Start the next piece of work in a new wire. To carry on
@@ -1381,8 +1480,9 @@ that shares disk space with the others. Finished work reaches trunk only through
   folder). That is a refused read, not a broken checkout: `xt own --deep <folder>`
   makes the folder real. Do not run a command that writes (`git lfs checkout`, a
   generator) against a linked folder to get around it.
-- Before a `git merge` or `git checkout` of another commit by hand, run
-  `xt own --for <ref>`. `xt sync` and `xt plug` do this themselves.
+- Before a `git cherry-pick`, `merge`, `rebase` or `checkout` of another commit by
+  hand, run `xt own --for <ref>`. `xt sync` and `xt plug` do this themselves, and in
+  Claude Code the hook does it before such a command runs.
 - File-search tools may not look inside linked folders. Use `xt search`, or
   `git ls-files <folder>` and `git grep <pattern> -- <folder>`.
 
@@ -1509,6 +1609,34 @@ mod tests {
     }
 
     #[test]
+    fn the_session_env_file_holds_xts_lines_once() {
+        let lines = "export CARGO_HOME='X:/c'\nunset CARGO_TARGET_DIR\nexport XT_SESSION='s1'\n";
+        // An older version appended the same lines at every session start.
+        let old = format!("export OTHER=1\n{lines}{lines}export XT_SESSION='s0'\n");
+        let once = env_file_with(&old, lines);
+        assert_eq!(once, format!("export OTHER=1\n{ENV_BEGIN}\n{lines}{ENV_END}\n"));
+        // Run again (a resume, a compaction): nothing grows.
+        assert_eq!(env_file_with(&once, lines), once);
+        let later = env_file_with(&once, "export XT_SESSION='s2'\n");
+        assert_eq!(later, format!("export OTHER=1\n{ENV_BEGIN}\nexport XT_SESSION='s2'\n{ENV_END}\n"));
+    }
+
+    #[test]
+    fn git_commands_that_write_another_commits_files_are_found() {
+        let s = |v: &[&str]| v.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        assert_eq!(git_writes_in("git cherry-pick abc123"), vec![s(&["HEAD...abc123"])]);
+        assert_eq!(git_writes_in("cd w && git cherry-pick -x a..b"), vec![s(&["HEAD...b"])]);
+        assert_eq!(git_writes_in("git merge --no-ff wire/x"), vec![s(&["HEAD...wire/x"])]);
+        assert_eq!(git_writes_in("git revert abc"), vec![s(&["abc^!"])]);
+        assert_eq!(git_writes_in("git checkout main -- docs/a.md"), vec![s(&["HEAD", "main"])]);
+        assert_eq!(git_writes_in("git reset --hard HEAD~1"), vec![s(&["HEAD", "HEAD~1"])]);
+        assert_eq!(git_writes_in("git restore --source=v1 docs"), vec![s(&["HEAD", "v1"])]);
+        for none in ["git merge --abort", "git rebase --continue", "git status", "echo git merge x", "git -C ../w merge x"] {
+            assert!(git_writes_in(none).is_empty(), "{none}");
+        }
+    }
+
+    #[test]
     fn git_stash_is_recognised_but_not_its_mention() {
         for yes in ["git stash", "git stash push -m wip", "git -C ../w stash pop", "cd w && git stash", "x=$(git stash create)"] {
             assert!(uses_git_stash(yes), "{yes}");
@@ -1532,6 +1660,7 @@ mod tests {
             ("xt check", Some("xt check")),
             ("xt volume status", None),
             ("xt golden --help", None),
+            ("xt init --show", None),
             ("xt init -h", None),
             ("xt help gc", None),
             ("xt build --trim -- cargo --help", Some("xt build --trim")),
@@ -1566,19 +1695,6 @@ mod tests {
             let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
             assert_eq!(stops_in(line, powershell), (ids, names), "{line}");
         }
-    }
-
-    #[test]
-    fn the_session_env_file_holds_xts_lines_once() {
-        let lines = "export CARGO_HOME='X:/c'\nunset CARGO_TARGET_DIR\nexport XT_SESSION='s1'\n";
-        // An older version appended the same lines at every session start.
-        let old = format!("export OTHER=1\n{lines}{lines}export XT_SESSION='s0'\n");
-        let once = env_file_with(&old, lines);
-        assert_eq!(once, format!("export OTHER=1\n{ENV_BEGIN}\n{lines}{ENV_END}\n"));
-        // Run again (a resume, a compaction): nothing grows.
-        assert_eq!(env_file_with(&once, lines), once);
-        let later = env_file_with(&once, "export XT_SESSION='s2'\n");
-        assert_eq!(later, format!("export OTHER=1\n{ENV_BEGIN}\nexport XT_SESSION='s2'\n{ENV_END}\n"));
     }
 
     #[test]

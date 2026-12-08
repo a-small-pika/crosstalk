@@ -62,8 +62,16 @@ fn older_than(path: &Path, age: Duration) -> bool {
 /// plug queue, when no lane can be in use.
 pub fn stale_lanes(repo: &Repo) -> usize {
     let mut removed = 0;
+    let kept = crate::procs::fold(&crate::cargo::lane_path(repo));
     if let Ok(dir) = fs::read_dir(repo.cfg.xt_dir.join("gate")) {
         for entry in dir.flatten() {
+            // The gate lane is kept from plug to plug, like a build slot's
+            // folder; one made with links to a base, before lanes were kept,
+            // is debris like any other.
+            if crate::procs::fold(&entry.path()) == kept && !crate::trunkcheck::links_at_top(repo, &entry.path()) {
+                continue;
+            }
+            crate::warm::forget_lane(repo);
             wire::dematerialize(repo, &entry.path());
             if entry.path().exists() {
                 let _ = fs::remove_dir_all(entry.path());

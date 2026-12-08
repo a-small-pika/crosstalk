@@ -60,15 +60,23 @@ Built:
   a wire's own checks (`xt wire checks`, `plug --check`) run beside the repository's;
   `--retries` tells a flaky check from a failing one, and every failure carries that
   check's history and what it suggests (`checks::history_line`, `failure_context`);
-  `--evidence` and `xt evidence` keep files with a landing (`evidence.rs`).
+  checks run shortest first by their median passing time (`checks::order`,
+  `--check-order given` keeps the order given), and `xt init --add-check`,
+  `--remove-check`, `--add-own`, `--remove-own` change one item while `--show` prints
+  the setup; `--evidence`, `--evidence-note` and `xt evidence` keep files and notes
+  with a landing, and in a wire they wait with it until it lands (`evidence.rs`,
+  `state/evidence/waiting/<wire>`).
 - **Sharing the machine:** `xt build` (build slots, `--exclusive` for every slot,
   with the load of other processes meanwhile from the job's CPU accounting
   (`procs::contamination`), `--max-hold`, `--repo` from outside the repository,
   build times kept for the queue's estimates in `slots::remember`), `xt lock` (named
   locks), `golden save` (Cargo build output for new
-  wires). The gate lane keeps its own build output and puts file and folder times
-  back so that Cargo rebuilds only what a plug changed (`cargo::settle_times`,
-  `settle_folders`: build scripts that watch a folder see its newest time).
+  wires). The gate lane is kept from plug to plug as a folder of real copies, like a
+  build slot's (`warm::bring_lane`, `state/slots/held/lane.json`), so checks see what
+  builds in a slot see and only files that differ are written; it keeps its own build
+  output and puts file and folder times back so that Cargo rebuilds only what a plug
+  changed (`cargo::settle_times`, `settle_folders`: build scripts that watch a folder
+  see its newest time).
 - **Safety nets:** `xt checkpoint` and `--restore`.
 - **Shared knowledge:** `xt note` (an entry records the trunk commit and the paths it
   mentions; `show` marks it possibly stale once trunk changes them), `xt task` (a
@@ -86,7 +94,9 @@ Built:
 - **Agents:** `xt agents install|print|instructions|guide`, Claude Code hooks (`xt hook`;
   for Bash and PowerShell, one refuses what breaks other wires (`git stash`, deleting a
   wire by hand, owner commands, stopping another live session's process, undescribed
-  wires, a `CARGO_TARGET_DIR` outside the wire) and one explains a write refused by a
+  wires, a `CARGO_TARGET_DIR` outside the wire), owns what a `git cherry-pick`,
+  `merge`, `rebase` and the like will write before it runs in a wire with links
+  (`hook::git_writes_in`, `wire::own_diff`), and one explains a write refused by a
   read-only link; for edits, one refuses an edit of the main folder from a wire;
   session start rewrites its block of Claude Code's environment file, `ENV_BEGIN`), the
   MCP server (`xt mcp`), and an Antigravity plugin
