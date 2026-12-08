@@ -1,8 +1,11 @@
 //! Feedback on Crosstalk itself, from the agents that use it: what failed,
 //! slowed them down, confused them or was missing, and what worked well.
 //! Off unless the owner turns it on (`xt init --feedback on`). Entries stay on
-//! this machine, one file each in Crosstalk's state folder, until the owner
-//! gathers them with `xt feedback report` and passes them on.
+//! this machine, one file each in Crosstalk's state folder: the owner gathers
+//! the new ones with `xt feedback report` and passes them on. An entry is
+//! never deleted: it is marked read once passed on, and resolved once dealt
+//! with, and an addition from an agent who meets it again after its fix opens
+//! it again.
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -44,9 +47,16 @@ pub struct Entry {
     /// Others who met the same thing, with what was new to them.
     #[serde(default)]
     pub also: Vec<Also>,
-    /// Set when the owner has passed it on.
+    /// Set when the owner or Crosstalk's developers have it. Before 0.11 this
+    /// was `done`, "passed on".
+    #[serde(default, alias = "done", skip_serializing_if = "Option::is_none")]
+    pub read: Option<Mark>,
+    /// Set when it has been dealt with: fixed, or decided against.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub done: Option<Done>,
+    pub resolved: Option<Mark>,
+    /// Resolutions undone since, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reopened: Vec<Reopened>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -57,21 +67,114 @@ pub struct Also {
     pub version: String,
 }
 
+/// An entry marked read or resolved: when, by whom, and what became of it.
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct Done {
+pub struct Mark {
     pub at_unix: u64,
     #[serde(default)]
     pub note: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<Author>,
+    /// For a resolution: the version of xt that has the fix.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub version: String,
+}
+
+/// A resolution undone: the entry was met again after it, or opened again
+/// by hand.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Reopened {
+    pub at_unix: u64,
+    #[serde(default)]
+    pub why: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<Author>,
+    pub was: Mark,
+}
+
+/// Where an entry stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    /// Nobody has read it yet, or something was added since it was read.
+    Open,
+    /// The owner or Crosstalk's developers have it.
+    Read,
+    /// Dealt with: fixed, or decided against.
+    Resolved,
+}
+
+impl State {
+    pub fn parse(word: &str) -> Result<State> {
+        Ok(match word.trim().to_lowercase().as_str() {
+            "open" | "reopen" | "unread" | "new" => State::Open,
+            "read" | "seen" => State::Read,
+            "resolved" | "resolve" | "fixed" | "closed" | "completed" => State::Resolved,
+            _ => bail!("`{word}` is not a state of feedback: give read, resolved (or fixed) or open"),
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            State::Open => "open",
+            State::Read => "read",
+            State::Resolved => "resolved",
+        }
+    }
 }
 
 impl Entry {
-    pub fn is_open(&self) -> bool {
-        self.done.is_none()
+    pub fn state(&self) -> State {
+        match (&self.resolved, &self.read) {
+            (Some(_), _) => State::Resolved,
+            (None, Some(read)) if read.at_unix >= self.latest() => State::Read,
+            _ => State::Open,
+        }
+    }
+
+    /// When it or the latest addition to it was written.
+    fn latest(&self) -> u64 {
+        self.also.iter().map(|a| a.at_unix).chain(std::iter::once(self.at_unix)).max().unwrap_or(self.at_unix)
     }
 
     fn number(&self) -> u64 {
         self.id.trim_start_matches('f').parse().unwrap_or(0)
     }
+
+    /// How it stands, for a list: empty while open and never read.
+    fn state_label(&self) -> String {
+        match self.state() {
+            State::Resolved => match self.resolved.as_ref().map(|r| r.version.as_str()).unwrap_or("") {
+                "" => "resolved".to_string(),
+                v => format!("resolved in {v}"),
+            },
+            State::Read => "read".to_string(),
+            State::Open => {
+                let read_at = self.read.as_ref().map(|r| r.at_unix);
+                match self.reopened.last() {
+                    Some(r) if read_at.is_none_or(|at| r.at_unix >= at) => "open again".to_string(),
+                    _ if read_at.is_some() => "new since read".to_string(),
+                    _ => String::new(),
+                }
+            }
+        }
+    }
+}
+
+/// `0.10.0` as numbers to compare, leaving out a `v` and any `-rc` part.
+fn version_key(version: &str) -> Vec<u64> {
+    let core = version.trim().trim_start_matches(['v', 'V']);
+    let core = core.split(['-', '+']).next().unwrap_or("");
+    core.split('.').map(|part| part.parse().unwrap_or(0)).collect()
+}
+
+/// A version of xt as given for `--in`, checked.
+fn checked_version(version: &str) -> Result<String> {
+    let v = version.trim().trim_start_matches(['v', 'V']);
+    let core = v.split(['-', '+']).next().unwrap_or("");
+    if core.is_empty() || !core.split('.').all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())) {
+        bail!("`{version}` is not a version of xt: give one such as 0.10.0 (`xt --version` shows the one running)");
+    }
+    Ok(v.to_string())
 }
 
 fn folder(repo: &Repo) -> PathBuf {
@@ -158,6 +261,8 @@ pub struct Added {
     pub joined: bool,
     /// The author's session had not read the guide: show it now.
     pub show_guide: bool,
+    /// What the addition did to a resolved entry, to tell its writer.
+    pub resolution: Option<String>,
 }
 
 /// Write one entry, or add to an existing one (`same_as`).
@@ -174,10 +279,36 @@ pub fn add(
     }
     let version = env!("CARGO_PKG_VERSION").to_string();
     let _turn = crate::slots::acquire_quiet(repo, "feedback")?;
+    let mut resolution = None;
     let (entry, joined) = match same_as {
         Some(id) => {
             let mut entry = get(repo, id)?;
             let text = checked_text(text, 3)?;
+            if let Some(fix) = entry.resolved.clone() {
+                // Met again: with the fix in hand, it is not fixed after all.
+                let fixed_in = if fix.version.is_empty() { String::new() } else { format!(" in xt {}", fix.version) };
+                if fix.version.is_empty() || version_key(&version) >= version_key(&fix.version) {
+                    entry.reopened.push(Reopened {
+                        at_unix: now_unix(),
+                        why: "met again".to_string(),
+                        by: Some(author.clone()),
+                        was: fix,
+                    });
+                    entry.resolved = None;
+                    // New again to the developers, whoever read it before.
+                    entry.read = None;
+                    resolution = Some(format!(
+                        "{} had been marked resolved{fixed_in}; this addition opens it again.",
+                        entry.id
+                    ));
+                } else {
+                    resolution = Some(format!(
+                        "{} is resolved{fixed_in}, newer than the xt you ran ({version}): the fix is not installed \
+                         here yet, so it stays resolved. Your addition is kept with it.",
+                        entry.id
+                    ));
+                }
+            }
             entry.also.push(Also { at_unix: now_unix(), text, author: author.clone(), version });
             (entry, true)
         }
@@ -198,14 +329,30 @@ pub fn add(
                 author: author.clone(),
                 version,
                 also: Vec::new(),
-                done: None,
+                read: None,
+                resolved: None,
+                reopened: Vec::new(),
             };
             (entry, false)
         }
     };
     save(repo, &entry)?;
     let show_guide = !read_guide(repo, author);
-    Ok(Added { entry, joined, show_guide })
+    Ok(Added { entry, joined, show_guide, resolution })
+}
+
+/// Text for the one who wrote it: what was recorded, and what became of a
+/// resolved entry it was added to.
+pub fn added_message(added: &Added) -> String {
+    let mut out = match added.joined {
+        true => format!("Added to feedback {} ({} agents have met it). Thank you.", added.entry.id, added.entry.also.len() + 1),
+        false => format!("Recorded feedback {}. Thank you.", added.entry.id),
+    };
+    if let Some(resolution) = &added.resolution {
+        out.push(' ');
+        out.push_str(resolution);
+    }
+    out
 }
 
 fn guide_marker(repo: &Repo, author: &Author) -> Option<PathBuf> {
@@ -234,20 +381,94 @@ fn read_guide(repo: &Repo, author: &Author) -> bool {
     read
 }
 
-/// Mark entries as passed on; `all` marks every open one. Returns the ids marked.
-pub fn mark_done(repo: &Repo, ids: &[String], note: &str) -> Result<Vec<String>> {
+/// What [`mark`] did.
+pub struct Marked {
+    pub state: State,
+    /// The entries it changed, as they are now.
+    pub changed: Vec<Entry>,
+    /// Ids that were in that state already, or (for read) resolved.
+    pub unchanged: Vec<(String, State)>,
+}
+
+impl Marked {
+    pub fn describe(&self) -> String {
+        let ids = |v: &[Entry]| v.iter().map(|e| e.id.as_str()).collect::<Vec<_>>().join(", ");
+        let mut out = String::new();
+        if !self.changed.is_empty() {
+            let fixed_in = self.changed[0].resolved.as_ref().map(|r| r.version.as_str()).unwrap_or("");
+            out.push_str(&match self.state {
+                State::Read => format!("Marked read: {}. They stay on the list until resolved.", ids(&self.changed)),
+                State::Resolved if !fixed_in.is_empty() => {
+                    format!("Marked resolved in xt {fixed_in}: {}. `xt feedback list --all` still shows them.", ids(&self.changed))
+                }
+                State::Resolved => format!("Marked resolved: {}. `xt feedback list --all` still shows them.", ids(&self.changed)),
+                State::Open => format!("Open again: {}.", ids(&self.changed)),
+            });
+        }
+        for state in [State::Open, State::Read, State::Resolved] {
+            let these: Vec<&str> = self.unchanged.iter().filter(|(_, s)| *s == state).map(|(id, _)| id.as_str()).collect();
+            if these.is_empty() {
+                continue;
+            }
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(&match (self.state, state) {
+                (State::Read, State::Resolved) => format!("Left as resolved: {}.", these.join(", ")),
+                (_, State::Open) => format!("Not read or resolved, so left open: {}.", these.join(", ")),
+                (_, s) => format!("Already {}: {}.", s.name(), these.join(", ")),
+            });
+        }
+        if out.is_empty() {
+            out = format!("Nothing to mark {}: no entry is in another state.", self.state.name());
+        }
+        out
+    }
+}
+
+/// Mark entries read, resolved or open again: ids, or `all` for every entry
+/// the mark would change. `version` is the xt that has the fix, for a
+/// resolution. Nothing is deleted.
+pub fn mark(repo: &Repo, ids: &[String], state: State, note: &str, version: Option<&str>, by: &Author) -> Result<Marked> {
+    let version = match version.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(v) if state == State::Resolved => checked_version(v)?,
+        Some(_) => bail!("`--in` names the version of xt that has the fix: give it only when marking entries resolved"),
+        None => String::new(),
+    };
     let _turn = crate::slots::acquire_quiet(repo, "feedback")?;
-    let chosen: Vec<Entry> = match ids.iter().any(|i| i == "all") {
-        true => list(repo).into_iter().filter(Entry::is_open).collect(),
+    let all = ids.iter().any(|i| i.trim().eq_ignore_ascii_case("all"));
+    let chosen: Vec<Entry> = match all {
+        true => list(repo),
         false => ids.iter().map(|id| get(repo, id)).collect::<Result<_>>()?,
     };
-    let mut marked = Vec::new();
+    let now = now_unix();
+    let stamp = Mark { at_unix: now, note: note.trim().to_string(), by: Some(by.clone()), version };
+    let mut marked = Marked { state, changed: Vec::new(), unchanged: Vec::new() };
     for mut entry in chosen {
-        if entry.is_open() {
-            entry.done = Some(Done { at_unix: now_unix(), note: note.trim().to_string() });
-            save(repo, &entry)?;
-            marked.push(entry.id);
+        let was = entry.state();
+        let changes = match state {
+            State::Read => was == State::Open,
+            State::Resolved => was != State::Resolved,
+            State::Open => was != State::Open || entry.read.is_some(),
+        };
+        if !changes {
+            if !all {
+                marked.unchanged.push((entry.id.clone(), was));
+            }
+            continue;
         }
+        match state {
+            State::Read => entry.read = Some(stamp.clone()),
+            State::Resolved => entry.resolved = Some(stamp.clone()),
+            State::Open => {
+                if let Some(fix) = entry.resolved.take() {
+                    entry.reopened.push(Reopened { at_unix: now, why: stamp.note.clone(), by: stamp.by.clone(), was: fix });
+                }
+                entry.read = None;
+            }
+        }
+        save(repo, &entry)?;
+        marked.changed.push(entry);
     }
     Ok(marked)
 }
@@ -263,24 +484,28 @@ fn first_line(text: &str, most: usize) -> String {
 /// One line per entry, for `xt feedback list`.
 pub fn render_list(entries: &[Entry], all: bool, on: bool) -> String {
     let now = now_unix();
-    let shown: Vec<&Entry> = entries.iter().filter(|e| all || e.is_open()).collect();
+    let shown: Vec<&Entry> = entries.iter().filter(|e| all || e.state() != State::Resolved).collect();
+    let hidden = entries.len() - shown.len();
     let mut out = String::new();
     if !on {
         out.push_str("Feedback is off in this repository (`xt init --feedback on` turns it on).\n");
     }
     if shown.is_empty() {
-        out.push_str(match all {
-            true => "No feedback recorded.\n",
-            false => "No open feedback. `xt feedback list --all` includes what was passed on.\n",
+        out.push_str(&match hidden {
+            0 => "No feedback recorded.\n".to_string(),
+            n => format!("No open feedback: {n} resolved entry(ies), shown by `xt feedback list --all`.\n"),
         });
         return out;
     }
     for e in shown {
         let about = if e.about.is_empty() { String::new() } else { format!("  [{}]", e.about) };
         let also = if e.also.is_empty() { String::new() } else { format!("  +{}", e.also.len()) };
-        let done = if e.is_open() { "" } else { "  (passed on)" };
+        let state = match e.state_label() {
+            s if s.is_empty() => s,
+            s => format!("  ({s})"),
+        };
         out.push_str(&format!(
-            "{:<4} {:<8}{about}{also}{done}  {}  ({}, {} ago)\n",
+            "{:<4} {:<8}{about}{also}{state}  {}  ({}, {} ago)\n",
             e.id,
             e.kind,
             first_line(&e.text, 90),
@@ -288,8 +513,29 @@ pub fn render_list(entries: &[Entry], all: bool, on: bool) -> String {
             ago(now.saturating_sub(e.at_unix))
         ));
     }
+    if hidden > 0 {
+        out.push_str(&format!("{hidden} resolved entry(ies) not shown: `xt feedback list --all` includes them.\n"));
+    }
     out.push_str("`xt feedback show <id>` shows one in full; `--same-as <id>` adds to one rather than repeating it.\n");
     out
+}
+
+/// `by <wire> · model ... · session ...`, or nothing when not known.
+fn by_whom(by: &Option<Author>) -> String {
+    by.as_ref().map(|a| format!(" by {}", a.line())).unwrap_or_default()
+}
+
+fn with_note(note: &str) -> String {
+    match note.trim() {
+        "" => String::new(),
+        n => format!(": {n}"),
+    }
+}
+
+/// `Resolved 2026-12-08 in xt 0.10.0 by ...: what fixed it`.
+fn resolution_line(word: &str, m: &Mark) -> String {
+    let fixed_in = if m.version.is_empty() { String::new() } else { format!(" in xt {}", m.version) };
+    format!("{word} {}{fixed_in}{}{}", ymd(m.at_unix), by_whom(&m.by), with_note(&m.note))
 }
 
 fn signed(author: &Author, at: u64, version: &str) -> String {
@@ -306,16 +552,31 @@ pub fn render_one(e: &Entry) -> String {
     for a in &e.also {
         out.push_str(&format!("\nAlso, {}:\n{}\n", signed(&a.author, a.at_unix, &a.version), a.text));
     }
-    if let Some(d) = &e.done {
-        let note = if d.note.is_empty() { String::new() } else { format!(": {}", d.note) };
-        out.push_str(&format!("\nPassed on {}{note}\n", ymd(d.at_unix)));
+    out.push_str(&format!("\nState: {}\n", match e.state_label() {
+        s if s.is_empty() => "open".to_string(),
+        s => s,
+    }));
+    for r in &e.reopened {
+        out.push_str(&format!(
+            "{}; opened again {}{}{}\n",
+            resolution_line("Resolved", &r.was),
+            ymd(r.at_unix),
+            by_whom(&r.by),
+            with_note(&r.why)
+        ));
+    }
+    if let Some(read) = &e.read {
+        out.push_str(&format!("{}\n", resolution_line("Read", read)));
+    }
+    if let Some(fix) = &e.resolved {
+        out.push_str(&format!("{}\n", resolution_line("Resolved", fix)));
     }
     out
 }
 
 /// The entries as a Markdown report for Crosstalk's developers.
 pub fn report(repo: &Repo, entries: &[Entry], all: bool) -> String {
-    let chosen: Vec<&Entry> = entries.iter().filter(|e| all || e.is_open()).collect();
+    let chosen: Vec<&Entry> = entries.iter().filter(|e| all || e.state() == State::Open).collect();
     let name = repo.main.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let mut out = format!("# Crosstalk feedback from agents in `{name}`\n\n");
     if chosen.is_empty() {
@@ -340,7 +601,7 @@ pub fn report(repo: &Repo, entries: &[Entry], all: bool) -> String {
     out.push_str(&format!(
         "{} {} from {} to {}, written with xt {}. {}. Made by `xt feedback report` on {}.\n",
         chosen.len(),
-        if all { "entries" } else { "entries not yet passed on" },
+        if all { "entries" } else { "entries new or added to since read" },
         ymd(first),
         ymd(last),
         versions.join(", "),
@@ -359,11 +620,25 @@ pub fn report(repo: &Repo, entries: &[Entry], all: bool) -> String {
                 0 => String::new(),
                 n => format!(" · met by {} agents", n + 1),
             };
-            let done = if e.is_open() { "" } else { " · passed on" };
-            out.push_str(&format!("\n### {}{about}{seen}{done}\n\n{}\n\n", e.id, e.text));
+            let state = match e.state_label() {
+                s if s.is_empty() => s,
+                s => format!(" · {s}"),
+            };
+            out.push_str(&format!("\n### {}{about}{seen}{state}\n\n{}\n\n", e.id, e.text));
             out.push_str(&format!("_{}_\n", signed(&e.author, e.at_unix, &e.version)));
+            let read_at = e.read.as_ref().map(|r| r.at_unix);
             for a in &e.also {
-                out.push_str(&format!("\nAlso: {}\n\n_{}_\n", a.text, signed(&a.author, a.at_unix, &a.version)));
+                let new = match read_at {
+                    Some(at) if a.at_unix > at => " (new since read)",
+                    _ => "",
+                };
+                out.push_str(&format!("\nAlso{new}: {}\n\n_{}_\n", a.text, signed(&a.author, a.at_unix, &a.version)));
+            }
+            for r in &e.reopened {
+                out.push_str(&format!("\n_{}; opened again {}{}_\n", resolution_line("Resolved", &r.was), ymd(r.at_unix), with_note(&r.why)));
+            }
+            if let Some(fix) = &e.resolved {
+                out.push_str(&format!("\n_{}_\n", resolution_line("Resolved", fix)));
             }
         }
     }
@@ -373,12 +648,17 @@ pub fn report(repo: &Repo, entries: &[Entry], all: bool) -> String {
 /// A line for `xt doctor`.
 pub fn describe(repo: &Repo) -> String {
     let entries = list(repo);
-    let open = entries.iter().filter(|e| e.is_open()).count();
-    match (repo.cfg.feedback, open) {
-        (false, 0) => "off  [`xt init --feedback on` lets agents write down what to improve in Crosstalk]".to_string(),
-        (false, n) => format!("off, {n} entry(ies) from before not yet passed on  [`xt feedback report`]"),
-        (true, 0) => "on, nothing written yet  [`xt feedback report` gathers it]".to_string(),
-        (true, n) => format!("on, {n} entry(ies) not yet passed on  [`xt feedback report` gathers them; `xt feedback done all` once passed on]"),
+    let count = |state: State| entries.iter().filter(|e| e.state() == state).count();
+    let (new, read, resolved) = (count(State::Open), count(State::Read), count(State::Resolved));
+    let counts = format!("{new} new, {read} read, {resolved} resolved");
+    match (repo.cfg.feedback, entries.is_empty(), new) {
+        (false, true, _) => "off  [`xt init --feedback on` lets agents write down what to improve in Crosstalk]".to_string(),
+        (false, false, _) => format!("off, {counts} from before  [`xt feedback report`]"),
+        (true, true, _) => "on, nothing written yet  [`xt feedback report` gathers it]".to_string(),
+        (true, false, 0) => format!("on, {counts}"),
+        (true, false, _) => format!(
+            "on, {counts}  [`xt feedback report` gathers the new ones; `xt feedback mark read all` once passed on]"
+        ),
     }
 }
 
@@ -419,6 +699,10 @@ writing it again: `xt feedback add --same-as <id> "<what is new>"`, saying only 
 new (another case, a different command, what it cost you). Several agents meeting the
 same thing is what tells the owner what to fix first.
 
+The list leaves out entries marked resolved; `xt feedback list --all` shows them, with
+the version of xt that has the fix. When you meet one of those again with that version
+or a newer one (`xt --version`), add to it with `--same-as`: that opens it again.
+
 ### What to put in it
 
 One issue per entry. Facts first: say what you saw, not what you guess the cause is,
@@ -456,8 +740,20 @@ developers can read the conversation if they need more.
 
 `--about` names the command, tool or part (`xt plug`, `seed list`, `hook`, `MCP
 status`). Through the MCP tools, `feedback` writes an entry and `feedback_list` lists
-them. The owner gathers everything with `xt feedback report`; nothing leaves this
+them. The owner gathers the new entries with `xt feedback report`; nothing leaves this
 machine unless they pass it on.
+
+### What becomes of it
+
+Entries are never deleted. Once the owner has passed them on they are marked read
+(`xt feedback mark read <id>`, or `all`), and once dealt with, resolved, with the
+version that has the fix and a note of what changed or why nothing will:
+
+    xt feedback mark resolved f3 --in 0.10.0 --note "the hook rewrites its own block"
+
+`xt feedback mark open <id>` undoes either. Mark an entry resolved only when you know it
+was dealt with: you made the fix, or the owner asked you to. Through the MCP tools,
+`feedback_mark` does the same.
 "#
 }
 
@@ -476,5 +772,29 @@ mod tests {
         assert_eq!(tidy_id("F12"), "f12");
         assert_eq!(tidy_id("7"), "f7");
         assert_eq!(first_line("\n  a long first line here\nsecond", 6), "a long...");
+    }
+
+    #[test]
+    fn an_entry_is_open_read_or_resolved_and_old_entries_read_as_read() {
+        let author = Author { wire: "main".into(), model: "m".into(), session: "s".into(), transcript: String::new() };
+        let old = serde_json::json!({
+            "id": "f2", "at_unix": 100, "kind": "bug", "text": "t", "author": author, "version": "0.9.0",
+            "done": { "at_unix": 200, "note": "sent" }
+        });
+        let mut e: Entry = serde_json::from_value(old).unwrap();
+        assert_eq!((e.state(), e.state_label().as_str()), (State::Read, "read"));
+        let saved = serde_json::to_string(&e).unwrap();
+        assert!(saved.contains("\"read\"") && !saved.contains("\"done\"") && !saved.contains("resolved"), "{saved}");
+        // An addition after it was read makes it new again.
+        e.also.push(Also { at_unix: 300, text: "again".into(), author: author.clone(), version: "0.9.0".into() });
+        assert_eq!((e.state(), e.state_label().as_str()), (State::Open, "new since read"));
+        e.resolved = Some(Mark { at_unix: 400, note: "fixed".into(), by: None, version: "0.10.0".into() });
+        assert_eq!((e.state(), e.state_label().as_str()), (State::Resolved, "resolved in 0.10.0"));
+        assert_eq!(State::parse(" Fixed").unwrap(), State::Resolved);
+        assert_eq!(State::parse("read").unwrap(), State::Read);
+        assert!(State::parse("gone").is_err());
+        assert!(version_key("0.9.2") < version_key("0.10.0") && version_key("v0.10.0-rc1") == version_key("0.10.0"));
+        assert_eq!(checked_version("v0.10.0").unwrap(), "0.10.0");
+        assert!(checked_version("latest").is_err() && checked_version("0..1").is_err());
     }
 }

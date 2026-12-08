@@ -103,8 +103,11 @@ Built:
   that starts it (`xt agents install --antigravity`, in `.agents/plugins/crosstalk`).
   Where the owner turns it on (`xt init --feedback on`), agents write feedback on
   Crosstalk itself to `.git/crosstalk/feedback` following `xt feedback guide`, and
-  `xt feedback report` gathers it for the owner (`feedback.rs`; MCP `feedback` and
-  `feedback_list`, offered only then).
+  `xt feedback report` gathers the new entries for the owner (`feedback.rs`; MCP
+  `feedback`, `feedback_list` and `feedback_mark`, offered only then). Entries are
+  never deleted: `xt feedback mark read|resolved|open` sets their state (`--in
+  <version>` for the fix), and an addition with `--same-as` to a resolved entry from
+  an xt at least as new as the fix opens it again.
 - **Caches:** `xt init --cache-dir` points package caches and `TEMP` at a folder on the
   volume for every command xt runs and every Claude Code session, and `--incremental`
   and `--sccache` set how they build (`cache.rs`).

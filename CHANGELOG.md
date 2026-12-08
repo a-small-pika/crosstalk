@@ -3,6 +3,31 @@
 Crosstalk is a preview. Versions before 1.0 may change commands and the layout of
 `.git\crosstalk` between minor versions; the notes below say when one does.
 
+## 0.11.0
+
+Where feedback is on, run `xt agents install` again after upgrading: the `AGENTS.md`
+section's feedback bullet changed. Entries marked done before keep their mark, as read.
+
+- **Feedback is marked read or resolved, and stays:** `xt feedback mark read|resolved|open
+  <ids or all>` sets an entry's state, with `--note` for what became of it and, for a
+  resolution, `--in <version>` for the version of xt that has the fix (`fixed` is
+  another word for `resolved`). Nothing is deleted. Read entries stay on
+  `xt feedback list`, so agents keep adding to them; resolved ones leave it, and
+  `--all` shows them with the version of the fix. `xt feedback report` holds the
+  entries not yet read and those added to since, with the new additions marked. An
+  agent that meets a resolved entry again with that version or a newer one adds to it
+  with `--same-as`, which opens it again; with an older xt it stays resolved, since the
+  fix is not installed there yet. Agents may mark entries too (MCP `feedback_mark`),
+  and each mark records who made it; `xt feedback done` is now `mark read` and no
+  longer an owner's command. `xt doctor` counts new, read and resolved entries.
+- **Agents are asked for feedback more plainly:** where feedback is on, the
+  `AGENTS.md` bullet and the session start ask the agent to write it, and to think back
+  over what cost it time before it finishes a task.
+- **A refused plug names what is not committed:** `xt plug` refused a wire with
+  uncommitted changes without saying which, so a file a test had written into the
+  wire took minutes to find. It now lists the files, new ones apart, and says that a
+  file a build or a test wrote is not part of the work.
+
 ## 0.10.0
 
 After upgrading, run `xt agents install` again in each repository: the `AGENTS.md`

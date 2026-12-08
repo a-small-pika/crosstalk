@@ -48,12 +48,23 @@ fn feedback_tools() -> Vec<Value> {
         }),
         json!({
             "name": "feedback_list",
-            "description": "The feedback on Crosstalk written so far in this repository, one line per entry, so that you add to an entry (feedback with same_as) rather than repeat it. With guide, also how to write feedback that helps: read it before your first entry. With id, one entry in full.",
+            "description": "The feedback on Crosstalk written so far in this repository, one line per entry with its state (read, resolved), so that you add to an entry (feedback with same_as) rather than repeat it. With guide, also how to write feedback that helps: read it before your first entry. With id, one entry in full.",
             "inputSchema": { "type": "object", "properties": {
                 "guide": { "type": "boolean", "description": "Also return the guide to writing feedback" },
-                "all": { "type": "boolean", "description": "Include entries the owner has passed on" },
+                "all": { "type": "boolean", "description": "Include resolved entries" },
                 "id": { "type": "string", "description": "Show this entry in full" }
             } }
+        }),
+        json!({
+            "name": "feedback_mark",
+            "description": "Mark feedback entries read (passed on to Crosstalk's developers), resolved (fixed, or decided against: say which in note, and give the version of xt that has the fix) or open again. Nothing is deleted: resolved entries leave feedback_list unless all is set. Mark an entry resolved only when you know it was dealt with: you made the fix, or the owner asked you to.",
+            "inputSchema": { "type": "object", "required": ["ids", "state"], "properties": signed(json!({
+                "ids": { "type": "array", "items": { "type": "string" }, "description": "Entry ids such as f3, or [\"all\"] for every entry the mark changes" },
+                "state": { "type": "string", "enum": ["read", "resolved", "open"] },
+                "note": { "type": "string", "description": "What became of them: what fixed it, why nothing will change, where it was sent" },
+                "version": { "type": "string", "description": "For resolved: the version of xt that has the fix, such as 0.10.0" },
+                "wire": wire
+            })) }
         }),
     ]
 }
@@ -723,10 +734,7 @@ fn call(name: &str, args: &Value, cwd: &Path) -> Result<String> {
                 args["same_as"].as_str().filter(|i| !i.trim().is_empty()),
                 &by,
             )?;
-            let mut text = match added.joined {
-                true => format!("Added to feedback {} ({} agents have met it). Thank you.", added.entry.id, added.entry.also.len() + 1),
-                false => format!("Recorded feedback {}. Thank you.", added.entry.id),
-            };
+            let mut text = crate::feedback::added_message(&added);
             if added.show_guide {
                 text.push_str(&format!("\n\nFor the next one, the guide:\n\n{}", crate::feedback::guide()));
             }
@@ -747,6 +755,27 @@ fn call(name: &str, args: &Value, cwd: &Path) -> Result<String> {
                 text.push_str(&format!("\n{}", crate::feedback::guide()));
             }
             Ok(text)
+        }
+        "feedback_mark" => {
+            let state = crate::feedback::State::parse(args["state"].as_str().context("`state` is required: read, resolved or open")?)?;
+            let ids: Vec<String> = match &args["ids"] {
+                Value::Array(items) => items.iter().filter_map(|i| i.as_str()).map(str::to_string).collect(),
+                Value::String(s) => s.split([',', ' ']).filter(|i| !i.trim().is_empty()).map(str::to_string).collect(),
+                _ => Vec::new(),
+            };
+            if ids.is_empty() {
+                anyhow::bail!("`ids` is required: entry ids such as f3, or [\"all\"]");
+            }
+            let by = author(&repo, &cwd, args);
+            let marked = crate::feedback::mark(
+                &repo,
+                &ids,
+                state,
+                args["note"].as_str().unwrap_or(""),
+                args["version"].as_str(),
+                &by,
+            )?;
+            Ok(marked.describe())
         }
         other => anyhow::bail!("unknown tool `{other}`"),
     }

@@ -675,10 +675,48 @@ pub fn plug(repo: &Repo, root: &Path, name: &str, options: &PlugOptions) -> Resu
     Ok(outcome)
 }
 
+/// Files a refusal names at most; `git status` has the rest.
+const NAMED_AT_MOST: usize = 12;
+
+/// The refusal for a wire whose work is not all committed, naming the files
+/// from `git status --porcelain`, new ones apart: a file a build or a test
+/// left there is easy to miss.
+fn uncommitted_refusal(porcelain: &str) -> String {
+    let lines: Vec<&str> = porcelain.lines().filter(|l| l.len() > 3).collect();
+    let mut named: Vec<String> = lines
+        .iter()
+        .take(NAMED_AT_MOST)
+        .map(|line| {
+            let (code, path) = line.split_at(3);
+            let what = match code.trim() {
+                "??" => "new, not tracked by Git",
+                c if c.contains('D') => "deleted",
+                c if c.contains('U') => "in conflict",
+                _ => "changed",
+            };
+            format!("  {} ({what})", path.trim())
+        })
+        .collect();
+    if lines.len() > NAMED_AT_MOST {
+        named.push(format!("  and {} more (`git status`)", lines.len() - NAMED_AT_MOST));
+    }
+    let new = lines.iter().any(|l| l.starts_with("??"));
+    format!(
+        "this wire has {} file(s) not committed:\n{}\nCommit them, then plug again.{}",
+        lines.len(),
+        named.join("\n"),
+        match new {
+            true => " A new file that a build or a test wrote is not part of the work: delete it, or have Git ignore it.",
+            false => "",
+        }
+    )
+}
+
 fn plug_in_queue(repo: &Repo, root: &Path, name: &str, options: &PlugOptions) -> Result<Outcome> {
     let started = Instant::now();
-    if !wire::status(root, &[])?.is_empty() {
-        bail!("this wire has uncommitted changes. Commit them, then plug again.");
+    let uncommitted = wire::status(root, &[])?;
+    if !uncommitted.trim().is_empty() {
+        bail!("{}", uncommitted_refusal(&uncommitted));
     }
     let head = git(root, ["rev-parse", "HEAD"])?;
 
@@ -1096,5 +1134,21 @@ pub fn describe(outcome: &Outcome) -> String {
             "Check failed: `{check}`. Trunk was not changed. Full log: {}\n--- last lines ---\n{tail}",
             log.display()
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_plug_names_the_files_not_committed() {
+        let text = uncommitted_refusal(" M src/lib.rs\n?? crates/runner/raw_audit\nD  old.txt\n");
+        assert!(text.starts_with("this wire has 3 file(s) not committed:"), "{text}");
+        assert!(text.contains("  src/lib.rs (changed)") && text.contains("  old.txt (deleted)"), "{text}");
+        assert!(text.contains("  crates/runner/raw_audit (new, not tracked by Git)") && text.contains("delete it"), "{text}");
+        let many: String = (0..20).map(|i| format!(" M f{i}.rs\n")).collect();
+        let text = uncommitted_refusal(&many);
+        assert!(text.contains("and 8 more (`git status`)") && !text.contains("delete it"), "{text}");
     }
 }

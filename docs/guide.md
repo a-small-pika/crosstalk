@@ -1096,8 +1096,9 @@ on, for each repository:
     xt agents install
 
 From then on, each agent's session start, the `AGENTS.md` section and the MCP tools
-tell it to write down, when it happens, what in Crosstalk failed it, slowed it down,
-confused it or was missing, and what worked notably well. `xt feedback guide` is what
+ask it to write down, when it happens, what in Crosstalk failed it, slowed it down,
+confused it or was missing, and what worked notably well, and to think back over what
+cost it time before it finishes a task. `xt feedback guide` is what
 agents follow: when to write, what to put in an entry (the command, what happened, what
 was expected and why, what it cost, what would have helped), what to leave out
 (secrets, personal data, long logs, the project's code), and the kinds: `bug`,
@@ -1106,15 +1107,31 @@ adds to an entry that is already there with `--same-as <id>`, so that you can se
 many agents met the same thing.
 
 Entries stay on this machine, one file each in `.git/crosstalk/feedback`, signed with
-the wire, model, session and transcript as notes are. To pass them on:
+the wire, model, session and transcript as notes are. They are never deleted. Each is
+open, read or resolved. To pass on the new ones:
 
     xt feedback report --out feedback.md
-    xt feedback done all --note "sent on 12 Dec"
+    xt feedback mark read all --note "sent on 12 Dec"
 
-The report is Markdown, grouped by kind, with the xt versions they were written with;
-`done` takes the entries off the list and out of the next report (`--all` brings them
-back into a report). `xt doctor` says whether feedback is on and how many entries wait.
-`xt init --feedback off` stops new entries and keeps the old ones.
+The report is Markdown, grouped by kind, with the xt versions they were written with.
+It holds the entries nobody has read yet, and those added to since they were read,
+with the additions that are new marked; `--all` includes every entry, with its state.
+Read entries stay on `xt feedback list`, so agents keep adding to them. Once an entry
+is dealt with, mark it resolved, with the version of xt that has the fix and what
+changed, or why nothing will:
+
+    xt feedback mark resolved f3 f5 --in 0.10.0 --note "fixed: the hook rewrites its own block"
+    xt feedback mark resolved f9 --note "kept as it is"
+
+Resolved entries leave the list (`xt feedback list --all` shows them, with the version
+of the fix). An agent that meets one again with that version or a newer one adds to it
+with `--same-as`, which opens it again; with an older xt, the fix is not installed yet,
+and it stays resolved. `xt feedback mark open <id>` opens one by hand. Agents may mark
+entries too (MCP `feedback_mark`); each mark records who made it. `fixed` is another
+word for `resolved`, and `xt feedback done` for `mark read`.
+
+`xt doctor` says whether feedback is on and how many entries are new, read and
+resolved. `xt init --feedback off` stops new entries and keeps the old ones.
 
 ### Claude Code integration
 
@@ -1132,7 +1149,7 @@ back into a report). `xt doctor` says whether feedback is on and how many entrie
 
 The owner's commands (`xt init`, `xt agents install`, `xt volume` other than `status`,
 `xt gc`, `xt golden`, `xt unlock`, `xt check`, `xt wire migrate`, `xt build --trim`,
-`xt cache --trim`, `xt feedback done`) run through the hook when `XT_OWNER=1` is set, in the environment or
+`xt cache --trim`) run through the hook when `XT_OWNER=1` is set, in the environment or
 in front of the command (`$env:XT_OWNER=1; xt gc` in PowerShell). `XT_ALLOW_MAIN=1` lets
 a session in a wire edit the main folder.
 
@@ -1157,6 +1174,7 @@ say which folder it starts servers in.
 | `wire_seed` | `xt wire seed` | `wire` |
 | `feedback` | `xt feedback add`, offered only where feedback is on | `text`, `kind`, `about`, `same_as`, `wire` |
 | `feedback_list` | `xt feedback list` and `guide`, offered only where feedback is on | `guide`, `all`, `id` |
+| `feedback_mark` | `xt feedback mark`, offered only where feedback is on | `ids`, `state`, `note`, `version`, `wire` |
 | `plug` | `xt plug` | `wire`, `keep_wire`, `checks`, `retries`, `evidence`, `evidence_note`, `dry_run` |
 | `sync` | `xt sync` | `from`, `wire` |
 | `own` | `xt own` | `paths`, `deep`, `for`, `wire` |
@@ -1347,7 +1365,7 @@ and letter works with the existing settings; bases are rebuilt when next needed.
 | `xt index` | Brings the search index up to date and shows what it holds. `--rebuild`, `--skipped` |
 | `xt note add` / `list` / `show` / `search` | Shared notes |
 | `xt task add` / `list` / `show` / `update` / `claim` / `done` / `import` | Tasks with status, owner, progress, times and authors |
-| `xt feedback guide` / `add` / `list` / `show` / `report` / `done` | Feedback on Crosstalk from agents, where the owner has turned it on: how to write it, writing it (`--kind`, `--about`, `--same-as <id>`), the entries, the owner's Markdown report (`--out <file>`, `--all`), and marking entries as passed on |
+| `xt feedback guide` / `add` / `list` / `show` / `report` / `mark` | Feedback on Crosstalk from agents, where the owner has turned it on: how to write it, writing it (`--kind`, `--about`, `--same-as <id>`), the entries (`--all` includes resolved ones), the owner's Markdown report of new entries (`--out <file>`, `--all`), and marking entries `read`, `resolved` (`--in <version>`, `--note`) or `open` |
 | `xt web` | Writes the read-only page of tasks, wires and notes and prints its path. `--open` |
 | `xt checkpoint` | Saves uncommitted work. `--restore`, `--all` |
 | `xt golden save` | Saves build output for new wires, beside what plugs save. `--from <folder>` |

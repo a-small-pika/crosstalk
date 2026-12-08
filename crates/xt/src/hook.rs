@@ -303,11 +303,10 @@ fn owner_command_in(command: &str) -> Option<String> {
             "agents" => second == "install",
             "wire" => second == "migrate",
             "build" | "cache" => has("--trim"),
-            "feedback" => second == "done",
             _ => false,
         };
         owners.then(|| match sub {
-            "agents" | "wire" | "feedback" => format!("xt {sub} {second}"),
+            "agents" | "wire" => format!("xt {sub} {second}"),
             "build" | "cache" => format!("xt {sub} --trim"),
             _ => format!("xt {sub}"),
         })
@@ -1226,17 +1225,20 @@ pub fn settings_snippet() -> Result<String> {
 pub const AGENTS_HEADING: &str = "## Working in this repository (Crosstalk)";
 
 /// What the session start adds where the owner has turned feedback on.
-const FEEDBACK_CONTEXT: &str = " The owner collects feedback on Crosstalk itself: when xt, its hooks or its \
-instructions fail you, slow you down, confuse you or lack something (or something works notably well), write it \
-down when it happens and carry on. Read `xt feedback guide` before your first entry and look in `xt feedback list` \
-for the same thing, then `xt feedback add --kind <kind> --about <part> \"<what happened>\"` (through the MCP \
-tools: `feedback_list` with `guide`, then `feedback`).";
+const FEEDBACK_CONTEXT: &str = " Please write feedback on Crosstalk itself: the owner collects it to improve \
+Crosstalk. When xt, its hooks or its instructions fail you, slow you down, confuse you or lack something (or \
+something works notably well), write it down when it happens and carry on; before you finish a task, think back \
+over what cost you time. Read `xt feedback guide` before your first entry and look in `xt feedback list` for the \
+same thing (add to it with `--same-as <id>`), then `xt feedback add --kind <kind> --about <part> \"<what \
+happened>\"` (through the MCP tools: `feedback_list` with `guide`, then `feedback`).";
 
 /// The bullet AGENTS.md gets where the owner has turned feedback on.
-pub const FEEDBACK_BULLET: &str = "- The owner collects feedback on Crosstalk itself. When `xt`, its hooks or these
-  instructions fail you, slow you down, confuse you or lack something (or something
-  works notably well), write it down then and carry on: read `xt feedback guide` once,
-  look in `xt feedback list`, then `xt feedback add --kind <kind> --about <part> \"<text>\"`.
+pub const FEEDBACK_BULLET: &str = "- Please write feedback on Crosstalk itself: the owner collects it to improve
+  Crosstalk. When `xt`, its hooks or these instructions fail you, slow you down,
+  confuse you or lack something, or something works notably well, write it down then
+  and carry on; before you finish a task, think back over what cost you time. Read
+  `xt feedback guide` once, look in `xt feedback list` (add to an entry there with
+  `--same-as <id>`), then `xt feedback add --kind <kind> --about <part> \"<text>\"`.
 ";
 
 /// The AGENTS.md section for this repository: [`agents_md`], with the
@@ -1529,6 +1531,12 @@ that shares disk space with the others. Finished work reaches trunk only through
   `--same-as <id>` rather than repeating it), and `xt feedback add --kind <kind>
   --about <part> "<text>"` writes one. It stays on this machine until the owner passes
   it on. Through the MCP tools: `feedback_list` and `feedback`.
+- Entries are never deleted. They are marked read once passed on and resolved once
+  dealt with (`xt feedback mark read|resolved|open <ids> [--in <version>] [--note
+  "<text>"]`, MCP `feedback_mark`); resolved ones leave the list, and `--all` shows
+  them with the version that has the fix. Meeting one again with that version or a
+  newer one, add to it with `--same-as`, which opens it again. Mark an entry resolved
+  only when you know it was dealt with: you made the fix, or the owner asked you to.
 
 ### Finish
 
@@ -1569,7 +1577,7 @@ that shares disk space with the others. Finished work reaches trunk only through
   another session that is still running.
 - Set-up and housekeeping (`xt init`, `xt agents install`, `xt volume` other than
   `status`, `xt gc`, `xt golden`, `xt unlock`, `xt check`, `xt wire migrate`,
-  `xt build --trim`, `xt cache --trim`, `xt feedback done`) belong to the repository's owner: do not run them
+  `xt build --trim`, `xt cache --trim`) belong to the repository's owner: do not run them
   unless asked (their `--help` is fine). Claude Code's hook refuses them; when the owner
   did ask, run the command as `XT_OWNER=1 xt ...` (in PowerShell,
   `$env:XT_OWNER=1; xt ...`). Builds and plugs give back room on their own when the
@@ -1666,8 +1674,9 @@ mod tests {
             ("xt build --trim -- cargo --help", Some("xt build --trim")),
             ("xt wire seed", None),
             ("xt agents guide", None),
-            ("xt feedback done all", Some("xt feedback done")),
-            ("xt feedback add --kind docs \"xt feedback done is refused\"", None),
+            ("xt feedback done all", None),
+            ("xt feedback mark resolved f3 --in 0.10.0", None),
+            ("xt feedback add --kind docs \"xt init is refused\"", None),
             ("xt feedback report", None),
             ("xt wire new a --description \"run xt gc\"", None),
             ("xt build -- cargo sweep --trim", None),

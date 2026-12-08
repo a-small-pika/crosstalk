@@ -702,8 +702,8 @@ enum FeedbackCmd {
     },
     /// Show one entry in full.
     Show { id: String },
-    /// Every entry not yet passed on, as a Markdown report for Crosstalk's
-    /// developers. --all includes those passed on before.
+    /// The entries not yet read, or added to since, as a Markdown report for
+    /// Crosstalk's developers. --all includes every entry, with its state.
     Report {
         #[arg(long)]
         all: bool,
@@ -711,12 +711,28 @@ enum FeedbackCmd {
         #[arg(long)]
         out: Option<PathBuf>,
     },
-    /// Mark entries as passed on, so that they leave the list and the next
-    /// report: ids, or `all`.
+    /// Mark entries read (passed on), resolved (fixed, or decided against) or
+    /// open again. Nothing is deleted: resolved entries leave the list, and
+    /// `xt feedback list --all` still shows them.
+    Mark {
+        /// read, resolved (or fixed), or open.
+        state: String,
+        /// Entry ids (f3 or 3), or `all` for every entry the mark changes.
+        #[arg(required = true)]
+        ids: Vec<String>,
+        /// What became of them: what fixed it, why nothing will change, where
+        /// it was sent.
+        #[arg(long)]
+        note: Option<String>,
+        /// For `resolved`: the version of xt that has the fix, such as 0.10.0.
+        #[arg(long = "in", value_name = "VERSION")]
+        fixed_in: Option<String>,
+    },
+    /// The same as `xt feedback mark read`.
+    #[command(hide = true)]
     Done {
         #[arg(required = true)]
         ids: Vec<String>,
-        /// What became of them, such as where they were sent.
         #[arg(long)]
         note: Option<String>,
     },
@@ -1296,10 +1312,7 @@ fn run() -> Result<i32> {
                     if cli.json {
                         println!("{}", serde_json::to_string_pretty(&added.entry)?);
                     } else {
-                        match added.joined {
-                            true => println!("Added to feedback {} ({} agents have met it). Thank you.", added.entry.id, added.entry.also.len() + 1),
-                            false => println!("Recorded feedback {}. Thank you.", added.entry.id),
-                        }
+                        println!("{}", feedback::added_message(&added));
                         if added.show_guide {
                             println!("\nFor the next one, the guide (`xt feedback guide`):\n\n{}", feedback::guide());
                         }
@@ -1325,16 +1338,27 @@ fn run() -> Result<i32> {
                         Some(path) => {
                             let path = if path.is_absolute() { path } else { cwd.join(path) };
                             repo::atomic_write(&path, &text)?;
-                            println!("Wrote {}. Once it is passed on, `xt feedback done all` takes these entries off the list.", path.display());
+                            println!(
+                                "Wrote {}. Once it is passed on, `xt feedback mark read all` marks these entries read, so \
+                                 the next report holds only what is new.",
+                                path.display()
+                            );
                         }
                         None => print!("{text}"),
                     }
                 }
-                FeedbackCmd::Done { ids, note } => {
-                    let marked = feedback::mark_done(&repo, &ids, note.as_deref().unwrap_or(""))?;
-                    match marked.is_empty() {
-                        true => println!("Nothing to mark: those entries were passed on already."),
-                        false => println!("Marked as passed on: {}.", marked.join(", ")),
+                FeedbackCmd::Mark { .. } | FeedbackCmd::Done { .. } => {
+                    let (state, ids, note, fixed_in) = match cmd {
+                        FeedbackCmd::Mark { state, ids, note, fixed_in } => (feedback::State::parse(&state)?, ids, note, fixed_in),
+                        FeedbackCmd::Done { ids, note } => (feedback::State::Read, ids, note, None),
+                        _ => unreachable!(),
+                    };
+                    let by = author_here(&repo);
+                    let marked =
+                        feedback::mark(&repo, &ids, state, note.as_deref().unwrap_or(""), fixed_in.as_deref(), &by)?;
+                    match cli.json {
+                        true => println!("{}", serde_json::to_string_pretty(&marked.changed)?),
+                        false => println!("{}", marked.describe()),
                     }
                 }
             }
@@ -3041,6 +3065,7 @@ mod tests {
                         ErrorKind::MissingSubcommand
                             | ErrorKind::MissingRequiredArgument
                             | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+                            | ErrorKind::DisplayVersion
                     ) => {}
                 Err(e) => panic!("the instructions name `{snippet}`, which xt does not accept: {e}"),
             }

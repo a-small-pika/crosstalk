@@ -1660,7 +1660,9 @@ fn a_check_limited_to_paths_runs_only_when_they_change() {
 
     // The record says what the last plug ran, to people and to programs.
     let status = lab.ok(&lab.repo, &["status"]);
-    assert!(status.contains("Last plug: wire code landed as") && status.contains("Passed: `git --version`"), "{status}");
+    // In either order: a plug runs the quicker first, and both take about no time.
+    let passed = status.lines().find(|l| l.starts_with("Last plug: wire code landed as")).unwrap_or_default();
+    assert!(passed.contains("Passed: `") && passed.contains("`git --version` (") && passed.contains("`git status --short` ("), "{status}");
     let doctor = lab.ok(&lab.repo, &["doctor"]);
     assert!(doctor.contains("`git status --short` (when src/**, README.md changes)  [last run"), "{doctor}");
     assert!(doctor.contains("passed in") && doctor.contains("A landing proves only what they test"), "{doctor}");
@@ -3650,18 +3652,65 @@ fn feedback_is_written_only_where_the_owner_turned_it_on() {
     let shown = lab.ok(&lab.repo, &["feedback", "show", "f1"]);
     assert!(shown.contains("model m-feedback") && shown.contains("model m-other") && shown.contains("nine more minutes"), "{shown}");
 
-    // The owner's report, then marking it passed on.
+    // The owner's report, then marking it read: it stays on the list, and
+    // leaves the next report.
     let report = lab.root.join("feedback.md");
     lab.ok(&lab.repo, &["feedback", "report", "--out", report.to_str().unwrap()]);
     let text = fs::read_to_string(&report).unwrap();
     assert!(text.contains("# Crosstalk feedback") && text.contains("friction 1, docs 1"), "{text}");
     assert!(text.find("## friction").unwrap() < text.find("## docs").unwrap() && text.contains("met by 2 agents"), "{text}");
-    assert!(lab.ok(&lab.repo, &["doctor"]).contains("on, 2 entry(ies) not yet passed on"));
+    assert!(lab.ok(&lab.repo, &["doctor"]).contains("on, 2 new, 0 read, 0 resolved"));
     let done = lab.ok(&lab.repo, &["feedback", "done", "all", "--note", "sent with the 0.9 notes"]);
-    assert!(done.contains("f1, f2"), "{done}");
-    assert!(lab.ok(&lab.repo, &["feedback", "list"]).contains("No open feedback"));
+    assert!(done.contains("Marked read: f1, f2"), "{done}");
+    let list = lab.ok(&lab.repo, &["feedback", "list"]);
+    assert!(list.contains("+1  (read)") && list.contains("f2   docs") && !list.contains("not shown"), "{list}");
     assert!(lab.ok(&lab.repo, &["feedback", "report"]).contains("No feedback to report"));
-    assert!(lab.ok(&lab.repo, &["feedback", "report", "--all"]).contains("passed on"));
+
+    // Resolved, with the version that has the fix: it leaves the list and
+    // stays on this machine. An agent may mark it, through the hook too.
+    let refused = lab.xt(&lab.repo, &["feedback", "mark", "resolved", "f1", "--in", "latest"]);
+    assert!(!refused.status.success() && String::from_utf8_lossy(&refused.stderr).contains("not a version of xt"));
+    let line = "xt feedback mark resolved f1 --in 0.10.0";
+    assert!(!hook(&lab, "pre-tool-use", json!({ "cwd": lab.repo.to_str().unwrap(), "tool_name": "Bash", "tool_input": { "command": line } }))
+        .contains("deny"));
+    let fixed = lab.ok(&lab.repo, &["feedback", "mark", "resolved", "f1", "--in", "v0.10.0", "--note", "the queue shows each holder's usual time"]);
+    assert!(fixed.contains("Marked resolved in xt 0.10.0: f1"), "{fixed}");
+    let again = lab.ok(&lab.repo, &["feedback", "mark", "resolved", "f1"]);
+    assert!(again.contains("Already resolved: f1"), "{again}");
+    let list = lab.ok(&lab.repo, &["feedback", "list"]);
+    assert!(!list.contains("f1 ") && list.contains("(read)") && list.contains("1 resolved entry(ies) not shown"), "{list}");
+    assert!(lab.ok(&lab.repo, &["feedback", "list", "--all"]).contains("(resolved in 0.10.0)"));
+    let shown = lab.ok(&lab.repo, &["feedback", "show", "f1"]);
+    assert!(shown.contains("State: resolved in 0.10.0") && shown.contains("in xt 0.10.0 by main") && shown.contains("usual time"), "{shown}");
+    let calls = mcp_calls(
+        &lab.repo,
+        &[
+            ("feedback_mark", json!({ "ids": ["f2"], "state": "resolved", "note": "decided against: the log names them" })),
+            ("feedback_mark", json!({ "ids": "f2", "state": "read" })),
+        ],
+    );
+    assert!(!calls[0].1 && calls[0].0.contains("Marked resolved: f2"), "{}", calls[0].0);
+    assert!(!calls[1].1 && calls[1].0.contains("Left as resolved: f2"), "{}", calls[1].0);
+    assert!(tools(&lab).contains("\"feedback_mark\""));
+    assert!(lab.ok(&lab.repo, &["feedback", "list"]).contains("No open feedback: 2 resolved"));
+    assert!(lab.ok(&lab.repo, &["doctor"]).contains("on, 0 new, 0 read, 2 resolved"));
+
+    // Met again with the fix in hand, it opens again; met with an xt older
+    // than the fix, it stays resolved.
+    let met = lab.ok(&lab.repo, &["feedback", "add", "--same-as", "f1", "still no estimate in the queue listing"]);
+    assert!(met.contains("Added to feedback f1") && met.contains("opens it again"), "{met}");
+    let list = lab.ok(&lab.repo, &["feedback", "list"]);
+    assert!(list.contains("+2  (open again)"), "{list}");
+    let report = lab.ok(&lab.repo, &["feedback", "report"]);
+    assert!(report.contains("### f1") && report.contains("· open again") && report.contains("still no estimate"), "{report}");
+    assert!(report.contains("in xt 0.10.0") && report.contains("opened again") && !report.contains("### f2"), "{report}");
+    lab.ok(&lab.repo, &["feedback", "mark", "fixed", "f1", "--in", "99.0"]);
+    let early = lab.ok(&lab.repo, &["feedback", "add", "--same-as", "f1", "and once more on the next build"]);
+    assert!(early.contains("not installed here yet") && early.contains("stays resolved"), "{early}");
+    let reopened = lab.ok(&lab.repo, &["feedback", "mark", "open", "f2", "--note", "came up again in review"]);
+    assert!(reopened.contains("Open again: f2"), "{reopened}");
+    assert!(lab.ok(&lab.repo, &["feedback", "show", "f2"]).contains("opened again"));
+    assert!(lab.ok(&lab.repo, &["feedback", "report", "--all"]).contains("resolved in 99.0"));
 
     // Turned off again: nothing more is written, and what was written stays.
     lab.ok(&lab.repo, &["init", "--feedback", "off"]);
