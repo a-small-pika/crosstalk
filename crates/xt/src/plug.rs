@@ -719,14 +719,22 @@ fn plug_in_queue(repo: &Repo, root: &Path, name: &str, options: &PlugOptions) ->
     // Checks build, and a build that fills the volume fails half-way: give
     // back room that builds took for speed first, and say so plainly when
     // even that is not enough.
-    if let Some(room) = crate::housekeep::make_room(repo, None) {
+    let room = crate::housekeep::make_room(repo, None, crate::housekeep::Need::Passing);
+    if let Some(room) = &room {
         eprintln!("crosstalk: {}", room.describe());
-        if room.free_after < FLOOR {
+    }
+    // Also while room-making backs off after a pass that gave back little.
+    let free = match &room {
+        Some(room) => Some(room.free_after),
+        None => crate::volume::space(repo).map(|s| s.free),
+    };
+    if let Some(free) = free {
+        if free < FLOOR {
             bail!(
                 "the wires' volume has only {} free, too little to build the checks in, and nothing more could be removed \
                  by itself. Nothing was run and trunk was not changed: the work in this wire is not at fault. \
                  Free room (`xt status` and `xt du` show what holds it), then plug again.",
-                crate::repo::human(room.free_after)
+                crate::repo::human(free)
             );
         }
     }
@@ -853,7 +861,7 @@ fn in_lane(job: &Job, lane: &Path, commit: Option<&str>, made: &wire::Materializ
             // and run the check once more if that made a difference.
             let before = crate::fsclone::volume_info(lane).map(|v| v.free).unwrap_or(0);
             let mut freed = crate::housekeep::trim_target(&lane.join("target"), Some(crate::housekeep::DORMANT));
-            if let Some(room) = crate::housekeep::make_room(repo, None) {
+            if let Some(room) = crate::housekeep::make_room(repo, None, crate::housekeep::Need::Now) {
                 freed.add(room.freed);
             }
             let after = crate::fsclone::volume_info(lane).map(|v| v.free).unwrap_or(0);
@@ -887,7 +895,7 @@ fn in_lane(job: &Job, lane: &Path, commit: Option<&str>, made: &wire::Materializ
         ran.push(CheckRun { command: check.run.clone(), seconds, passed, log: log.clone(), runs, failures, own });
         if !passed {
             job.record(if volume_full { "volume_full" } else { "failed" }, &merged, &ran, &cov, &build_output);
-            let history = checks::history_line(repo, &check.run);
+            let history = checks::history_line(repo, &check.run, job.name, &merged);
             let flaky = match (runs > 1, failures < runs) {
                 (true, true) => format!(
                     "\nFlaky: it failed {failures} of {runs} runs on the same merged result, so it does not land: a failure \

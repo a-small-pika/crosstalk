@@ -153,28 +153,50 @@ fn passes_on(name: &str) -> bool {
     PASSERS_ON.contains(&name.strip_suffix(".exe").unwrap_or(&name))
 }
 
+/// Programs that run scripts or tasks: an agent may run `xt` through one (a
+/// helper script, a task runner), or be one itself (an agent written for
+/// Node), so they count as the agent but do not end the search for what an
+/// agent said about itself.
+const RUNNERS: [&str; 18] = [
+    "python", "python3", "pythonw", "py", "node", "bun", "deno", "ruby", "perl", "uv", "uvx", "npm", "npx", "pnpm",
+    "cargo", "make", "just", "java",
+];
+
+/// Whether `name` is a program that runs scripts (see [`RUNNERS`]).
+pub fn runs_scripts(name: &str) -> bool {
+    let name = name.to_lowercase();
+    RUNNERS.contains(&name.strip_suffix(".exe").unwrap_or(&name))
+}
+
 /// The agent this process was run by, found once per process. `None` when a
 /// process on the way has ended, or where processes cannot be read.
 pub fn agent() -> Option<Agent> {
-    static AGENT: std::sync::OnceLock<Option<Agent>> = std::sync::OnceLock::new();
-    AGENT
-        .get_or_init(|| {
-            let _t = crate::trace::span("agent process");
-            let chain = imp::ancestors();
-            // (pid, name, started), this process first.
-            for pair in chain.windows(2) {
-                let (child, parent) = (&pair[0], &pair[1]);
-                // A newer process given the number of one that has ended.
-                if parent.2 > child.2 + 1 {
-                    return None;
-                }
-                if !passes_on(&parent.1) {
-                    return Some(Agent { pid: parent.0, name: parent.1.clone(), started: parent.2 });
-                }
+    agents().first().cloned()
+}
+
+/// Every program above this `xt` that is not a shell or launcher, nearest
+/// first: the agent, and what runs it. A script an agent runs (`python
+/// helper.py`, which then runs `xt`) is nearest, and the agent further up,
+/// so what the agent said about itself is looked for all the way up.
+pub fn agents() -> &'static [Agent] {
+    static AGENTS: std::sync::OnceLock<Vec<Agent>> = std::sync::OnceLock::new();
+    AGENTS.get_or_init(|| {
+        let _t = crate::trace::span("agent process");
+        let chain = imp::ancestors();
+        let mut out = Vec::new();
+        // (pid, name, started), this process first.
+        for pair in chain.windows(2) {
+            let (child, parent) = (&pair[0], &pair[1]);
+            // A newer process given the number of one that has ended.
+            if parent.2 > child.2 + 1 {
+                break;
             }
-            None
-        })
-        .clone()
+            if !passes_on(&parent.1) {
+                out.push(Agent { pid: parent.0, name: parent.1.clone(), started: parent.2 });
+            }
+        }
+        out
+    })
 }
 
 /// The agent session a process belongs to: its `XT_SESSION` variable, which

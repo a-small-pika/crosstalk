@@ -387,9 +387,10 @@ xt plug --dry-run
 A failed check can be run again on the same merged result to tell a flaky check from
 a failing one: `xt plug --retries 2`. A check that failed once still fails the plug,
 and the result says whether it failed every run or only some. Every failure also says
-how often that check has failed in earlier plugs and in which wires: one that fails
-for several wires is likely failing on trunk too. `xt doctor` lists each check that
-has failed.
+how often that check has failed in earlier plugs and in which wires, and what that
+suggests: when it passed in the plug before, the failure most likely comes from the
+wire's own changes; when other wires have failed it since it last passed, it is likely
+failing on trunk too. `xt doctor` lists each check that has failed.
 
 What was verified outside the checks (a long run's log, timings before and after,
 picture diffs) can be kept with the landing as evidence:
@@ -767,7 +768,9 @@ path, which keeps its `target` from build to build, whichever wire asked:
   in the wire. A wire goes back to the slot it used last when that slot is free.
 - Files the command changes or makes outside `target` (a formatter's edits, test
   output, snapshot files) are copied back into the wire, unless the wire's copy
-  changed while the command ran; it says which.
+  changed while the command ran; it says which, and the last line, the one that says
+  how the command ended, names them again, with the new ones Git does not track,
+  which `xt wire drop` would otherwise refuse the wire for.
 - What the build makes stays in the slot's folder. Run what you built through
   `xt build` as well (`xt build -- cargo test ...`, `xt build -- cargo run ...`).
 - `xt build --take <path> -- cargo build ...` copies a built file or folder into the
@@ -960,18 +963,27 @@ and removes kept compiles of wires that are gone (see [Warm builds](#warm-builds
 sessions in every wire's `target`.
 
 **When the volume is short.** Build data that makes builds fast is kept while there is
-room for it. When the wires' volume falls below its warning level (`xt init
---min-free-gb`; by default 15% of a volume of its own), `xt build`, `xt plug`,
-`xt gc` and `xt cache --trim` give room back until it is 2 GB above that level:
+room for it. Below the wires' volume's warning level (`xt init --min-free-gb`; by
+default 15% of a volume of its own), `xt status` and `xt doctor` warn, and `xt gc` and
+`xt cache --trim` give room back. Below half of that level, `xt build` and `xt plug`
+do it by themselves too. They remove until the volume is 2 GB above the warning level:
 compiles kept for wires that are gone first, then kept compiles and the build slots'
 crate folders by when each was last used, oldest first. Nothing used in the last hour
 is removed, nor anything in a slot that is building. Whole build profiles (`target/<profile>`)
-nothing has built in for a day go first. A plug that finds the volume
-short does this before it starts its checks, and refuses with a plain message when it
-still has under 2 GB. A check that stops because the volume filled up is not reported
-as a failed check: the plug gives back room and runs it once more, and if that is not
-enough it says the volume filled up and that the work is not at fault, and `xt status`
-says the same.
+nothing has built in for a day go first. A plug does this before it starts its checks,
+and refuses with a plain message when the volume has under 2 GB. A check that stops
+because the volume filled up is not reported as a failed check: the plug gives back
+room and runs it once more, and if that is not enough it says the volume filled up
+and that the work is not at fault, and `xt status` says the same.
+
+Removal goes in batches of about 2 GB, each judged by the room it really gave back once
+the file system has freed it. Kept compiles share their blocks with the build output
+they were cloned from, so while a slot still holds that output, removing them frees
+almost nothing. A batch that gives back less than a quarter of what it removed ends
+the kept compiles' turn, and such a batch of crate folders ends the pass, which then
+says that what is left is in use. After a pass that ended short, builds and plugs do
+not try again for 30 minutes unless the volume has lost another 2 GB, so a volume
+filled with what is in use is not stripped of build state again and again for little.
 
 `xt wire drop <name>...` removes wires, each on its own, so one that is refused stops
 none of the others:
@@ -1082,7 +1094,7 @@ back into a report). `xt doctor` says whether feedback is on and how many entrie
 |---|---|
 | WorktreeCreate | Creates the wire when Claude Code asks for a worktree, signed with the session |
 | WorktreeRemove | Removes it, unless it still holds work |
-| SessionStart | Tells the agent where it is, the main rules, and which notes and open tasks exist; asks for the wire's description when it has none, and for the model when it is not known; where feedback is on, says how to write it; gives the session's shell `XT_SESSION` and `XT_TRANSCRIPT` |
+| SessionStart | Tells the agent where it is, the main rules, and which notes and open tasks exist; asks for the wire's description when it has none, and for the model when it is not known; where feedback is on, says how to write it; gives the session's shell `XT_SESSION` and `XT_TRANSCRIPT`, rewriting its own block of Claude Code's environment file each time, so a session resumed many times does not pile up copies |
 | PreToolUse, for Edit and Write | Makes a protected file editable before the tool touches it. In a session that works in a wire, refuses an edit aimed at the main folder, and names the same file in the wire |
 | PreToolUse, for Bash and PowerShell | Refuses, saying what to do instead: `git stash` (use `xt checkpoint`); deleting a wire's folder by hand (use `xt wire drop`); the owner's set-up and housekeeping commands; stopping a process of another agent session that is still running; `xt wire new` without a description, and `xt plug` from a wire that has none; a command that points Cargo's build folder outside the wire |
 | PostToolUse, for Edit and Write | Checkpoints the wire in the background |
@@ -1295,7 +1307,7 @@ and letter works with the existing settings; bases are rebuilt when next needed.
 | `xt whoami` | Shows, or with `--model`, `--session`, `--transcript` keeps, who is recorded as writing |
 | `xt sync` | Merges the latest trunk into the wire. `--from <wire, branch or commit>` merges that instead |
 | `xt own <path>...` | Makes protected paths editable. `--deep`, `--for <ref>` |
-| `xt build -- <command>` | Runs a command in a build slot, in the order asked; with warm builds on, `cargo` from a wire runs in the slot's warm folder, and `--take <path>[=<where>]` copies a built file into the wire. Ends with a line saying how the command ended. `--queue` shows the line with time estimates; `--exclusive` takes every slot and reports other processes' load; `--max-hold <time>` stops a command that runs too long; `--here`, `--warm`, `--warm-up`; `--trim` and `--trim-all` trim the slots' warm folders; `--repo <folder>` from outside the repository |
+| `xt build -- <command>` | Runs a command in a build slot, in the order asked; with warm builds on, `cargo` from a wire runs in the slot's warm folder, and `--take <path>[=<where>]` copies a built file into the wire. Ends with a line saying how the command ended and naming the files copied back into the wire. `--queue` shows the line with time estimates; `--exclusive` takes every slot and reports other processes' load; `--max-hold <time>` stops a command that runs too long; `--here`, `--warm`, `--warm-up`; `--trim` and `--trim-all` trim the slots' warm folders; `--repo <folder>` from outside the repository |
 | `xt lock <name> -- <command>` | Runs a command while holding a named lock |
 | `xt search <words>` | Finds words and declared names in trunk, every wire and the notes. `--what`, `--in`, `--limit` |
 | `xt index` | Brings the search index up to date and shows what it holds. `--rebuild`, `--skipped` |

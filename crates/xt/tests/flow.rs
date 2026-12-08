@@ -3299,10 +3299,12 @@ fn a_flaky_check_is_told_from_a_failing_one_and_still_does_not_land() {
     let said = text(&out);
     assert!(said.contains("Flaky: it failed 1 of 3 runs"), "{said}");
 
-    // Without retries a second failure says how often the check failed before.
+    // Without retries a second failure says how often the check failed
+    // before, leaving out this plug, and that only this wire failed it.
     let _ = fs::remove_file(&flag);
     let again = text(&lab.xt(&wire, &["plug", "--keep-wire"]));
-    assert!(again.contains("failed in 2 of the last 2 plugs"), "{again}");
+    assert!(again.contains("it also failed in this wire's last plug that ran it"), "{again}");
+    assert!(!again.contains("likely on trunk"), "{again}");
     assert!(lab.ok(&lab.repo, &["doctor"]).contains("failed in 2 of the last 2 plugs"));
 }
 
@@ -3660,4 +3662,18 @@ fn feedback_is_written_only_where_the_owner_turned_it_on() {
     lab.ok(&lab.repo, &["init", "--feedback", "off"]);
     assert!(!lab.xt(&lab.repo, &["feedback", "add", "--kind", "idea", story]).status.success());
     assert!(lab.ok(&lab.repo, &["feedback", "list", "--all"]).contains("f2"));
+}
+
+#[test]
+fn a_registration_left_by_a_gone_folder_does_not_stop_a_new_wire() {
+    let lab = Lab::new("stale-registration");
+    lab.ok(&lab.repo, &["init"]);
+    // As after the wires' volume was made again: Git still holds a locked
+    // registration whose folder is gone, which `worktree add` refuses.
+    let path = lab.repo.join(".claude").join("worktrees").join("again");
+    lab.git(&lab.repo, &["worktree", "add", "--lock", "--detach", &path.to_string_lossy(), "HEAD"]);
+    fs::remove_dir_all(&path).unwrap();
+    let wire = lab.wire("again");
+    assert_eq!(lab.git(&wire, &["branch", "--show-current"]), "wire/again");
+    assert_eq!(lab.git(&wire, &["status", "--porcelain"]), "");
 }

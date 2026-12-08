@@ -295,6 +295,9 @@ pub struct Warm {
     pub ran_in: PathBuf,
     /// Files copied back into the wire.
     pub copied: Vec<String>,
+    /// Those of them the wire did not have before: test output or leftovers
+    /// as often as wanted files, and untracked until someone decides.
+    pub new: Vec<String>,
     /// Files the command changed that the wire had changed meanwhile, left alone.
     pub skipped: Vec<String>,
 }
@@ -340,7 +343,7 @@ pub fn run(
     // Back into the wire, unless the wire changed the file meanwhile: an
     // uncommitted file whose time moved, a committed one written since the
     // look, or one the commit has that is gone from the wire.
-    let mut warm = Warm { folder: at.clone(), ran_in: run_at, copied: Vec::new(), skipped: Vec::new() };
+    let mut warm = Warm { folder: at.clone(), ran_in: run_at, copied: Vec::new(), new: Vec::new(), skipped: Vec::new() };
     let gone: Vec<String> = changed
         .iter()
         .filter(|rel| !before.iter().any(|(r, _)| r == *rel) && modified(&root.join(rel)).is_none())
@@ -361,6 +364,8 @@ pub fn run(
             continue;
         }
         let (from, to) = (at.join(&rel), root.join(&rel));
+        // Not in the wire, and not in what the command was given: it made it.
+        let is_new = now.is_none() && gone.iter().position(|g| *g == rel).is_some_and(|i| !gone_had[i]);
         let copied = (|| -> Result<()> {
             let parent = Path::new(&rel).parent().unwrap_or(Path::new(""));
             // A linked folder or a protected file becomes the wire's own first.
@@ -376,11 +381,43 @@ pub fn run(
             Ok(())
         })();
         match copied {
-            Ok(()) => warm.copied.push(rel),
+            Ok(()) => {
+                if is_new {
+                    warm.new.push(rel.clone());
+                }
+                warm.copied.push(rel)
+            }
             Err(_) => warm.skipped.push(rel),
         }
     }
     Ok((code, warm))
+}
+
+/// For the last line of `xt build`, which is the one read: what came back
+/// into the wire, or nothing.
+pub fn summary(w: &Warm) -> String {
+    if w.copied.is_empty() && w.skipped.is_empty() {
+        return String::new();
+    }
+    let names = |v: &[String]| {
+        let mut s = v.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+        if v.len() > 3 {
+            s.push_str(&format!(" and {} more", v.len() - 3));
+        }
+        s
+    };
+    let mut parts = Vec::new();
+    if !w.copied.is_empty() {
+        let new = match w.new.len() {
+            0 => String::new(),
+            n => format!(", {n} of them new and untracked ({})", names(&w.new)),
+        };
+        parts.push(format!("copied back {} file(s) ({}){new}", w.copied.len(), names(&w.copied)));
+    }
+    if !w.skipped.is_empty() {
+        parts.push(format!("left {} the wire changed meanwhile in the build folder", w.skipped.len()));
+    }
+    format!("; {}", parts.join("; "))
 }
 
 /// Warm every slot's folder at once, ahead of time: run `command` in each,
@@ -476,6 +513,13 @@ pub fn describe(w: &Warm) -> String {
     let mut out = String::new();
     if !w.copied.is_empty() {
         out.push_str(&format!("crosstalk: copied back into this wire what the command changed: {}\n", some(&w.copied)));
+    }
+    if !w.new.is_empty() {
+        out.push_str(&format!(
+            "crosstalk: new in this wire, made by the command: {}. If that is test output, delete it or have Git ignore it: \
+             an untracked file keeps the wire from being dropped.\n",
+            some(&w.new)
+        ));
     }
     if !w.skipped.is_empty() {
         out.push_str(&format!(

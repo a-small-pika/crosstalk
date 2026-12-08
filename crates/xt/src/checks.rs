@@ -223,9 +223,9 @@ impl History {
         if self.flaky > 0 {
             out.push_str(&format!(", {} of them flaky (failed and passed on the same merge)", self.flaky));
         }
-        if self.failed_wires.len() > 1 {
+        if !self.failed_wires.is_empty() {
             out.push_str(&format!(
-                ", in {} different wires ({}): a failure that follows no one wire is likely on trunk too",
+                ", in {} wire(s) ({})",
                 self.failed_wires.len(),
                 self.failed_wires.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
             ));
@@ -234,11 +234,64 @@ impl History {
     }
 }
 
-/// The record of one check, as a line to add to a failure, or nothing.
-pub fn history_line(repo: &Repo, command: &str) -> String {
-    match history(repo).into_iter().find(|h| h.command == command) {
-        Some(h) if h.failed > 0 => format!("\nIts record: {}.", h.describe()),
-        _ => String::new(),
+/// What the record says about a check that just failed in the plug of
+/// `wire`, whose merged commit is `commit` (that plug's own record is left
+/// out). Only the runs since the check last passed tell where a failure
+/// comes from: when it passed last time, the failure most likely comes from
+/// this wire; when other wires have failed it since, trunk is likely at
+/// fault. A rate over months says neither.
+pub fn history_line(repo: &Repo, command: &str, wire: &str, commit: &str) -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let all = records(repo);
+    let mut earlier: Vec<(&Record, &CheckRun)> = Vec::new();
+    for r in all.iter().rev().filter(|r| r.commit != commit && r.state != "volume_full") {
+        if let Some(c) = r.checks.iter().find(|c| c.command == command) {
+            earlier.push((r, c));
+        }
+    }
+    failure_context(&earlier, wire, now)
+}
+
+/// [`history_line`] on the earlier runs of one check, newest first.
+pub fn failure_context(earlier: &[(&Record, &CheckRun)], wire: &str, now: u64) -> String {
+    let passed = |c: &CheckRun| c.passed && c.failures == 0;
+    let Some((last, last_run)) = earlier.first() else { return String::new() };
+    if passed(last_run) {
+        return format!(
+            "\nIts record: it passed in the last plug that ran it ({}, {} ago), so this failure most likely comes from \
+             this wire's changes.",
+            match last.wire == wire {
+                true => "this wire's own earlier plug".to_string(),
+                false => format!("wire {}", last.wire),
+            },
+            ago(now.saturating_sub(last.when_unix))
+        );
+    }
+    // The failures since it last passed.
+    let streak: Vec<&(&Record, &CheckRun)> = earlier.iter().take_while(|(_, c)| !passed(c)).collect();
+    let mut others: Vec<&str> = Vec::new();
+    for (r, _) in &streak {
+        if r.wire != wire && !others.contains(&r.wire.as_str()) {
+            others.push(&r.wire);
+        }
+    }
+    let since = match earlier.iter().find(|(_, c)| passed(c)) {
+        Some((r, _)) => format!("since it last passed {} ago", ago(now.saturating_sub(r.when_unix))),
+        None => "and it has not passed in any plug on record".to_string(),
+    };
+    let plugs = |n: usize| match n {
+        1 => "plug".to_string(),
+        n => format!("{n} plugs"),
+    };
+    match others.is_empty() {
+        true => format!("\nIts record: it also failed in this wire's last {} that ran it, {since}.", plugs(streak.len())),
+        false => format!(
+            "\nIts record: it has failed in {} earlier {} {since}, in other wires too ({}): a failure that follows \
+             no one wire is likely on trunk.",
+            streak.len(),
+            if streak.len() == 1 { "plug" } else { "plugs" },
+            others.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+        ),
     }
 }
 
@@ -404,6 +457,40 @@ mod tests {
         assert!(!limited.applies(&changed));
         assert!(limited.applies(&["samples/demo/a.cfg".to_string()]));
         assert!(Check::limited(" , ", "cargo run").is_err());
+    }
+
+    fn plug(wire: &str, when_unix: u64, passed: bool) -> Record {
+        serde_json::from_value(serde_json::json!({
+            "when_unix": when_unix, "wire": wire, "state": if passed { "landed" } else { "failed" },
+            "commit": format!("{wire}{when_unix}"), "onto": "t", "ms": 1,
+            "checks": [{ "command": "cargo test", "seconds": 5, "passed": passed, "runs": 1, "failures": u32::from(!passed) }],
+        }))
+        .unwrap()
+    }
+
+    fn context(records: &[Record], wire: &str) -> String {
+        let earlier: Vec<(&Record, &CheckRun)> = records.iter().rev().map(|r| (r, &r.checks[0])).collect();
+        failure_context(&earlier, wire, 10_000)
+    }
+
+    #[test]
+    fn a_failure_is_put_on_trunk_only_when_other_wires_failed_since_it_passed() {
+        // One agent's report: an old failure in another wire, then many passes.
+        let mut records = vec![plug("parser-fix", 100, false)];
+        records.extend((0..80).map(|i| plug("other", 200 + i, true)));
+        let said = context(&records, "menu-rework");
+        assert!(said.contains("passed in the last plug") && said.contains("this wire's changes"), "{said}");
+        assert!(!said.contains("trunk"), "{said}");
+        // Another wire failed since the last pass: likely trunk.
+        records.push(plug("b", 9_000, false));
+        let said = context(&records, "menu-rework");
+        assert!(said.contains("likely on trunk") && said.contains("(b)"), "{said}");
+        // Only this wire failed since: not trunk.
+        records.push(plug("c", 9_100, true));
+        records.push(plug("menu-rework", 9_200, false));
+        let said = context(&records, "menu-rework");
+        assert!(said.contains("this wire's last plug that ran it") && !said.contains("trunk"), "{said}");
+        assert_eq!(context(&[], "x"), "");
     }
 
     #[test]

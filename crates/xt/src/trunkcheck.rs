@@ -82,9 +82,10 @@ pub fn prepare(repo: &Repo, at: &Path, commit: &str) -> Result<()> {
         seed(repo, at);
         return Ok(());
     }
-    if registered {
-        let _ = git(&repo.main, ["worktree", "remove", "--force", "--force", &at.to_string_lossy()]);
-    }
+    // Also when the listing missed it: a registration whose folder has gone
+    // (a rebuilt volume) is locked, and stops `worktree add` below. Removing
+    // a path Git does not know is a harmless error.
+    let _ = git(&repo.main, ["worktree", "remove", "--force", "--force", &at.to_string_lossy()]);
     if at.exists() {
         crate::wire::remove_worktree(repo, at).ok();
         let _ = fs::remove_dir_all(at);

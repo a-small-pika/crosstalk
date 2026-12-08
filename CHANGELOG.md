@@ -3,6 +3,47 @@
 Crosstalk is a preview. Versions before 1.0 may change commands and the layout of
 `.git\crosstalk` between minor versions; the notes below say when one does.
 
+## 0.9.2
+
+- **The session's environment file stays one block:** Claude Code reuses one
+  environment file across a session's resumes and compactions, and the session-start
+  hook added its lines to it each time. In a long session it grew past what the shell
+  on Windows accepts, and every Bash command was refused. The hook now rewrites its
+  own block, marked with a begin and an end line, and drops copies of its lines that
+  older versions left.
+- **Giving back room no longer strips build state for nothing:** kept compiles share
+  their blocks with the slots' build output, so removing them freed little, and below
+  the warning level every build and plug removed more: thousands of compiles and
+  hundreds of crate folders of incremental state went for a few gigabytes, and builds
+  became minutes slower. Builds and plugs now act by themselves only below half the
+  warning level (`xt gc` and `xt cache --trim` still act below it); they remove in
+  batches, each judged by the room it really gave back once the file system freed it,
+  and stop when a batch gives back less than a quarter of what it removed. After a
+  pass that ended short they leave it for 30 minutes, unless the volume loses another
+  2 GB. A plug still refuses to start with under 2 GB free.
+- **A registration left by a gone folder no longer stops a wire or a build:** after
+  the wires' volume was made again, Git still held registrations of folders that were
+  gone, and refused to add one at the same path ("missing but locked worktree"). The
+  first build in a slot failed this way, and `xt wire new` would too. Build slots and
+  the trunk-check folder now always clear the registration first, and `xt wire new`
+  clears one whose folder is gone and tries again.
+- **A failed check's record points the right way:** a check that failed because of the
+  wire's own change was reported as "likely on trunk too" when one other wire had
+  failed it days before. The record now says the failure most likely comes from the
+  wire's changes when the check passed in the plug before, and points to trunk only
+  when other wires have failed it since it last passed.
+- **`xt build` repeats what it copied back:** the line that says how the command ended
+  now names the files copied back into the wire, and which of them are new and not
+  tracked by Git, which `xt wire drop` would refuse the wire for. The same note in the
+  middle of a long test run was easy to miss.
+- **Who you are is found through script runners:** a command run through a script
+  (`agent -> shell -> python -> xt`) did not find what `xt whoami` had kept for the
+  agent, so feedback and notes went unsigned. The lookup now walks past Python, Node,
+  Cargo and other runners to the agent.
+- **Debug builds of xt run:** `xt init` overflowed the main thread's 1 MB stack on
+  Windows in an unoptimised build, so the end-to-end tests failed unless run with
+  `--release`. xt now runs on a thread with a 32 MB stack.
+
 ## 0.9.1
 
 - **The disk holding the volume's file counts:** a volume that grows as used never

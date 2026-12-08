@@ -179,7 +179,21 @@ fn materialize_from(
         git(&repo.main, args)
     };
     let mut locked = outside;
-    if let Err(e) = add(outside) {
+    let mut tried = add(outside);
+    // Git still holds a registration for a folder that has gone, as after the
+    // wires' volume was made again: locked registrations survive `worktree
+    // prune`. Nothing can be in a folder that is not there: clear it, once.
+    if let Err(e) = &tried {
+        if stale_registration(&format!("{e:#}")) && !path.join(".git").exists() {
+            let _ = git(&repo.main, ["worktree", "remove", "--force", "--force", &path_s]);
+            if let Some(b) = branch {
+                // A branch the failed add left behind would stop it again.
+                let _ = git(&repo.main, ["branch", "-D", b]);
+            }
+            tried = add(outside);
+        }
+    }
+    if let Err(e) = tried {
         // A Git too old to lock while adding: add, then lock below.
         if !outside || !format!("{e:#}").contains("unknown option") {
             return Err(e);
@@ -282,6 +296,13 @@ fn materialize_from(
             Err(e)
         }
     }
+}
+
+/// Whether `worktree add` refused a path because Git still holds a
+/// registration for it whose folder is missing (locked or not).
+fn stale_registration(error: &str) -> bool {
+    let e = error.to_lowercase();
+    e.contains("missing but locked worktree") || e.contains("missing but already registered worktree")
 }
 
 /// Delete what is inside `dir` on every core at once, and then `dir` itself

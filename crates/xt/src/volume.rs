@@ -282,6 +282,11 @@ pub struct Space {
     /// The repository's warning level.
     pub minimum: u64,
     pub low: bool,
+    /// Below this (half the warning level) builds and plugs give back build
+    /// data by themselves. Between the two levels they only warn: what they
+    /// would remove is what keeps builds fast.
+    #[serde(default)]
+    pub act: u64,
     /// The virtual disk file the volume lives in, its size on the host disk,
     /// and how much that disk has free.
     pub file: Option<PathBuf>,
@@ -299,6 +304,12 @@ impl Space {
     /// its file is short.
     pub fn short(&self) -> bool {
         self.low || self.host_low
+    }
+
+    /// Whether builds and plugs should give back room in passing: the volume
+    /// is below the level where they act, or the disk holding its file is short.
+    pub fn needs_room(&self) -> bool {
+        self.free < self.act || self.host_low
     }
 }
 
@@ -331,7 +342,18 @@ pub fn space(repo: &crate::repo::Repo) -> Option<Space> {
         .and_then(|dir| crate::fsclone::volume_info(&dir).ok())
         .map(|h| h.free);
     let host_low = host_free.is_some_and(|h| h < HOST_MINIMUM);
-    Some(Space { low: v.free < minimum, root: v.root, free: v.free, total: v.total, minimum, file, file_bytes, host_free, host_low })
+    Some(Space {
+        low: v.free < minimum,
+        act: minimum / 2,
+        root: v.root,
+        free: v.free,
+        total: v.total,
+        minimum,
+        file,
+        file_bytes,
+        host_free,
+        host_low,
+    })
 }
 
 /// What to say about the volume's room, if anything: nothing while it has
@@ -361,9 +383,11 @@ pub fn advice(s: &Space) -> Vec<String> {
     ));
     out.push("`xt du` shows what each wire owns; `xt gc --landed` removes wires whose work has landed; `xt wire trim` drops build output that is cheap to make again.".into());
     out.push(
-        "Builds and plugs give back room by themselves when it is short: compiles the cache keeps and the build slots' incremental state, least recently used first. \
-         `xt cache --trim` and `xt build --trim` do it now; what is left is in use."
-            .into(),
+        format!(
+            "Builds and plugs give back room by themselves below {}: compiles the cache keeps and the build slots' incremental state, least recently used first, \
+             stopping when removing more would free little. `xt cache --trim` and `xt build --trim` do it now; what is left is in use.",
+            human(s.act)
+        ),
     );
     if let (Some(file), Some(host_free)) = (&s.file, s.host_free) {
         let host = file.parent().and_then(|p| crate::fsclone::volume_info(p).ok()).map(|v| v.root.display().to_string());

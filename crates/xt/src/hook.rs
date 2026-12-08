@@ -970,6 +970,54 @@ pub fn context_for(cwd: &Path, model_known: bool) -> Option<String> {
     Some(text)
 }
 
+const ENV_BEGIN: &str = "# crosstalk: begin (rewritten at each session start)";
+const ENV_END: &str = "# crosstalk: end";
+
+/// The session's environment file with xt's `lines` in it once: the block
+/// written before is replaced, and so are the unmarked lines older versions
+/// added for the same variables. What others wrote stays as it was.
+pub fn env_file_with(before: &str, lines: &str) -> String {
+    let ours: Vec<String> = lines
+        .lines()
+        .filter_map(|l| {
+            let l = l.trim();
+            l.strip_prefix("export ")
+                .and_then(|r| r.split_once('='))
+                .map(|(name, _)| format!("export {name}="))
+                .or_else(|| l.starts_with("unset ").then(|| l.to_string()))
+        })
+        .collect();
+    let mut out = String::new();
+    let mut inside = false;
+    for line in before.lines() {
+        let t = line.trim();
+        if t == ENV_BEGIN {
+            inside = true;
+            continue;
+        }
+        if t == ENV_END {
+            inside = false;
+            continue;
+        }
+        if inside || ours.iter().any(|o| t.starts_with(o.as_str()) || t == o) {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if !lines.is_empty() {
+        out.push_str(ENV_BEGIN);
+        out.push('\n');
+        out.push_str(lines);
+        if !lines.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(ENV_END);
+        out.push('\n');
+    }
+    out
+}
+
 /// `SessionStart`: tell the agent where it is.
 pub fn session_start() -> Result<()> {
     let input = read_input().unwrap_or(serde_json::Value::Null);
@@ -999,11 +1047,13 @@ pub fn session_start() -> Result<()> {
                 let _ = author_of(&repo, &input, "main").save(&repo);
             }
             let lines = crate::cache::shell_lines(&crate::cache::for_session(&repo)) + crate::cache::UNSET_TARGET_DIR + &who;
-            if !lines.is_empty() {
-                use std::io::Write;
-                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&file) {
-                    let _ = f.write_all(lines.as_bytes());
-                }
+            // The hook runs again on every resume and compaction, with the
+            // same file: replace what it wrote before, or the file grows
+            // until the shell cannot take it in.
+            let before = std::fs::read_to_string(&file).unwrap_or_default();
+            let after = env_file_with(&before, &lines);
+            if after != before {
+                let _ = crate::repo::atomic_write(&file, after.as_bytes());
             }
         }
     }
@@ -1516,6 +1566,19 @@ mod tests {
             let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
             assert_eq!(stops_in(line, powershell), (ids, names), "{line}");
         }
+    }
+
+    #[test]
+    fn the_session_env_file_holds_xts_lines_once() {
+        let lines = "export CARGO_HOME='X:/c'\nunset CARGO_TARGET_DIR\nexport XT_SESSION='s1'\n";
+        // An older version appended the same lines at every session start.
+        let old = format!("export OTHER=1\n{lines}{lines}export XT_SESSION='s0'\n");
+        let once = env_file_with(&old, lines);
+        assert_eq!(once, format!("export OTHER=1\n{ENV_BEGIN}\n{lines}{ENV_END}\n"));
+        // Run again (a resume, a compaction): nothing grows.
+        assert_eq!(env_file_with(&once, lines), once);
+        let later = env_file_with(&once, "export XT_SESSION='s2'\n");
+        assert_eq!(later, format!("export OTHER=1\n{ENV_BEGIN}\nexport XT_SESSION='s2'\n{ENV_END}\n"));
     }
 
     #[test]

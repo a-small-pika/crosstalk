@@ -126,10 +126,20 @@ pub fn session_running(state: &std::path::Path, session: &str, procs: &[crate::p
     seen.then_some(false)
 }
 
-/// What was last saved for the agent process that ran this command.
+/// What was last saved for the agent process that ran this command. Past a
+/// program that runs scripts (an agent's helper script between its shell and
+/// `xt`), the programs above it are asked too, a few at most.
 fn saved_by_agent(repo: Option<&Repo>) -> Option<Author> {
-    let (repo, agent) = (repo?, crate::procs::agent()?);
-    serde_json::from_slice(&std::fs::read(agent_file(repo, &agent)).ok()?).ok()
+    let repo = repo?;
+    for agent in crate::procs::agents().iter().take(4) {
+        if let Some(author) = std::fs::read(agent_file(repo, agent)).ok().and_then(|b| serde_json::from_slice(&b).ok()) {
+            return Some(author);
+        }
+        if !crate::procs::runs_scripts(&agent.name) {
+            break;
+        }
+    }
+    None
 }
 
 /// The session id Claude Code gives the commands it runs, and the path of

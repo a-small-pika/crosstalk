@@ -878,7 +878,14 @@ fn main() {
         eprintln!("xt: internal error: {text}");
     }));
     let started = std::time::Instant::now();
-    let outcome = run();
+    // On a thread of its own with room to spare: Windows gives the main
+    // thread 1 MB, and an unoptimised build's frames outgrow it at once.
+    let outcome = std::thread::Builder::new()
+        .name("xt".into())
+        .stack_size(32 << 20)
+        .spawn(run)
+        .map_err(anyhow::Error::from)
+        .and_then(|thread| thread.join().unwrap_or_else(|_| Err(anyhow::anyhow!("stopped on an internal error"))));
     trace::summary(started);
     match outcome {
         Ok(code) => std::process::exit(code),
@@ -1757,7 +1764,7 @@ fn run() -> Result<i32> {
             }
             if trim {
                 let freed = housekeep::trim_cache(&repo);
-                let room = housekeep::make_room(&repo, None);
+                let room = housekeep::make_room(&repo, None, housekeep::Need::Now);
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "freed": freed, "room": room }))?);
                 } else {
@@ -2071,6 +2078,7 @@ fn run() -> Result<i32> {
             // The limit is on holding the slots, so it starts once they are held.
             // Where the command ran, which is where `--take` reads from.
             let mut ran_in = cwd.clone();
+            let mut came_back = String::new();
             let code = match (warm, &wire_here) {
                 (true, Some((root, name))) => {
                     let index = held.iter().map(|s| s.index).min().unwrap_or(0);
@@ -2082,6 +2090,7 @@ fn run() -> Result<i32> {
                     );
                     let (code, done) = warm::run(&repo, root, name, index, &command, limit)?;
                     eprint!("{}", warm::describe(&done));
+                    came_back = warm::summary(&done);
                     ran_in = done.ran_in;
                     code
                 }
@@ -2149,7 +2158,7 @@ fn run() -> Result<i32> {
                     "crosstalk: xt build: the command passed, but a --take FAILED (exit 1) after {}",
                     slots::span(took)
                 ),
-                false => eprintln!("{}", slots::verdict(code, took, limit.is_some())),
+                false => eprintln!("{}{came_back}", slots::verdict(code, took, limit.is_some())),
             }
             return Ok(code);
         }

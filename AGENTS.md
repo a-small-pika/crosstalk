@@ -59,8 +59,8 @@ Built:
   in `trunkcheck.rs`). A landing names the changed files no limited check covered;
   a wire's own checks (`xt wire checks`, `plug --check`) run beside the repository's;
   `--retries` tells a flaky check from a failing one, and every failure carries that
-  check's history (`checks::history`); `--evidence` and `xt evidence` keep files with
-  a landing (`evidence.rs`).
+  check's history and what it suggests (`checks::history_line`, `failure_context`);
+  `--evidence` and `xt evidence` keep files with a landing (`evidence.rs`).
 - **Sharing the machine:** `xt build` (build slots, `--exclusive` for every slot,
   with the load of other processes meanwhile from the job's CPU accounting
   (`procs::contamination`), `--max-hold`, `--repo` from outside the repository,
@@ -87,7 +87,8 @@ Built:
   for Bash and PowerShell, one refuses what breaks other wires (`git stash`, deleting a
   wire by hand, owner commands, stopping another live session's process, undescribed
   wires, a `CARGO_TARGET_DIR` outside the wire) and one explains a write refused by a
-  read-only link; for edits, one refuses an edit of the main folder from a wire), the
+  read-only link; for edits, one refuses an edit of the main folder from a wire;
+  session start rewrites its block of Claude Code's environment file, `ENV_BEGIN`), the
   MCP server (`xt mcp`), and an Antigravity plugin
   that starts it (`xt agents install --antigravity`, in `.agents/plugins/crosstalk`).
   Where the owner turns it on (`xt init --feedback on`), agents write feedback on
@@ -127,9 +128,13 @@ Built:
   crate), the newest two versions are kept and older ones go once idle for an hour
   (`rustcache::orphans`, `VERSIONS`). A dropped wire's own kept
   compiles go with it (`rustcache::forget_owner`; owners in `meta.json` and the book's
-  `owners` table). Below the volume's warning level (`min_free_gb`), builds, plugs,
-  `xt gc` and `xt cache --trim` remove kept compiles and slot crate folders least
-  recently used first until 2 GB above it (`housekeep::make_room`). When the disk
+  `owners` table). Below the volume's warning level (`min_free_gb`), `xt gc` and
+  `xt cache --trim`, and below half of it (`volume::Space::act`) builds and plugs,
+  remove kept compiles and slot crate folders least recently used first until 2 GB
+  above it (`housekeep::make_room`), in batches judged by the room each really gave
+  back (`housekeep::poor_batch`): kept compiles share blocks with slot output, so a
+  pass stops when removing frees little, and builds and plugs back off for 30 minutes
+  after a pass that ended short (`state/room.json`). When the disk
   holding the volume's file has under 20 GB free (`volume::Space::host_low`), the
   file cannot shrink by itself, so the same removes everything idle for a day. A check that stops
   on a full disk is reported as that (`volume_full`), and run once more after making

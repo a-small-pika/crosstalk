@@ -34,10 +34,12 @@
 //! A crate folder goes once the same crate has been compiled in another
 //! folder a day after it was last written, and a whole profile once nothing
 //! has built in it for three days (`PROFILE_IDLE`). Beyond that, only room
-//! decides: when the volume falls below its warning level, the least recently
-//! used kept compiles and crate folders go first, and nothing used in the
-//! last hour, until it is back above it. Spare room is used for speed, and
-//! given back when work needs it.
+//! decides: when the volume falls below half its warning level, the least
+//! recently used kept compiles and crate folders go first, and nothing used
+//! in the last hour, until it is back above the warning level or removing
+//! more gives back little (kept compiles share their blocks with build
+//! folders, so removing them can free nothing). Between the two levels xt
+//! only warns. Spare room is used for speed, and given back when work needs it.
 //!
 //! When the volume lives in a file that grows as it is used, the disk holding
 //! that file counts too: the file never shrinks by itself, so a host disk
@@ -412,7 +414,7 @@ pub fn after_build_global(repo: &Repo, already_trimmed: Option<usize>) -> (Freed
     };
     let mut out = Freed::default();
     let is_due = due(repo);
-    let low = crate::volume::space(repo).is_some_and(|s| s.short());
+    let low = crate::volume::space(repo).is_some_and(|s| s.needs_room());
     if is_due && !low {
         out.add(trim_cache(repo));
         // Trim other idle slots one at a time, only while nobody is waiting in
@@ -428,8 +430,20 @@ pub fn after_build_global(repo: &Repo, already_trimmed: Option<usize>) -> (Freed
             }
         }
     }
-    let room = if low { make_room(repo, None) } else { None };
+    let room = if low { make_room(repo, None, Need::Passing) } else { None };
     (out, room)
+}
+
+/// Why room is made, which decides from what level and how soon again.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Need {
+    /// In passing, by a build or a plug: only below the level where they act
+    /// (`volume::Space::act`), and not again soon after a pass that ended
+    /// short, unless room has fallen further since.
+    Passing,
+    /// Now: a check stopped on a full disk, or the owner asked
+    /// (`xt gc`, `xt cache --trim`). From the warning level, whatever came before.
+    Now,
 }
 
 /// What making room did.
@@ -445,6 +459,10 @@ pub struct Room {
     /// below its own warning level.
     #[serde(default)]
     pub host_free: Option<u64>,
+    /// It stopped because removing more gave back little room: what is left
+    /// shares its blocks with build folders that are kept.
+    #[serde(default)]
+    pub little_back: bool,
 }
 
 impl Room {
@@ -460,17 +478,82 @@ impl Room {
                 human(self.free_after)
             );
         }
+        let stopped = match (self.little_back, self.free_after < self.wanted) {
+            (true, _) => ", still short: removing more would give back little, because what is left shares its \
+                 blocks with build folders that are kept. Builds and plugs will not try again for half an hour unless \
+                 room falls further; removing wires (`xt gc --landed`, `xt du` shows what each owns) frees real room",
+            (false, true) => ", still short",
+            (false, false) => "",
+        };
         format!(
-            "The wires' volume had {} free, below its warning level; {what}. It now has {} free{}.",
+            "The wires' volume had {} free, below its warning level; {what}. It now has {} free{stopped}.",
             human(self.free_before),
             human(self.free_after),
-            if self.free_after < self.wanted { ", still short" } else { "" }
         )
     }
 }
 
 fn free_now(repo: &Repo) -> u64 {
     crate::fsclone::volume_info(&repo.cfg.wires_root).map(|v| v.free).unwrap_or(u64::MAX)
+}
+
+/// Free room once the file system has caught up. ReFS gives back the room of
+/// deleted files seconds later, so a reading taken at once says too little,
+/// and acting on it removes more than needed. Waits at least half a second
+/// and at most three, until two readings in a row agree.
+fn settled_free(repo: &Repo) -> u64 {
+    let mut last = free_now(repo);
+    if last == u64::MAX {
+        return last;
+    }
+    for step in 0..12 {
+        std::thread::sleep(Duration::from_millis(250));
+        let now = free_now(repo);
+        if step >= 1 && now <= last {
+            return now.max(last);
+        }
+        last = last.max(now);
+    }
+    last
+}
+
+/// A batch of removals is judged once it is this large by file size...
+const BATCH: u64 = 2 << 30;
+/// ...or this many items, whichever comes first.
+const BATCH_ITEMS: usize = 64;
+/// A batch that gave back less than one part in this many of its size by
+/// file size freed mostly blocks that other files still hold.
+const POOR: u64 = 4;
+/// After a pass that ended short, builds and plugs leave room alone this
+/// long, unless room falls by more than [`FALLEN`] since.
+const BACK_OFF: Duration = Duration::from_secs(30 * 60);
+const FALLEN: u64 = 2 << 30;
+
+#[derive(Serialize, serde::Deserialize)]
+struct LastPass {
+    at_unix: u64,
+    free_after: u64,
+    short: bool,
+}
+
+fn last_pass_file(repo: &Repo) -> PathBuf {
+    repo.state.join("room.json")
+}
+
+/// Whether a pass in passing should wait: the last one ended short a short
+/// while ago, and room has not fallen much since.
+fn backing_off(repo: &Repo, free: u64) -> bool {
+    let Some(last) = fs::read(last_pass_file(repo)).ok().and_then(|b| serde_json::from_slice::<LastPass>(&b).ok()) else {
+        return false;
+    };
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    last.short && now.saturating_sub(last.at_unix) < BACK_OFF.as_secs() && free.saturating_add(FALLEN) > last.free_after
+}
+
+/// Whether a batch that removed `removed` bytes by file size and gave back
+/// `gained` freed mostly shared blocks.
+pub fn poor_batch(removed: u64, gained: u64) -> bool {
+    removed >= (256 << 20) && gained < removed / POOR
 }
 
 /// When the wires' volume is below its warning level, give back room that
@@ -484,10 +567,21 @@ fn free_now(repo: &Repo) -> u64 {
 /// volume cannot be measured against it (the file does not shrink until
 /// `xt volume compact`), so everything above that has not been used for a
 /// day goes, keeping the file from growing further.
-/// `holding` is the slot the caller holds. `None` when there is room.
-pub fn make_room(repo: &Repo, holding: Option<usize>) -> Option<Room> {
+/// Removal goes in batches, and each batch is judged by the room it really
+/// gave back: kept compiles are clones of build output, so while a build
+/// folder holds the same output, removing them frees nothing but the cache.
+/// A poor batch ends the kept compiles' turn, and a poor batch without them
+/// ends the pass ([`Room::little_back`]).
+///
+/// `holding` is the slot the caller holds. `None` when there is room, or
+/// (in passing) while backing off after a pass that ended short.
+pub fn make_room(repo: &Repo, holding: Option<usize>, need: Need) -> Option<Room> {
     let space = crate::volume::space(repo)?;
-    if !space.short() {
+    let go = match need {
+        Need::Passing => space.needs_room() && !backing_off(repo, space.free),
+        Need::Now => space.short(),
+    };
+    if !go {
         return None;
     }
     let wanted = match space.host_low {
@@ -536,38 +630,68 @@ pub fn make_room(repo: &Repo, holding: Option<usize>) -> Option<Room> {
     candidates.extend(crate::rustcache::kept(repo).into_iter().map(|k| (k.last, k.path, true)));
     candidates.sort_by_key(|(last, _, _)| *last);
     let recent = SystemTime::now() - keep;
-    let mut since_check = 0usize;
-    let mut removed_since_check = 0u64;
-    for (last, path, compile) in candidates {
-        if last > recent {
-            break;
-        }
-        if since_check == 0 || since_check >= 8 || removed_since_check >= (64 << 20) {
-            if free_now(repo) >= wanted {
+    // Room at the start of the current batch, read once the removals above
+    // have been given back.
+    let mut mark = settled_free(repo);
+    let (mut batch_bytes, mut batch_items, mut batch_compiles) = (0u64, 0usize, false);
+    let (mut skip_compiles, mut little_back) = (false, false);
+    if mark < wanted {
+        for (last, path, compile) in candidates {
+            if last > recent {
                 break;
             }
-            since_check = 0;
-            removed_since_check = 0;
-        }
-        let removed = match compile {
-            true => crate::rustcache::remove(&path),
-            false => remove_tree(&path),
-        };
-        if let Some(bytes) = removed {
+            if compile && skip_compiles {
+                continue;
+            }
+            let removed = match compile {
+                true => crate::rustcache::remove(&path),
+                false => remove_tree(&path),
+            };
+            let Some(bytes) = removed else { continue };
             freed.bytes += bytes;
-            since_check += 1;
-            removed_since_check += bytes;
             match compile {
                 true => freed.compiles += 1,
                 false => freed.folders += 1,
             }
+            batch_bytes += bytes;
+            batch_items += 1;
+            batch_compiles |= compile;
+            if batch_bytes < BATCH && batch_items < BATCH_ITEMS {
+                continue;
+            }
+            let now = settled_free(repo);
+            if now >= wanted {
+                break;
+            }
+            if poor_batch(batch_bytes, now.saturating_sub(mark)) {
+                match batch_compiles && !skip_compiles {
+                    // Most likely the kept compiles, clones of what build
+                    // folders hold: leave the rest of them alone.
+                    true => skip_compiles = true,
+                    false => {
+                        little_back = true;
+                        break;
+                    }
+                }
+            }
+            (mark, batch_bytes, batch_items, batch_compiles) = (now, 0, 0, false);
         }
     }
     drop(held);
     drop(taken);
     crate::rustcache::tidy_index(repo);
     let host_free = space.host_free.filter(|_| space.host_low);
-    Some(Room { free_before: space.free, free_after: free_now(repo), wanted, freed, host_free })
+    let free_after = settled_free(repo);
+    let short = free_after < wanted;
+    let pass = LastPass {
+        at_unix: SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+        free_after,
+        short,
+    };
+    if let Ok(body) = serde_json::to_vec(&pass) {
+        let _ = crate::repo::atomic_write(last_pass_file(repo), body);
+    }
+    Some(Room { free_before: space.free, free_after, wanted, freed, host_free, little_back })
 }
 
 /// Whether a command's output says it stopped because the disk was full:
@@ -690,7 +814,7 @@ mod tests {
 
     #[test]
     fn a_short_host_disk_is_told_apart_from_a_short_volume() {
-        let room = Room { free_before: 70 << 30, free_after: 74 << 30, wanted: u64::MAX, freed: Freed::default(), host_free: Some(7 << 30) };
+        let room = Room { free_before: 70 << 30, free_after: 74 << 30, wanted: u64::MAX, freed: Freed::default(), little_back: false, host_free: Some(7 << 30) };
         let text = room.describe();
         assert!(text.contains("disk holding the wires' volume file") && text.contains("xt volume compact") && !text.contains("still short"), "{text}");
     }
@@ -701,6 +825,12 @@ mod tests {
             r"error: failed to write X:\repo\xt\gate\lane\target\fast\deps\rustcDsuDs3\lib.rmeta: There is not enough space on the disk. (os error 112)"
         ));
         assert!(says_disk_full("error: could not write output: No space left on device (os error 28)"));
+        assert!(poor_batch(14 << 30, 0));
+        // 14 GB by file size gave back 2.4 GB in one agent's report.
+        assert!(poor_batch(14 << 30, (24 << 30) / 10));
+        assert!(!poor_batch(2 << 30, 1 << 30));
+        // Too little removed to judge.
+        assert!(!poor_batch(100 << 20, 0));
         assert!(!says_disk_full("test result: FAILED. 3 passed; 1 failed"));
     }
 }

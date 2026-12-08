@@ -257,6 +257,6 @@ pub fn run(repo: &Repo, landed: bool) -> Result<Report> {
     report.build_data.add(crate::housekeep::trim_cache(repo));
     report.build_data.add(crate::housekeep::trim_slots(repo, false));
     report.bytes += report.build_data.bytes;
-    report.room = crate::housekeep::make_room(repo, None);
+    report.room = crate::housekeep::make_room(repo, None, crate::housekeep::Need::Now);
     Ok(report)
 }
