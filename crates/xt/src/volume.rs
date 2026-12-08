@@ -10,8 +10,18 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
+/// Windows PowerShell, started without the module path of whatever shell ran
+/// xt: started from PowerShell 7, it inherits 7's path, loads 7's
+/// `Microsoft.PowerShell.Security` and cannot run it, so `Get-Acl` fails
+/// halfway through creating a volume. Without one it builds its own.
+fn windows_powershell() -> std::process::Command {
+    let mut cmd = crate::procs::command("powershell.exe");
+    cmd.env_remove("PSModulePath");
+    cmd
+}
+
 fn powershell(script: &str) -> Result<String> {
-    let out = crate::procs::command("powershell.exe")
+    let out = windows_powershell()
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .stdin(Stdio::null())
         .output()
@@ -63,7 +73,7 @@ fn run_as_admin(script: &str) -> Result<String> {
     let utf16: Vec<u8> = wrapped.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
     let encoded = base64(&utf16);
     let status = if is_elevated() {
-        crate::procs::command("powershell.exe")
+        windows_powershell()
             .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
             .stdin(Stdio::null())
             .status()
@@ -73,7 +83,7 @@ fn run_as_admin(script: &str) -> Result<String> {
             "Start-Process powershell.exe -Verb RunAs -Wait -WindowStyle Hidden \
              -ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand','{encoded}'"
         );
-        crate::procs::command("powershell.exe")
+        windows_powershell()
             .args(["-NoProfile", "-NonInteractive", "-Command", &launcher])
             .stdin(Stdio::null())
             .status()
@@ -119,7 +129,11 @@ pub fn create_script(plan: &CreatePlan) -> String {
     );
     let file = quoted(&plan.file);
     let letter = plan.letter.to_ascii_uppercase();
-    let kind = if plan.fixed { "-Fixed" } else { "-Dynamic" };
+    let kind = match plan.fixed {
+        true => "-Fixed".to_string(),
+        // Small blocks, so that compacting can give freed room back.
+        false => format!("-Dynamic -BlockSizeBytes {BLOCK_BYTES}"),
+    };
     format!(
         "if (Test-Path -LiteralPath '{file}') {{ throw 'Refusing: {file} already exists.' }}
 if (Test-Path -LiteralPath '{letter}:\\') {{ throw 'Refusing: drive {letter}: is already in use.' }}
@@ -273,9 +287,29 @@ pub struct Space {
     pub file: Option<PathBuf>,
     pub file_bytes: Option<u64>,
     pub host_free: Option<u64>,
+    /// The disk holding the volume's file is below `HOST_MINIMUM`. The file
+    /// grows as the volume is used and never shrinks by itself, so this
+    /// counts as short however much room the volume has inside.
+    #[serde(default)]
+    pub host_low: bool,
+}
+
+impl Space {
+    /// Whether builds should give back room: the volume or the disk holding
+    /// its file is short.
+    pub fn short(&self) -> bool {
+        self.low || self.host_low
+    }
 }
 
 const GB: u64 = 1 << 30;
+/// The disk holding the volume's file is short below this.
+pub const HOST_MINIMUM: u64 = 20 * GB;
+/// The block size of a volume file that grows as used. Room freed inside the
+/// volume goes back to the host only a whole block at a time, and ReFS frees
+/// room in pieces of about a megabyte: with Windows' default of 32 MB almost
+/// no block is ever wholly free, so compacting gives back nothing.
+pub const BLOCK_BYTES: u64 = 1 << 20;
 
 pub fn space(repo: &crate::repo::Repo) -> Option<Space> {
     let mut v = crate::fsclone::volume_info(&repo.cfg.wires_root).ok()?;
@@ -296,23 +330,35 @@ pub fn space(repo: &crate::repo::Repo) -> Option<Space> {
         .and_then(|f| f.parent().map(Path::to_path_buf))
         .and_then(|dir| crate::fsclone::volume_info(&dir).ok())
         .map(|h| h.free);
-    Some(Space { low: v.free < minimum, root: v.root, free: v.free, total: v.total, minimum, file, file_bytes, host_free })
+    let host_low = host_free.is_some_and(|h| h < HOST_MINIMUM);
+    Some(Space { low: v.free < minimum, root: v.root, free: v.free, total: v.total, minimum, file, file_bytes, host_free, host_low })
 }
 
 /// What to say about the volume's room, if anything: nothing while it has
 /// enough. Says which disk will stop work, and what can be done.
 pub fn advice(s: &Space) -> Vec<String> {
     use crate::repo::human;
-    if !s.low {
-        return Vec::new();
+    let mut out = Vec::new();
+    if s.host_low {
+        let host = s.file.as_ref().and_then(|f| f.parent()).and_then(|p| crate::fsclone::volume_info(p).ok());
+        let host = host.map(|v| v.root.display().to_string()).unwrap_or_else(|| "the disk holding it".into());
+        out.push(format!(
+            "The volume's file {} takes {} of {host}, which has only {} free. The file grows as the volume is used and never shrinks by itself: builds and plugs now give back build data nothing has used for a day, and `xt volume compact` (administrator rights, every wire idle) returns the room freed inside to {host}.",
+            s.file.as_ref().map(|f| f.display().to_string()).unwrap_or_default(),
+            human(s.file_bytes.unwrap_or(0)),
+            human(s.host_free.unwrap_or(0)),
+        ));
     }
-    let mut out = vec![format!(
+    if !s.low {
+        return out;
+    }
+    out.push(format!(
         "The wires' volume {} has {} free of {}, below the {} this repository warns at. Builds in wires fail when it is full, whatever the other disks have.",
         s.root.display(),
         human(s.free),
         human(s.total),
         human(s.minimum)
-    )];
+    ));
     out.push("`xt du` shows what each wire owns; `xt gc --landed` removes wires whose work has landed; `xt wire trim` drops build output that is cheap to make again.".into());
     out.push(
         "Builds and plugs give back room by themselves when it is short: compiles the cache keeps and the build slots' incremental state, least recently used first. \
@@ -406,16 +452,31 @@ pub fn grow(repo: &crate::repo::Repo, size_gb: u64, dry_run: bool) -> Result<Str
 }
 
 /// The exact script `compact` runs with administrator rights.
-pub fn compact_script(file: &Path) -> String {
+///
+/// ReFS tells the volume's file which room it freed only by trimming it, and
+/// keeps that to itself until asked: so the live volume is retrimmed first.
+/// Then, detached, the file is compacted in Full mode. Quick mode finds
+/// freed room by reading an NTFS file system, which this volume does not
+/// have, and so gives back nothing.
+pub fn compact_script(file: &Path, letter: char) -> String {
     let file = quoted(file);
     format!(
         "$before = (Get-Item -LiteralPath '{file}').Length
 $v = Get-VHD -Path '{file}'
-if ($v.Attached) {{ Dismount-VHD -Path '{file}' }}
-Optimize-VHD -Path '{file}' -Mode Quick
-Mount-VHD -Path '{file}'
+if ($v.Attached) {{
+    Optimize-Volume -DriveLetter {letter} -ReTrim | Out-Null
+    Dismount-VHD -Path '{file}'
+}}
+try {{
+    Optimize-VHD -Path '{file}' -Mode Full
+}} finally {{
+    Mount-VHD -Path '{file}'
+}}
 $after = (Get-Item -LiteralPath '{file}').Length
-'Compacted {file}: ' + [math]::Round(($before - $after) / 1GB, 1) + ' GB given back'"
+'Compacted {file}: ' + [math]::Round(($before - $after) / 1GB, 1) + ' GB given back'
+if ($v.VhdType -eq 'Dynamic' -and $v.BlockSize -gt {BLOCK_BYTES}) {{
+    'Its file uses ' + ($v.BlockSize / 1MB) + ' MB blocks, and room goes back only a whole block at a time: ReFS frees room in pieces of about a megabyte, so little can come back. A volume made by this version of xt uses 1 MB blocks; to move to one, empty this volume (no wires, copy off anything else on it), then `xt volume remove` and `xt volume create`.'
+}}"
     )
 }
 
@@ -424,14 +485,24 @@ $after = (Get-Item -LiteralPath '{file}').Length
 pub fn compact(repo: &crate::repo::Repo, dry_run: bool) -> Result<String> {
     let file = repo.cfg.volume_file.clone().context("this repository's wires are not on a volume in a file")?;
     must_be_disk_file(&file)?;
-    let script = compact_script(&file);
+    let s = space(repo).context("the wires' volume cannot be read")?;
+    let script = compact_script(&file, letter_of(&s.root)?);
     if dry_run {
         return Ok(format!("Would run, with administrator rights:\n\n{script}"));
     }
-    if let Some(s) = space(repo) {
-        must_be_idle(&s.root)?;
-    }
+    must_be_idle(&s.root)?;
     run_as_admin(&script)
+}
+
+/// The block size of a volume file that grows as used, in bytes: `None` for
+/// one of fixed size, or when it cannot be read.
+pub fn block_size(file: &Path) -> Option<u64> {
+    let text = powershell(&format!(
+        "$v = Get-VHD -Path '{}' -ErrorAction Stop; if ($v.VhdType -eq 'Dynamic') {{ $v.BlockSize }}",
+        quoted(file)
+    ))
+    .ok()?;
+    text.trim().parse().ok()
 }
 
 /// Size of the file on the host disk and its capacity, in bytes.
@@ -464,5 +535,17 @@ mod tests {
         assert!(create(&plan("relative.vhdx", 100, 'Q'), true).is_err());
         let shown = create(&plan("C:\\nowhere\\xt-test.vhdx", 100, 'q'), true).unwrap();
         assert!(shown.contains("-DriveLetter Q -DevDrive") && shown.contains("107374182400"));
+        // A file that grows as used gets small blocks, so that compacting can give room back.
+        assert!(shown.contains("-Dynamic -BlockSizeBytes 1048576"), "{shown}");
+    }
+
+    #[test]
+    fn compacting_retrims_the_live_volume_then_compacts_in_full() {
+        let script = compact_script(Path::new("C:\\Crosstalk\\volume.vhdx"), 'X');
+        let retrim = script.find("Optimize-Volume -DriveLetter X -ReTrim").unwrap();
+        let detach = script.find("Dismount-VHD").unwrap();
+        let full = script.find("Optimize-VHD -Path 'C:\\Crosstalk\\volume.vhdx' -Mode Full").unwrap();
+        assert!(retrim < detach && detach < full, "{script}");
+        assert!(!script.contains("-Mode Quick"));
     }
 }

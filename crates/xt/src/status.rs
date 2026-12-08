@@ -260,7 +260,7 @@ pub fn gather(repo: &Repo, cwd: &Path) -> Result<Report> {
     let last_plug = landings.last().cloned();
     let last_trunk_check = crate::trunkcheck::records(repo).pop();
     let measured_unix = sizes.wires.iter().map(|(_, _, when)| *when).min();
-    let largest = match volume.as_ref().is_some_and(|v| v.low) {
+    let largest = match volume.as_ref().is_some_and(|v| v.short()) {
         false => Vec::new(),
         true => {
             let mut all: Vec<(String, u64)> = sizes
@@ -465,7 +465,7 @@ pub fn render(report: &Report, all: bool) -> String {
         for line in crate::volume::advice(space) {
             out.push_str(&format!("Disk: {line}\n"));
         }
-        if space.low {
+        if space.short() {
             match report.largest.is_empty() {
                 true => out.push_str("Disk: `xt du` measures what each wire and Crosstalk folder holds; status then names the largest.\n"),
                 false => out.push_str(&format!(

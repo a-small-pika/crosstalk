@@ -118,7 +118,8 @@ Built:
 - **Keeping build data in check:** `housekeep.rs`. After each build, a slot's warm
   folder loses rustc's older incremental sessions (on Windows rustc cannot delete the
   one it started from, so every crate folder held two), crate folders not written for a
-  day while the same crate was compiled since in another, and replaced test programs;
+  day while the same crate was compiled since in another, whole profile folders nothing
+  has written to for three days (`housekeep::idle_profiles`), and replaced test programs;
   the plug does the same to the gate lane before saving it. The compile cache keeps
   libraries only: programs (binaries, tests, build scripts) are compiled and not kept
   (`rustcache::keeps_programs`, `XT_RUST_CACHE_PROGRAMS=1`), and ones kept earlier go
@@ -128,11 +129,15 @@ Built:
   compiles go with it (`rustcache::forget_owner`; owners in `meta.json` and the book's
   `owners` table). Below the volume's warning level (`min_free_gb`), builds, plugs,
   `xt gc` and `xt cache --trim` remove kept compiles and slot crate folders least
-  recently used first until 2 GB above it (`housekeep::make_room`). A check that stops
+  recently used first until 2 GB above it (`housekeep::make_room`). When the disk
+  holding the volume's file has under 20 GB free (`volume::Space::host_low`), the
+  file cannot shrink by itself, so the same removes everything idle for a day. A check that stops
   on a full disk is reported as that (`volume_full`), and run once more after making
   room. `xt build --trim|--trim-all`.
 - **Storage:** `xt volume create|remove|status|grow|compact` (a ReFS Dev Drive in a
-  file; low-space warnings in `status` and `doctor`), and `xt unlock` (lifts the
+  file with 1 MB blocks, `volume::BLOCK_BYTES`; compact retrims the live volume and then
+  compacts the detached file in Full mode; low-space warnings for the volume and the
+  disk holding its file in `status` and `doctor`), and `xt unlock` (lifts the
   write protection of bases so a folder can be deleted by hand).
 
 Not built or not verified: a guard that stops edits in the main folder; packaging;

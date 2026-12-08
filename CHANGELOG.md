@@ -3,6 +3,32 @@
 Crosstalk is a preview. Versions before 1.0 may change commands and the layout of
 `.git\crosstalk` between minor versions; the notes below say when one does.
 
+## 0.9.1
+
+- **The disk holding the volume's file counts:** a volume that grows as used never
+  shrinks by itself, so it could fill the host disk while it had room inside and
+  nothing reacted. When that disk has under 20 GB free, builds, plugs and `xt gc` now
+  give back all build data nobody has used for a day, whatever room the volume has,
+  and `xt status` and `xt doctor` say so and point to `xt volume compact`.
+- **Build profiles nothing builds in go whole:** a build slot kept a folder per profile
+  it was ever asked for (`debug`, `release`, a profiling profile), each several
+  gigabytes in a large workspace, for good. One nothing has written to for three days
+  is now removed with the slot's other trimming, and one idle for a day when room is
+  short.
+- **`xt volume compact` gives room back on ReFS:** it compacted in Quick mode, which
+  finds freed room by reading an NTFS file system and so gave back nothing. It now
+  retrims the live volume first and compacts the detached file in Full mode.
+- **New volumes use 1 MB blocks:** room goes back to the host only a whole block at a
+  time, and ReFS frees room in pieces of about a megabyte, so with Windows' default of
+  32 MB blocks almost nothing could come back. `xt volume create` now makes files with
+  1 MB blocks; `xt volume status` shows a volume's block size and says when it is too
+  large. An older volume keeps its blocks until it is removed and created again.
+- **Volume steps work from PowerShell 7:** xt runs its volume steps in Windows
+  PowerShell, which inherited PowerShell 7's module path when started from it, loaded
+  7's security module and could not run it, so `xt volume create` stopped at `Get-Acl`
+  with the volume made but its permissions not set. It now starts Windows PowerShell
+  without the inherited path.
+
 ## 0.9.0
 
 - **Feedback from agents, for the owner to pass on:** `xt init --feedback on` lets the

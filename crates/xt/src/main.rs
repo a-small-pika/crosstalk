@@ -1371,6 +1371,15 @@ fn run() -> Result<i32> {
                         println!("{}", file.display());
                         println!("  on the host disk  {}", human(on_host));
                         println!("  capacity          {}", human(capacity));
+                        if let Some(block) = volume::block_size(&file) {
+                            println!("  block size        {}", human(block));
+                            if block > volume::BLOCK_BYTES {
+                                println!(
+                                    "  Room freed inside goes back to the host only a whole block at a time, and ReFS frees room in pieces of about a megabyte, so `xt volume compact` can give back little. A volume made by `xt volume create` now uses {} blocks.",
+                                    human(volume::BLOCK_BYTES)
+                                );
+                            }
+                        }
                     }
                 }
             }

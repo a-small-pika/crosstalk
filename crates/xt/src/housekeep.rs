@@ -25,13 +25,25 @@
 //!   older ones go once they have not been used for an hour
 //!   (`rustcache::orphans`).
 //!
+//! - **Whole build profiles nothing builds any more.** A slot keeps a folder
+//!   per profile it was ever asked for (`debug`, `release`, a profiling
+//!   profile ...), each several gigabytes in a large workspace. One build of
+//!   a rarely used profile used to stay in every slot for good.
+//!
 //! The first and third are removed whenever they are found: nothing is lost.
 //! A crate folder goes once the same crate has been compiled in another
-//! folder a day after it was last written. Beyond that, only room decides:
-//! when the volume falls below its warning level, the least recently used
-//! kept compiles and crate folders go first, and nothing used in the last
-//! hour, until it is back above it. Spare room is used for speed, and given
-//! back when work needs it.
+//! folder a day after it was last written, and a whole profile once nothing
+//! has built in it for three days (`PROFILE_IDLE`). Beyond that, only room
+//! decides: when the volume falls below its warning level, the least recently
+//! used kept compiles and crate folders go first, and nothing used in the
+//! last hour, until it is back above it. Spare room is used for speed, and
+//! given back when work needs it.
+//!
+//! When the volume lives in a file that grows as it is used, the disk holding
+//! that file counts too: the file never shrinks by itself, so a host disk
+//! short of room (`volume::Space::host_low`) makes builds give back
+//! everything idle for a day, whatever room the volume has, so that the file
+//! stops growing; `xt volume compact` then returns the room to the host.
 
 use serde::Serialize;
 use std::fs;
@@ -43,6 +55,8 @@ use crate::repo::{human, Repo};
 /// A crate folder that has not been written for this long, while the same
 /// crate has been compiled since in another of its folders, is removed.
 pub const DORMANT: Duration = Duration::from_secs(24 * 3600);
+/// A build profile nothing has built in for this long is removed whole.
+pub const PROFILE_IDLE: Duration = Duration::from_secs(3 * 24 * 3600);
 /// When room is short, nothing used in this long is removed.
 const RECENT: Duration = Duration::from_secs(3600);
 /// Making room goes this far past the warning level, so that the next build
@@ -65,6 +79,9 @@ pub struct Freed {
     /// Kept compiles a newer compile of the same output replaced.
     #[serde(default)]
     pub superseded: u64,
+    /// Whole build profiles (`target/<profile>`) nothing has built in lately.
+    #[serde(default)]
+    pub profiles: u64,
     /// Their size by file size.
     pub bytes: u64,
     /// Build folders left alone because something is building in them.
@@ -78,12 +95,13 @@ impl Freed {
         self.programs += other.programs;
         self.compiles += other.compiles;
         self.superseded += other.superseded;
+        self.profiles += other.profiles;
         self.bytes += other.bytes;
         self.busy.extend(other.busy);
     }
 
     pub fn is_empty(&self) -> bool {
-        self.sessions + self.folders + self.programs + self.compiles + self.superseded == 0
+        self.sessions + self.folders + self.programs + self.compiles + self.superseded + self.profiles == 0
     }
 
     /// One line, or nothing when nothing was removed.
@@ -103,6 +121,9 @@ impl Freed {
         }
         if self.superseded > 0 {
             parts.push(format!("{} older kept compile(s) that newer ones replaced", self.superseded));
+        }
+        if self.profiles > 0 {
+            parts.push(format!("{} build profile folder(s) nothing had built in lately", self.profiles));
         }
         if parts.is_empty() {
             return String::new();
@@ -211,12 +232,61 @@ fn dormant_folders(folders: &[CrateFolder], dormant: Duration) -> Vec<&CrateFold
         .collect()
 }
 
+/// When something last built in a profile folder: the newest time among the
+/// folder's own entries and those of the folders a build writes to. A build
+/// that changes anything writes there; one that changes nothing leaves the
+/// times alone, which is why the idle limits are counted in days.
+pub(crate) fn profile_last_built(profile: &Path) -> SystemTime {
+    let newest_in = |dir: &Path| -> Option<SystemTime> {
+        let list = fs::read_dir(dir).ok()?;
+        list.flatten().filter_map(|e| e.metadata().ok()?.modified().ok()).max()
+    };
+    let mut last = fs::metadata(profile).and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH);
+    for dir in [profile.to_path_buf(), profile.join("deps"), profile.join(".fingerprint"), profile.join("incremental"), profile.join("build")] {
+        if let Some(t) = newest_in(&dir) {
+            last = last.max(t);
+        }
+    }
+    last
+}
+
+/// Remove the whole profile folders of a Cargo `target` that nothing has
+/// built in for `idle`. A folder with a build running in it is left alone.
+pub fn idle_profiles(target: &Path, idle: Duration) -> Freed {
+    let mut out = Freed::default();
+    let Some(before) = SystemTime::now().checked_sub(idle) else { return out };
+    for profile in crate::landed::profiles(target) {
+        if profile_last_built(&profile) >= before {
+            continue;
+        }
+        // Cargo's locks say whether a build is running there; they are let go
+        // before removing, since Windows cannot delete a folder with an open
+        // file. The caller holds the build slot, so no build starts meanwhile.
+        match crate::landed::hold_cargo(&profile) {
+            None => {
+                out.busy.push(profile.display().to_string());
+                continue;
+            }
+            Some(held) => drop(held),
+        }
+        if let Some(bytes) = remove_tree(&profile) {
+            out.profiles += 1;
+            out.bytes += bytes;
+        }
+    }
+    out
+}
+
 /// Trim a Cargo `target` folder that keeps incremental state from build to
 /// build: older sessions always, replaced test programs, and with `dormant`
-/// the crate folders nothing compiles any more. Build folders with a build
-/// running in them are left alone.
+/// the crate folders nothing compiles any more and the whole profiles nothing
+/// has built in for `PROFILE_IDLE`. Build folders with a build running in
+/// them are left alone.
 pub fn trim_target(target: &Path, dormant: Option<Duration>) -> Freed {
     let mut out = Freed::default();
+    if dormant.is_some() {
+        out.add(idle_profiles(target, PROFILE_IDLE));
+    }
     for profile in crate::landed::profiles(target) {
         let Some(held) = crate::landed::hold_cargo(&profile) else {
             out.busy.push(profile.display().to_string());
@@ -342,7 +412,7 @@ pub fn after_build_global(repo: &Repo, already_trimmed: Option<usize>) -> (Freed
     };
     let mut out = Freed::default();
     let is_due = due(repo);
-    let low = crate::volume::space(repo).is_some_and(|s| s.low);
+    let low = crate::volume::space(repo).is_some_and(|s| s.short());
     if is_due && !low {
         out.add(trim_cache(repo));
         // Trim other idle slots one at a time, only while nobody is waiting in
@@ -367,9 +437,14 @@ pub fn after_build_global(repo: &Repo, already_trimmed: Option<usize>) -> (Freed
 pub struct Room {
     pub free_before: u64,
     pub free_after: u64,
-    /// The level it aimed for.
+    /// The level it aimed for (`u64::MAX` when the host disk was short: then
+    /// everything idle for a day goes).
     pub wanted: u64,
     pub freed: Freed,
+    /// The room the disk holding the volume's file had, when that disk was
+    /// below its own warning level.
+    #[serde(default)]
+    pub host_free: Option<u64>,
 }
 
 impl Room {
@@ -378,6 +453,13 @@ impl Room {
             s if s.is_empty() => "nothing could be removed".to_string(),
             s => s,
         };
+        if let Some(host_free) = self.host_free {
+            return format!(
+                "The disk holding the wires' volume file had only {} free, and that file never shrinks by itself; {what}. The volume now has {} free, which it fills before its file grows; `xt volume compact` gives the room back to that disk.",
+                human(host_free),
+                human(self.free_after)
+            );
+        }
         format!(
             "The wires' volume had {} free, below its warning level; {what}. It now has {} free{}.",
             human(self.free_before),
@@ -393,19 +475,36 @@ fn free_now(repo: &Repo) -> u64 {
 
 /// When the wires' volume is below its warning level, give back room that
 /// builds took for speed, least recently used first, until it is above it
-/// again: kept compiles no folder can use, crate folders nothing compiles,
-/// then kept compiles and the crate folders of slots nothing is building in,
-/// by when each was last used. Nothing used in the last hour is removed.
-/// `holding` is the slot the caller holds. `None` when the volume has room.
+/// again: kept compiles no folder can use, whole build profiles nothing has
+/// built in for a day, crate folders nothing compiles, then kept compiles and
+/// the crate folders of slots nothing is building in, by when each was last
+/// used. Nothing used in the last hour is removed.
+///
+/// When the disk holding the volume's file is short instead, room inside the
+/// volume cannot be measured against it (the file does not shrink until
+/// `xt volume compact`), so everything above that has not been used for a
+/// day goes, keeping the file from growing further.
+/// `holding` is the slot the caller holds. `None` when there is room.
 pub fn make_room(repo: &Repo, holding: Option<usize>) -> Option<Room> {
     let space = crate::volume::space(repo)?;
-    if !space.low {
+    if !space.short() {
         return None;
     }
-    let wanted = space.minimum.saturating_add(MARGIN);
+    let wanted = match space.host_low {
+        true => u64::MAX,
+        false => space.minimum.saturating_add(MARGIN),
+    };
+    // What has been used within this long is kept.
+    let keep = match space.low {
+        true => RECENT,
+        false => DORMANT,
+    };
     let mut freed = trim_cache(repo);
     let (taken, busy) = take_free_slots(repo, holding);
     freed.busy.extend(busy.iter().map(|i| format!("build slot {i}")));
+    for (index, _) in &taken {
+        freed.add(idle_profiles(&slot_target(repo, *index), DORMANT));
+    }
     // Each slot's build folders, held against builds while they are trimmed.
     let mut held = Vec::new();
     let mut candidates: Vec<(SystemTime, PathBuf, bool)> = Vec::new();
@@ -436,7 +535,7 @@ pub fn make_room(repo: &Repo, holding: Option<usize>) -> Option<Room> {
     }
     candidates.extend(crate::rustcache::kept(repo).into_iter().map(|k| (k.last, k.path, true)));
     candidates.sort_by_key(|(last, _, _)| *last);
-    let recent = SystemTime::now() - RECENT;
+    let recent = SystemTime::now() - keep;
     let mut since_check = 0usize;
     let mut removed_since_check = 0u64;
     for (last, path, compile) in candidates {
@@ -467,7 +566,8 @@ pub fn make_room(repo: &Repo, holding: Option<usize>) -> Option<Room> {
     drop(held);
     drop(taken);
     crate::rustcache::tidy_index(repo);
-    Some(Room { free_before: space.free, free_after: free_now(repo), wanted, freed })
+    let host_free = space.host_free.filter(|_| space.host_low);
+    Some(Room { free_before: space.free, free_after: free_now(repo), wanted, freed, host_free })
 }
 
 /// Whether a command's output says it stopped because the disk was full:
@@ -561,6 +661,38 @@ mod tests {
         assert!(!incremental.join("app-ccc").exists());
         assert!(incremental.join("quiet-ddd").exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn whole_profiles_go_only_when_idle_and_not_building() {
+        let dir = std::env::temp_dir().join(format!("xt-idle-profiles-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let target = dir.join("target");
+        for profile in ["debug", "release", "fast"] {
+            fs::create_dir_all(target.join(profile).join("deps")).unwrap();
+            fs::write(target.join(profile).join("deps").join("lib.rlib"), vec![0u8; 4096]).unwrap();
+            fs::write(target.join(profile).join(".cargo-lock"), b"").unwrap();
+        }
+        // Built in just now: kept while the idle limit is an hour.
+        let freed = idle_profiles(&target, RECENT);
+        assert_eq!(freed.profiles, 0, "{freed:?}");
+        assert!(target.join("debug").is_dir());
+        // A build running in `fast` holds Cargo's lock there.
+        let running = fs::OpenOptions::new().read(true).write(true).open(target.join("fast").join(".cargo-lock")).unwrap();
+        running.lock().unwrap();
+        let freed = idle_profiles(&target, Duration::ZERO);
+        assert_eq!(freed.profiles, 2, "{freed:?}");
+        assert!(freed.bytes >= 2 * 4096 && freed.busy.len() == 1, "{freed:?}");
+        assert!(!target.join("debug").exists() && !target.join("release").exists() && target.join("fast").is_dir());
+        drop(running);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_short_host_disk_is_told_apart_from_a_short_volume() {
+        let room = Room { free_before: 70 << 30, free_after: 74 << 30, wanted: u64::MAX, freed: Freed::default(), host_free: Some(7 << 30) };
+        let text = room.describe();
+        assert!(text.contains("disk holding the wires' volume file") && text.contains("xt volume compact") && !text.contains("still short"), "{text}");
     }
 
     #[test]

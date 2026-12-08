@@ -810,6 +810,11 @@ its output is saved, removing only what no build reads again:
   not been written for a day while the same crate was compiled since in another folder
   goes. A crate nobody edits keeps all of its folders.
 - **Test programs a newer build of the same name replaced**, with their debug files.
+- **Whole build profiles nothing builds in any more.** A slot keeps a folder per profile
+  it was ever asked for (`debug`, `release`, a profiling profile ...). In one large
+  repository four slots held 45 GB of profiles built once and never again. A profile
+  folder that nothing has written to for three days goes whole; the next build of that
+  profile starts from scratch once.
 
 Beyond that, room decides; see [Clean-up](#clean-up). `xt build --trim` trims every
 slot nothing is building in now; `xt build --trim-all` also removes all of their
@@ -960,7 +965,8 @@ room for it. When the wires' volume falls below its warning level (`xt init
 `xt gc` and `xt cache --trim` give room back until it is 2 GB above that level:
 compiles kept for wires that are gone first, then kept compiles and the build slots'
 crate folders by when each was last used, oldest first. Nothing used in the last hour
-is removed, nor anything in a slot that is building. A plug that finds the volume
+is removed, nor anything in a slot that is building. Whole build profiles (`target/<profile>`)
+nothing has built in for a day go first. A plug that finds the volume
 short does this before it starts its checks, and refuses with a plain message when it
 still has under 2 GB. A check that stops because the volume filled up is not reported
 as a failed check: the plug gives back room and runs it once more, and if that is not
@@ -1143,17 +1149,27 @@ repository's owner.
 
 - `xt volume create --file <path>` makes a ReFS Dev Drive in a new virtual disk file.
   `--size-gb` (default 100, minimum 50), `--letter` (default X), `--fixed`, `--dry-run`.
-- `xt volume status` shows how much room the file takes on the host disk. It takes
+  A file that grows as used gets 1 MB blocks: room freed inside goes back to the host
+  only a whole block at a time, and ReFS frees room in pieces of about a megabyte, so
+  with Windows' default of 32 MB almost nothing ever comes back.
+- `xt volume status` shows how much room the file takes on the host disk, and its block
+  size, warning when it is too large for compacting to give room back. It takes
   `--letter` and `--file` too.
 - `xt volume grow --size-gb <n>` makes the volume larger: it detaches it, enlarges its
   file, attaches it again and lets its partition fill the new room. `xt volume
-  compact` gives the host disk back room freed inside a volume that grows as used.
+  compact` gives the host disk back room freed inside a volume that grows as used: it
+  retrims the live volume, so that ReFS tells the file which room it freed, then
+  compacts the detached file in Full mode (Quick mode finds freed room by reading an
+  NTFS file system, and so finds none on ReFS).
   Both refuse while any folder on the volume is in use, ask for administrator rights,
   and show their exact steps with `--dry-run`. Neither has been run on a real volume
   yet.
 - `xt status` and `xt doctor` warn when the wires' volume has less than 15% free (or
   `xt init --min-free-gb <n>`; 10 GB when the wires are not on a volume of their own),
-  and say whether the disk holding its file has room for it to grow.
+  and say whether the disk holding its file has room for it to grow. When that disk
+  has less than 20 GB free, the volume counts as short whatever room it has inside:
+  builds, plugs and `xt gc` give back all build data nobody has used for a day, so that
+  the file stops growing, and `xt status` says to run `xt volume compact`.
 - `xt volume remove --yes` detaches the volume and deletes its file, with everything
   on it. `--dry-run` shows the steps. Inside a repository it uses that repository's
   volume file. From anywhere, `--letter X` removes the volume mounted at that drive
@@ -1347,7 +1363,8 @@ whatever a wire has not yet committed or checkpointed.
 - `xt du` measures what a wire owns on ReFS only; elsewhere it counts every byte a
   wire holds itself.
 - The volume file grows faster than its contents and shrinks only with
-  `xt volume compact`, which needs every wire idle.
+  `xt volume compact`, which needs administrator rights and every wire idle, so it
+  is not done by itself.
 - `xt status` takes about a second per few wires in a large repository, most of it
   in `git status`.
 - Plugs land one at a time; compatible plugs are not batched.
