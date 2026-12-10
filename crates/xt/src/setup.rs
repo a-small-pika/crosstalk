@@ -339,6 +339,14 @@ pub fn instructions_are_stale(repo: &Repo) -> bool {
     section_range(&existing).is_some() && with_section(&existing, &hook::agents_md_for(Some(repo))) != existing
 }
 
+/// Whether this repository's AGENTS.md already carries Crosstalk's current
+/// section, so `SessionStart` can send dynamic state only instead of repeating
+/// the static rules.
+pub fn has_current_instructions(repo: &Repo) -> bool {
+    let existing = fs::read_to_string(repo.main.join("AGENTS.md")).unwrap_or_default();
+    section_range(&existing).is_some() && with_section(&existing, &hook::agents_md_for(Some(repo))) == existing
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

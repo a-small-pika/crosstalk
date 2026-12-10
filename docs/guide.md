@@ -184,8 +184,9 @@ keep list in reverse.
 xt init --seed "samples/demo/datafiles" --seed "local.cfg"
 ```
 
-Each `--seed` names a file or a folder, with `*` and `**` as for the keep list. The
-list is replaced each time, so name every path; `--seed none` clears it. Only files Git
+Each `--seed` names a file or a folder, with `*` and `**` as for the keep list.
+`--seed` replaces the list (`--seed none` clears it); `--add-seed "<path>"` and
+`--remove-seed "<path>"` change one item while keeping the rest. Only files Git
 ignores are brought, never tracked ones.
 
 - **Clones, made once.** Where the main folder can share blocks with the wires, the
@@ -196,9 +197,9 @@ ignores are brought, never tracked ones.
 - **Kept up to date.** Each use first compares the copy with the main folder by size
   and write time: a changed or new file is copied again, and one the main folder no
   longer has is dropped. `xt wire new` says what came and what the copy took.
-- **Everywhere a build runs.** The gate lane and the trunk-check folder get the files
-  too, so a check sees what a wire sees. A linked folder on the way is made the wire's
-  own first, so the base is never written.
+- **Everywhere a build runs.** Warm build slots, the gate lane and the trunk-check
+  folder get the files too, so a build or check sees what a wire sees. A linked folder
+  on the way is made the wire's own first, so the base is never written.
 - **Older wires.** `xt status` names the list and says when a wire lacks part of it,
   such as one made before the path was added; `xt wire seed` (in the wire, or
   `--wire <name>`) brings what is missing and leaves what the wire has alone.
@@ -207,10 +208,10 @@ ignores are brought, never tracked ones.
   work, which Git does not carry. `xt plug --dry-run` and `xt plug` name those files;
   the plug lands the commits and keeps the wire; `xt wire drop` refuses without
   `--force`. Copy what should stay into the main folder, where new wires get it.
-- **Finding what is missing.** `xt doctor` names the largest folders Git ignores in the
-  main folder that no wire gets, leaving out caches (folders holding `CACHEDIR.TAG`, as
-  Cargo's `target` does, `node_modules`, and names starting with `.`). Those are the
-  likely missing inputs.
+- **Finding what is missing.** `xt doctor`, `xt wire new` and `xt wire seed` name
+  Git-ignored `node_modules` folders in the main folder that are not yet on the seed
+  list, with the exact `xt init --add-seed` command. `xt doctor` also names other large
+  ignored folders (leaving out caches with `CACHEDIR.TAG` and names starting with `.`).
 - `xt du` counts the copy as `seed copy`; `xt gc` removes it once the list is empty.
 
 ### Wires made as administrator

@@ -3,6 +3,15 @@
 Crosstalk is a preview. Versions before 1.0 may change commands and the layout of
 `.git\crosstalk` between minor versions; the notes below say when one does.
 
+## 0.13.0
+
+Run `xt agents install` again after upgrading to add the new Claude Code `SubagentStart` hook.
+
+- **One-at-a-time seed list edits (`--add-seed`, `--remove-seed`):** `xt init --add-seed "<path>"` and `--remove-seed "<path>"` add or remove a single seeded path while keeping the rest, matching `--add-own` and `--add-check`. `xt doctor`, `xt wire new`, `xt wire seed`, and MCP `wire_new` now suggest `--add-seed` and surface unseeded dependencies or ignored folders in a `--from` source wire.
+- **Leaner `SessionStart` context when `AGENTS.md` is installed:** when a repository's `AGENTS.md` already carries Crosstalk's current section, Claude Code's `SessionStart` hook omits the static workflow rules that `AGENTS.md` already loads and sends only dynamic state (this wire, linked folders, ready status, active tasks, open notes, and missing identity), saving context tokens on every start, resume, and compaction.
+- **First-class Claude Code `SubagentStart` hook:** `xt agents install` now registers `SubagentStart` (`xt hook subagent-start`), which gives each subagent concise wire and linked-folder context plus subagent identity guidance (including its own `agent_transcript_path` when supplied) without repeating `AGENTS.md`.
+- **No more retry loops on slightly long wire descriptions:** descriptions of 8 to 32 words remain the recommendation, while 33 to 48 words are now accepted with a one-line stderr note instead of being hard-denied by `xt` or the `PreToolUse` hook; only descriptions under 8 words or over 48 words are refused.
+
 ## 0.12.0
 
 Improvements from agents' day-to-day usage: cleaner build wait lines and contention notes, accurate CPU contamination attribution on exclusive runs, seeded warm build slots, transparent `CARGO_TARGET_DIR` handling, clearer wire description limits, and subagent identity isolation.

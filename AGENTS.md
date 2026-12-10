@@ -31,11 +31,11 @@ Built:
   `--keep-limit-gb` above which a removal is refused without `--allow-large-keep`,
   `--seed` ignored files cloned into every new wire, every warm build slot, the gate
   lane and the trunk-check folder, from a copy on the wires' volume kept level with the
-  main folder when the main folder cannot share blocks with them: `seed.rs`; `doctor`
-  and `wire new` also surface unseeded `node_modules` and ignored paths in a `--from`
-  source wire),
+  main folder when the main folder cannot share blocks with them: `seed.rs`; `--add-seed`
+  and `--remove-seed` edit one item at a time; `doctor`, `wire new` and MCP `wire_new`
+  also surface unseeded `node_modules` and ignored paths in a `--from` source wire),
   `wire new|describe|list|drop|trim|migrate|checks|seed` (each wire has an 8-to-32-word
-  description; new fills in Git LFS pointer files where it can, as does each new base,
+  description, accepted up to 48 with a note; new fills in Git LFS pointer files where it can, as does each new base,
   and names any left; drop takes several names, `--group` for a wire and its lanes,
   names each process using a wire, found
   by working folder, program, open files from the handle table (`procs::open_under`)
@@ -121,7 +121,9 @@ Built:
   `merge`, `rebase` and the like will write before it runs in a wire with links
   (`hook::git_writes_in`, `wire::own_diff`), and one explains a write refused by a
   read-only link; for edits, one refuses an edit of the main folder from a wire;
-  session start rewrites its block of Claude Code's environment file, `ENV_BEGIN`), the
+  session start rewrites its block of Claude Code's environment file, `ENV_BEGIN`, and
+  sends dynamic state only when `AGENTS.md` already holds Crosstalk's current section;
+  `SubagentStart` sends concise subagent wire and identity context), the
   MCP server (`xt mcp`), and an Antigravity plugin
   that starts it (`xt agents install --antigravity`, in `.agents/plugins/crosstalk`).
   Where the owner turns it on (`xt init --feedback on`), agents write feedback on

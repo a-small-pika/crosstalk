@@ -580,7 +580,7 @@ pub fn seed(repo: &Repo, name: &str) -> Result<(WireRecord, crate::seed::Seeded)
         let hint = match deps.is_empty() {
             true => String::new(),
             false => {
-                let flags: Vec<String> = deps.iter().take(5).map(|d| format!("--seed \"{d}\"")).collect();
+                let flags: Vec<String> = deps.iter().take(5).map(|d| format!("--add-seed \"{d}\"")).collect();
                 format!(
                     " Dependency folders in the main folder that could be seeded: {} (e.g. `xt init {}`).",
                     crate::checks::name_some(&deps, 5),
@@ -590,7 +590,7 @@ pub fn seed(repo: &Repo, name: &str) -> Result<(WireRecord, crate::seed::Seeded)
         };
         bail!(
             "this repository has no seed list, so there is nothing to bring. The owner sets one: \
-             `xt init --seed \"<path>\"`, for files Git ignores that every wire needs.{hint}"
+             `xt init --add-seed \"<path>\"`, for files Git ignores that every wire needs.{hint}"
         );
     }
     let seeded = crate::seed::fill(repo, &rec.path);

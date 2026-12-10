@@ -2309,8 +2309,9 @@ fn the_other_side_of_a_live_commands_pipe_is_not_stopped() {
     let lab = Lab::new("pipe-partner");
     lab.ok(&lab.repo, &["init"]);
     let wire = lab.wire("alpha");
-    // The pipe's reader: its starter ends at once, and it has no session.
-    let started = Command::new("cmd")
+    // The pipe's reader (whose starter ends at once, with no session) and the
+    // live command it was started with launch together, just as a pipeline does.
+    let mut launcher = Command::new("cmd")
         .args(["/C", "start", "/B", "ping", "-n", "60", "127.0.0.1"])
         .env_remove("CLAUDE_CODE_SESSION_ID")
         .env_remove("XT_SESSION")
@@ -2318,11 +2319,10 @@ fn the_other_side_of_a_live_commands_pipe_is_not_stopped() {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status()
+        .spawn()
         .unwrap();
-    assert!(started.success());
-    // The command it was started with, in the same folder, still running.
     let live = idle_in(&wire);
+    assert!(launcher.wait().unwrap().success());
     std::thread::sleep(std::time::Duration::from_millis(500));
 
     let status = lab.ok(&lab.repo, &["status"]);
@@ -2691,10 +2691,13 @@ fn hooks_refuse_what_harms_other_wires_and_say_what_to_do_instead() {
     // Every wire says what it is for: when it is made, and before it lands.
     assert!(reason(hook(&lab, "pre-tool-use", shell("xt wire new gamma"))).contains("xt wire new gamma --description"));
     assert!(hook(&lab, "pre-tool-use", shell("xt wire new gamma --description \"eight words or more about what it is for\"")).is_empty());
-    // One outside 8 to 32 words is refused before anything chained after it runs.
-    let long = format!("xt wire new gamma --description \"{}\"; cd gamma", ["word"; 33].join(" "));
+    // Slightly over 32 words (33..=48) is allowed through without forcing a retry;
+    // past the 48-word hard limit is refused before anything chained after it runs.
+    let soft = format!("xt wire new gamma --description \"{}\"; cd gamma", ["word"; 35].join(" "));
+    assert!(hook(&lab, "pre-tool-use", shell(&soft)).is_empty(), "35 words should not be hard-denied");
+    let long = format!("xt wire new gamma --description \"{}\"; cd gamma", ["word"; 50].join(" "));
     let refused = reason(hook(&lab, "pre-tool-use", shell(&long)));
-    assert!(refused.contains("this one has 33") && refused.contains("Nothing was run"), "{refused}");
+    assert!(refused.contains("this one has 50") && refused.contains("Nothing was run"), "{refused}");
     assert!(reason(hook(&lab, "pre-tool-use", shell("xt plug"))).contains("xt wire describe"));
     lab.ok(&wire, &["wire", "describe", "Keep the hook tests honest about what each guard refuses and allows"]);
     assert!(hook(&lab, "pre-tool-use", shell("xt plug")).is_empty(), "described now");
@@ -3977,7 +3980,7 @@ fn doctor_and_wire_new_surface_unseeded_dependencies_and_source_wire_ignored_fol
     lab.ok(&lab.repo, &["init"]);
 
     let doc = lab.ok(&lab.repo, &["doctor"]);
-    assert!(doc.contains("web/node_modules") && doc.contains("--seed \"web/node_modules\""), "{doc}");
+    assert!(doc.contains("web/node_modules") && doc.contains("--add-seed \"web/node_modules\""), "{doc}");
 
     let made = lab.ok(&lab.repo, &["wire", "new", "parent-w", "--description", "Create a parent wire to test unseeded dependency hints"]);
     assert!(made.contains("not seeded (ignored in main):") && made.contains("web/node_modules"), "{made}");
@@ -4027,5 +4030,57 @@ fn warm_build_slot_receives_seeded_files_and_names_missing_wire_ignored_paths_on
     assert!(
         failed_out.contains("Git-ignored path(s) that this slot's folder lacks") && failed_out.contains("local-gen"),
         "{failed_out}"
+    );
+}
+
+#[test]
+fn init_edits_seed_list_one_item_at_a_time() {
+    let lab = Lab::new("init-seed-edit");
+    lab.ok(&lab.repo, &["init", "--add-seed", "web/node_modules", "--add-seed", "dist/assets"]);
+    let shown = lab.ok(&lab.repo, &["init", "--show"]);
+    assert!(shown.contains("Seeded paths: web/node_modules, dist/assets") && shown.contains("--add-seed"), "{shown}");
+
+    lab.ok(&lab.repo, &["init", "--remove-seed", "web/node_modules"]);
+    let shown = lab.ok(&lab.repo, &["init", "--show"]);
+    assert!(!shown.contains("web/node_modules") && shown.contains("Seeded paths: dist/assets"), "{shown}");
+    assert!(!lab.xt(&lab.repo, &["init", "--remove-seed", "missing/dir"]).status.success());
+}
+
+#[test]
+fn session_start_is_compact_with_agents_md_and_subagent_start_sends_wire_identity_context() {
+    use serde_json::json;
+    let lab = Lab::new("compact-and-subagent-hooks");
+    lab.ok(&lab.repo, &["init"]);
+    let wire = lab.wire("alpha");
+
+    // Without AGENTS.md, SessionStart sends the full self-contained rules.
+    let full = hook(&lab, "session-start", json!({ "cwd": wire.to_str().unwrap() }));
+    assert!(full.contains("Uncommitted work: `xt checkpoint`"), "{full}");
+
+    // Once AGENTS.md carries Crosstalk's current section, SessionStart trims
+    // the repeated static rules and sends dynamic state only.
+    lab.ok(&lab.repo, &["agents", "install", "--instructions"]);
+    let compact = hook(&lab, "session-start", json!({ "cwd": wire.to_str().unwrap() }));
+    assert!(compact.contains("in wire `alpha`") && !compact.contains("Uncommitted work: `xt checkpoint`"), "{compact}");
+    assert!(compact.len() < full.len(), "compact ({}) should be shorter than full ({})", compact.len(), full.len());
+
+    // SubagentStart gives concise wire + subagent identity guidance and names
+    // the subagent's own transcript when supplied.
+    let sub = hook(
+        &lab,
+        "subagent-start",
+        json!({
+            "cwd": wire.to_str().unwrap(),
+            "session_id": "s-parent",
+            "agent_id": "a-123",
+            "agent_transcript_path": "C:/tmp/s-parent/subagents/agent-a-123.jsonl"
+        }),
+    );
+    assert!(
+        sub.contains("\"hookEventName\":\"SubagentStart\"")
+            && sub.contains("in wire `alpha`")
+            && sub.contains("agent-a-123.jsonl")
+            && sub.contains("without overwriting the parent session"),
+        "{sub}"
     );
 }

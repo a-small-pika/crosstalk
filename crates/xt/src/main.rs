@@ -170,7 +170,7 @@ enum Cmd {
         /// many GB unless `--allow-large-keep` is given (default 1).
         #[arg(long)]
         keep_limit_gb: Option<u64>,
-        /// Files Git ignores that every new wire, the gate lane and the
+        /// Files Git ignores that every new wire, build slot, the gate lane and the
         /// trunk checks get from the main folder, such as licensed assets or
         /// a bundle a build needs: patterns as for --keep (repeatable; the
         /// list is replaced, so name every path; `none` clears it). When the
@@ -178,6 +178,12 @@ enum Cmd {
         /// on the wires' volume and each wire gets clones of it.
         #[arg(long)]
         seed: Vec<String>,
+        /// Add a path to the seed list, keeping the rest (repeatable).
+        #[arg(long, value_name = "PATH")]
+        add_seed: Vec<String>,
+        /// Remove a path from the seed list, keeping the rest (repeatable).
+        #[arg(long, value_name = "PATH")]
+        remove_seed: Vec<String>,
         /// Warn when the wires' volume has less than this many GB free, and
         /// have builds and plugs give back room from build data below it
         /// (default: 15% of a volume of their own, else 10 GB).
@@ -931,6 +937,7 @@ enum HookCmd {
     WorktreeCreate,
     WorktreeRemove,
     SessionStart,
+    SubagentStart,
     PreToolUse,
     PostToolUse,
 }
@@ -1030,6 +1037,8 @@ fn run() -> Result<i32> {
             kept_days,
             keep_limit_gb,
             seed,
+            add_seed,
+            remove_seed,
             min_free_gb,
             incremental,
             sccache,
@@ -1115,6 +1124,23 @@ fn run() -> Result<i32> {
                 changed = true;
             } else if !seed.is_empty() {
                 repo.cfg.seed = seed.iter().map(|p| p.trim().replace('\\', "/").trim_matches('/').to_string()).collect();
+                changed = true;
+            }
+            if !add_seed.is_empty() || !remove_seed.is_empty() {
+                let tidy = |p: &str| p.trim().replace('\\', "/").trim_matches('/').to_string();
+                let mut list = repo.cfg.seed.clone();
+                for gone in remove_seed.iter().map(|p| tidy(p)) {
+                    if !list.contains(&gone) {
+                        bail!("`{gone}` is not among the seeded paths ({}): `xt init --show` lists them", list.join(", "));
+                    }
+                    list.retain(|p| *p != gone);
+                }
+                for added in add_seed.iter().map(|p| tidy(p)) {
+                    if !added.is_empty() && !list.contains(&added) {
+                        list.push(added);
+                    }
+                }
+                repo.cfg.seed = list;
                 changed = true;
             }
             if let Some(gb) = min_free_gb {
@@ -1711,7 +1737,7 @@ fn run() -> Result<i32> {
                     } else if repo.cfg.seed.is_empty() {
                         let deps = seed::unseeded_deps(&repo);
                         if !deps.is_empty() {
-                            let flags: Vec<String> = deps.iter().take(4).map(|d| format!("--seed \"{d}\"")).collect();
+                            let flags: Vec<String> = deps.iter().take(4).map(|d| format!("--add-seed \"{d}\"")).collect();
                             println!(
                                 "  not seeded (ignored in main): {}; ask the owner to add them (`xt init {}`)",
                                 checks::name_some(&deps, 4),
@@ -2649,6 +2675,7 @@ fn run() -> Result<i32> {
             HookCmd::WorktreeCreate => hook::worktree_create()?,
             HookCmd::WorktreeRemove => hook::worktree_remove()?,
             HookCmd::SessionStart => hook::session_start()?,
+            HookCmd::SubagentStart => hook::subagent_start()?,
             HookCmd::PreToolUse => hook::pre_tool_use()?,
             HookCmd::PostToolUse => hook::post_tool_use()?,
         },
@@ -2740,7 +2767,7 @@ fn show_setup(repo: &Repo) -> String {
     }
     out.push_str(
         "\nTo change one item and keep the rest: `xt init --add-check <command>`, `--add-check-when <paths> <command>`, \
-         `--remove-check <number>`, `--add-own <path>`, `--remove-own <path>`.\n",
+         `--remove-check <number>`, `--add-own <path>`, `--remove-own <path>`, `--add-seed <path>`, `--remove-seed <path>`.\n",
     );
     out
 }

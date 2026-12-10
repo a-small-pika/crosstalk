@@ -397,7 +397,7 @@ fn undescribed(repo: &Repo, command: &str, cwd: &Path) -> Option<String> {
                 ));
             }
             ["wire", "new", name, ..] => {
-                if let Some(Err(e)) = description_in(&own).map(|d| crate::repo::check_description(&d)) {
+                if let Some(Err(e)) = description_in(&own).map(|d| crate::repo::validate_description(&d)) {
                     return Some(format!(
                         "Crosstalk: {e:#}. Nothing was run. Say it again in 8 to 32 words: \
                          `xt wire new {name} --description \"<description>\"`."
@@ -948,36 +948,47 @@ pub fn post_tool_use() -> Result<()> {
     Ok(())
 }
 
-/// What an agent needs to know, given where it is.
+/// What an agent needs to know, given where it is. When AGENTS.md already
+/// carries Crosstalk's current section, omit the static workflow rules that
+/// AGENTS.md already gives and send only dynamic state (this wire, linked
+/// folders, tasks, notes, and missing identity).
 pub fn context_for(cwd: &Path, model_known: bool) -> Option<String> {
     let repo = Repo::open(cwd).ok()?;
+    let compact = crate::setup::has_current_instructions(&repo);
     let mut text = if let Some((root, _)) = wire::locate(&repo, cwd) {
         let rec = repo.records().into_iter().find(|r| r.path == root)?;
-        let mut text = format!(
-            "Crosstalk: you are in wire `{}` (branch `{}`), a Git worktree of your own; start every shell and \
-             long-running command from its folder. Commit here; when done, `xt plug` merges onto trunk, runs the \
-             checks and lands only if they pass (after a conflict: `xt sync`, resolve, commit, plug again; a full \
-             volume is not a failed check). A landing proves only what its checks test: add one with \
-             `--check \"<command>\"`; keep what you verified by hand with `xt evidence add <file>` or \
-             `--note \"<text>\"`, which goes with this wire's landing. Once landed, the \
-             wire is removed: start the next piece in a new one. Heavy builds and tests: `xt build -- <command>`, \
-             with nothing piped after it (its last line says how it ended). \
-             Uncommitted work: `xt checkpoint`, not `git stash`. If the shell refuses an `xt` command, the \
-             `crosstalk` MCP tool of the same name does the same.",
-            rec.name, rec.branch
-        );
+        let mut text = match compact {
+            true => format!("Crosstalk: in wire `{}` (branch `{}`).", rec.name, rec.branch),
+            false => format!(
+                "Crosstalk: you are in wire `{}` (branch `{}`), a Git worktree of your own; start every shell and \
+                 long-running command from its folder. Commit here; when done, `xt plug` merges onto trunk, runs the \
+                 checks and lands only if they pass (after a conflict: `xt sync`, resolve, commit, plug again; a full \
+                 volume is not a failed check). A landing proves only what its checks test: add one with \
+                 `--check \"<command>\"`; keep what you verified by hand with `xt evidence add <file>` or \
+                 `--note \"<text>\"`, which goes with this wire's landing. Once landed, the \
+                 wire is removed: start the next piece in a new one. Heavy builds and tests: `xt build -- <command>`, \
+                 with nothing piped after it (its last line says how it ended). \
+                 Uncommitted work: `xt checkpoint`, not `git stash`. If the shell refuses an `xt` command, the \
+                 `crosstalk` MCP tool of the same name does the same.",
+                rec.name, rec.branch
+            ),
+        };
         if !rec.checks.is_empty() {
             text.push_str(&format!(" This wire's plug also runs: {}.", rec.checks.join("; ")));
         }
         if repo.warm_builds_on() {
-            text.push_str(
-                " `xt build -- cargo ...` runs in a warm build folder with this wire's files, so rebuilds are \
+            text.push_str(match compact {
+                true => " Warm builds on: `xt build -- cargo ...` runs in a slot folder (`--take <path>` copies output here; `--here` builds in the wire).",
+                false => " `xt build -- cargo ...` runs in a warm build folder with this wire's files, so rebuilds are \
                  incremental; run what you built through `xt build` too, or copy it into the wire with \
                  `xt build --take <path> -- cargo ...`.",
-            );
+            });
         }
         if repo.rust_cache_on() {
-            text.push_str(" Cargo compiles through a cache shared by every wire: build as usual; do not set RUSTC_WRAPPER.");
+            text.push_str(match compact {
+                true => " Rust compile cache on: do not set RUSTC_WRAPPER.",
+                false => " Cargo compiles through a cache shared by every wire: build as usual; do not set RUSTC_WRAPPER.",
+            });
         }
         if !rec.described {
             text.push_str(
@@ -995,15 +1006,21 @@ pub fn context_for(cwd: &Path, model_known: bool) -> Option<String> {
             ));
         }
         if !rec.linked.is_empty() {
-            text.push_str(&format!(
-                " These folders are read-only links to a shared base: {}. Reading and building work normally, but \
-                 Glob, Grep and `ls` do NOT see inside them: use `xt search <words>` or `git grep <pattern> -- \
-                 <folder>`. Before writing there by any tool, run `xt own <path>` (`--deep` for a folder) and read \
-                 the file again; a `shared-checkout path`, `Permission denied` or `Access is denied` refusal means \
-                 this, and so does a program that refuses to read a file there because its real place is outside \
-                 the wire.",
-                rec.linked.join(", ")
-            ));
+            text.push_str(&match compact {
+                true => format!(
+                    " Linked folders (read-only; Glob/Grep skip them—use `xt search` or `git grep`; run `xt own --deep <folder>` before writing or if a tool rejects links): {}.",
+                    rec.linked.join(", ")
+                ),
+                false => format!(
+                    " These folders are read-only links to a shared base: {}. Reading and building work normally, but \
+                     Glob, Grep and `ls` do NOT see inside them: use `xt search <words>` or `git grep <pattern> -- \
+                     <folder>`. Before writing there by any tool, run `xt own <path>` (`--deep` for a folder) and read \
+                     the file again; a `shared-checkout path`, `Permission denied` or `Access is denied` refusal means \
+                     this, and so does a program that refuses to read a file there because its real place is outside \
+                     the wire.",
+                    rec.linked.join(", ")
+                ),
+            });
         }
         if repo.cfg.hard {
             let real = if repo.cfg.real.is_empty() {
@@ -1011,17 +1028,23 @@ pub fn context_for(cwd: &Path, model_known: bool) -> Option<String> {
             } else {
                 format!(" (except in {})", repo.cfg.real.join(", "))
             };
-            text.push_str(&format!(
-                " Most other files{real} are protected links to the shared base: Edit and Write make one editable \
-                 by themselves; a shell command that writes one in place (a formatter, `sed -i`) needs \
-                 `xt own <path>` first."
-            ));
+            text.push_str(&match compact {
+                true => format!(" Other tracked files{real} are hard-linked (read-only for shell tools until `xt own <path>`)."),
+                false => format!(
+                    " Most other files{real} are protected links to the shared base: Edit and Write make one editable \
+                     by themselves; a shell command that writes one in place (a formatter, `sed -i`) needs \
+                     `xt own <path>` first."
+                ),
+            });
         }
         text
     } else {
-        "Crosstalk is set up in this repository. Do your work in a wire, not in the main folder: enter a \
-         worktree (the EnterWorktree tool, or `xt wire new <name>`), commit there, and finish with `xt plug`."
-            .to_string()
+        match compact {
+            true => "Crosstalk: in the main folder. Start work in a wire, not here.".to_string(),
+            false => "Crosstalk is set up in this repository. Do your work in a wire, not in the main folder: enter a \
+             worktree (the EnterWorktree tool, or `xt wire new <name>`), commit there, and finish with `xt plug`."
+                .to_string(),
+        }
     };
     if let Ok(list) = notes::list(&repo) {
         if !list.is_empty() {
@@ -1098,13 +1121,18 @@ pub fn context_for(cwd: &Path, model_known: bool) -> Option<String> {
              `xt whoami --model <model id>` (through the MCP tools, pass `model`).",
         );
     }
-    text.push_str(
-        " Find code, declared names and notes anywhere, linked folders and other wires included, with \
-         `xt search <words>`; a `Not searched` line means some large files were left out. `xt agents guide` has \
-         the details.",
-    );
+    if !compact {
+        text.push_str(
+            " Find code, declared names and notes anywhere, linked folders and other wires included, with \
+             `xt search <words>`; a `Not searched` line means some large files were left out. `xt agents guide` has \
+             the details.",
+        );
+    }
     if repo.cfg.feedback {
-        text.push_str(FEEDBACK_CONTEXT);
+        text.push_str(match compact {
+            true => " Feedback on Crosstalk is on: read `xt feedback guide` once, check `xt feedback list`, and file issues with `xt feedback add`.",
+            false => FEEDBACK_CONTEXT,
+        });
     }
     Some(text)
 }
@@ -1207,6 +1235,58 @@ pub fn session_start() -> Result<()> {
     Ok(())
 }
 
+/// `SubagentStart`: concise wire and identity context for a Claude Code
+/// subagent, without repeating AGENTS.md.
+pub fn subagent_start() -> Result<()> {
+    let input = read_input().unwrap_or(serde_json::Value::Null);
+    let cwd = match input.is_null() {
+        true => PathBuf::from("."),
+        false => input_cwd(&input),
+    };
+    let Ok(repo) = Repo::open(&cwd) else { return Ok(()) };
+    if !repo.initialised {
+        return Ok(());
+    }
+    let mut text = if let Some((root, _)) = wire::locate(&repo, &cwd) {
+        if let Some(rec) = repo.records().into_iter().find(|r| r.path == root) {
+            let mut s = format!("Crosstalk (subagent): in wire `{}` (branch `{}`).", rec.name, rec.branch);
+            if !rec.linked.is_empty() {
+                s.push_str(&format!(
+                    " Linked folders (read-only; use `xt search` / `git grep`, `xt own --deep` before writing): {}.",
+                    rec.linked.join(", ")
+                ));
+            }
+            if !rec.described {
+                s.push_str(" Undescribed wire: run `xt wire describe \"<description>\"`.");
+            }
+            s
+        } else {
+            "Crosstalk (subagent): in a wire.".to_string()
+        }
+    } else {
+        "Crosstalk (subagent): in the main folder; work in a wire (`xt wire new <name> --description \"...\"`), not here."
+            .to_string()
+    };
+    let sub_transcript = input["agent_transcript_path"].as_str().filter(|s| !s.trim().is_empty());
+    match sub_transcript {
+        Some(path) => text.push_str(&format!(
+            " If your model differs from the parent session, pass `--model <id>` or run `xt whoami --model <id> --transcript \"{path}\"` \
+             inside your wire (kept for that wire alone without overwriting the parent session)."
+        )),
+        None => text.push_str(
+            " If your model differs from the parent session, pass `--model <id>` or run `xt whoami --model <id>` inside \
+             your wire (kept for that wire alone without overwriting the parent session).",
+        ),
+    }
+    println!(
+        "{}",
+        serde_json::json!({
+            "hookSpecificOutput": { "hookEventName": "SubagentStart", "additionalContext": text }
+        })
+    );
+    Ok(())
+}
+
 /// The `hooks` object for Claude Code settings.
 pub fn hooks_json(exe: &str) -> serde_json::Value {
     let hook = |sub: &str| serde_json::json!({ "type": "command", "command": format!("\"{exe}\" hook {sub}") });
@@ -1217,6 +1297,7 @@ pub fn hooks_json(exe: &str) -> serde_json::Value {
         "WorktreeCreate": [{ "hooks": [hook("worktree-create")] }],
         "WorktreeRemove": [{ "hooks": [hook("worktree-remove")] }],
         "SessionStart": [{ "hooks": [hook("session-start")] }],
+        "SubagentStart": [{ "hooks": [hook("subagent-start")] }],
         "PreToolUse": [
             { "matcher": edits, "hooks": [hook("pre-tool-use")] },
             // Refuses `git stash`, deleting a wire by hand, owner commands

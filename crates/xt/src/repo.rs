@@ -249,46 +249,76 @@ impl WireRecord {
     }
 }
 
-/// A wire's description: 8 to 32 words saying what it is for.
-pub fn check_description(text: &str) -> Result<String> {
+/// Preferred and hard word bounds for a wire's description: 8 to 32 words are
+/// preferred, 33 to 48 are accepted with a note (avoiding wasted agent retry
+/// turns over a couple of words), and anything outside 8..=48 is refused.
+pub const DESCRIPTION_MIN: usize = 8;
+pub const DESCRIPTION_TARGET_MAX: usize = 32;
+pub const DESCRIPTION_HARD_MAX: usize = 48;
+
+/// Validate a wire's description without printing. Returns the normalized text
+/// and an optional soft warning when it is between 33 and 48 words.
+pub fn validate_description(text: &str) -> Result<(String, Option<String>)> {
     let words: Vec<&str> = text.split_whitespace().collect();
-    if words.len() < 8 {
+    if words.len() < DESCRIPTION_MIN {
         bail!(
             "a wire's description is 8 to 32 words (space-separated) saying what the wire is for and what done looks \
              like; this one has {} (add at least {} more)",
             words.len(),
-            8 - words.len()
+            DESCRIPTION_MIN - words.len()
         );
     }
-    if words.len() > 32 {
-        let over = words.len() - 32;
-        let excess = words[32..].join(" ");
+    if words.len() > DESCRIPTION_HARD_MAX {
+        let over = words.len() - DESCRIPTION_HARD_MAX;
+        let excess = words[DESCRIPTION_TARGET_MAX..].join(" ");
         bail!(
-            "a wire's description is 8 to 32 words (space-separated) saying what the wire is for and what done looks \
-             like; this one has {} ({over} too many; word 32 is \"{}\", followed by: \"{excess}\")",
+            "a wire's description is 8 to 32 words (space-separated, accepted up to {DESCRIPTION_HARD_MAX}) saying what \
+             the wire is for and what done looks like; this one has {} ({over} over {DESCRIPTION_HARD_MAX}; word 32 is \
+             \"{}\", followed by: \"{excess}\")",
             words.len(),
-            words[31]
+            words[DESCRIPTION_TARGET_MAX - 1]
         );
     }
-    Ok(words.join(" "))
+    let note = (words.len() > DESCRIPTION_TARGET_MAX).then(|| {
+        format!(
+            "description has {} words (prefer 8 to 32); kept as given",
+            words.len()
+        )
+    });
+    Ok((words.join(" "), note))
+}
+
+/// A wire's description: 8 to 32 words preferred, accepted up to 48 with a note.
+pub fn check_description(text: &str) -> Result<String> {
+    let (cleaned, note) = validate_description(text)?;
+    if let Some(note) = note {
+        eprintln!("crosstalk: note: {note}");
+    }
+    Ok(cleaned)
 }
 
 #[cfg(test)]
 mod description_tests {
-    use super::check_description;
+    use super::validate_description;
 
     #[test]
     fn description_errors_say_how_words_are_counted_and_where_the_limit_falls() {
-        let short = check_description("only three words").unwrap_err().to_string();
+        let short = validate_description("only three words").unwrap_err().to_string();
         assert!(short.contains("8 to 32 words") && short.contains("add at least 5 more"), "{short}");
-        let long_text: String = (1..=35).map(|i| format!("w{i}")).collect::<Vec<_>>().join(" ");
-        let long = check_description(&long_text).unwrap_err().to_string();
+        // Slightly over 32 words is accepted with a soft note instead of forcing a retry.
+        let slightly_long: String = (1..=35).map(|i| format!("w{i}")).collect::<Vec<_>>().join(" ");
+        let (kept, note) = validate_description(&slightly_long).unwrap();
+        assert_eq!(kept, slightly_long);
+        assert!(note.as_deref().is_some_and(|n| n.contains("35 words")), "{note:?}");
+        // Over the hard cap (48 words) is still refused with exact cut-point diagnostics.
+        let too_long: String = (1..=50).map(|i| format!("w{i}")).collect::<Vec<_>>().join(" ");
+        let err = validate_description(&too_long).unwrap_err().to_string();
         assert!(
-            long.contains("8 to 32 words")
-                && long.contains("35 (3 too many")
-                && long.contains("word 32 is \"w32\"")
-                && long.contains("w33 w34 w35"),
-            "{long}"
+            err.contains("8 to 32 words")
+                && err.contains("50 (2 over 48")
+                && err.contains("word 32 is \"w32\"")
+                && err.contains("w33 w34"),
+            "{err}"
         );
     }
 }

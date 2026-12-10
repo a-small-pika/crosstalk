@@ -422,6 +422,29 @@ fn call(name: &str, args: &Value, cwd: &Path) -> Result<String> {
                     c.reset
                 ));
             }
+            if let Some(src_name) = made.record.from.as_deref() {
+                if let Some(src) = repo.record(src_name).filter(|r| r.path.is_dir()) {
+                    let missing: Vec<String> = crate::seed::ignored_inputs_in(&src.path)
+                        .into_iter()
+                        .filter(|rel| std::fs::symlink_metadata(made.record.path.join(rel)).is_err())
+                        .collect();
+                    if !missing.is_empty() {
+                        text.push_str(&format!(
+                            "\nIgnored path(s) in `{src_name}` not carried here: {} (install/build here, or ask the \
+                             owner to run `xt init --add-seed`).",
+                            crate::checks::name_some(&missing, 4)
+                        ));
+                    }
+                }
+            } else if repo.cfg.seed.is_empty() {
+                let deps = crate::seed::unseeded_deps(&repo);
+                if !deps.is_empty() {
+                    text.push_str(&format!(
+                        "\nUnseeded dependency folder(s) in main: {} (ask the owner to run `xt init --add-seed`).",
+                        crate::checks::name_some(&deps, 4)
+                    ));
+                }
+            }
             if asked {
                 text.push_str("\nIt has no description: call `wire_describe` with 8 to 32 words saying what it is for.");
             }
