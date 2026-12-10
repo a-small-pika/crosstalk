@@ -486,6 +486,9 @@ mod tests {
 
     #[test]
     fn a_worktree_names_its_folder_file_and_record() {
+        // As xt does when it starts: run as administrator (as CI is), what
+        // this process makes would otherwise belong to the Administrators group.
+        own_what_is_made();
         let dir = std::env::temp_dir().join(format!("xt-owner-{}", std::process::id()));
         let wire = dir.join("w");
         let record = dir.join("main").join(".git").join("worktrees").join("w");
