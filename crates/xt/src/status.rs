@@ -156,7 +156,10 @@ pub struct Report {
     pub seed: Option<String>,
 }
 
-pub fn gather(repo: &Repo, cwd: &Path) -> Result<Report> {
+/// Gather status for every wire. With `quick`, skips untracked-file walks,
+/// global handle-table probes, and cross-wire overlap diffs for faster status
+/// checks in large repositories.
+pub fn gather(repo: &Repo, cwd: &Path, quick: bool) -> Result<Report> {
     let records = repo.records();
     let record_folds: Vec<String> = records.iter().map(|r| crate::procs::fold(&r.path)).collect();
     let here = match wire::locate(repo, cwd) {
@@ -196,8 +199,9 @@ pub fn gather(repo: &Repo, cwd: &Path) -> Result<Report> {
                     let exists = w.path.is_dir();
                     let w_fold = crate::procs::fold(&w.path);
                     // A wire Git refuses is not clean: nobody can work in it.
+                    let status_args: &[&str] = if quick { &["--untracked-files=no"] } else { &[] };
                     let (uncommitted, refused) = match exists {
-                        true => match wire::status(&w.path, &[]) {
+                        true => match wire::status(&w.path, status_args) {
                             Ok(s) => (s.lines().count(), None),
                             Err(e) => (0, Some(refusal(&w.path, &e))),
                         },
@@ -228,7 +232,11 @@ pub fn gather(repo: &Repo, cwd: &Path) -> Result<Report> {
                         })
                         .unwrap_or_default();
                     let owns = sizes.wires.iter().find(|(n, _, _)| *n == w.name).map(|(_, b, _)| *b);
-                    let used = if exists { users.of_named(&w.path) } else { None };
+                    let used = match (exists, quick) {
+                        (true, true) => users.of_quickly(&w.path),
+                        (true, false) => users.of_named(&w.path),
+                        (false, _) => None,
+                    };
                     // Held by anything at all, this command's own shell
                     // included, it cannot be removed; shown as in use only
                     // when something else uses it.
@@ -281,16 +289,20 @@ pub fn gather(repo: &Repo, cwd: &Path) -> Result<Report> {
     );
     let mut wires = wires;
     // Ready wires that change the same files, as they stand.
-    let ready: Vec<(usize, Vec<String>)> = wires
-        .iter()
-        .enumerate()
-        .filter(|(_, w)| !w.landed && w.ready.as_ref().is_some_and(|r| !r.changed))
-        .filter_map(|(i, w)| {
-            let fold = crate::procs::fold(&w.path);
-            let head = heads.iter().find(|(p, _)| *p == fold).map(|(_, h)| h.clone())?;
-            Some((i, crate::plug::changes_since(repo, &trunk, &head)))
-        })
-        .collect();
+    let ready: Vec<(usize, Vec<String>)> = if quick {
+        Vec::new()
+    } else {
+        wires
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| !w.landed && w.ready.as_ref().is_some_and(|r| !r.changed))
+            .filter_map(|(i, w)| {
+                let fold = crate::procs::fold(&w.path);
+                let head = heads.iter().find(|(p, _)| *p == fold).map(|(_, h)| h.clone())?;
+                Some((i, crate::plug::changes_since(repo, &trunk, &head)))
+            })
+            .collect()
+    };
     for (i, mine) in &ready {
         for (j, theirs) in ready.iter().filter(|(j, _)| j != i) {
             let shared: Vec<String> = mine.iter().filter(|f| theirs.contains(f)).cloned().collect();

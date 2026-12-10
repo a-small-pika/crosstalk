@@ -3,6 +3,17 @@
 Crosstalk is a preview. Versions before 1.0 may change commands and the layout of
 `.git\crosstalk` between minor versions; the notes below say when one does.
 
+## 0.14.0
+
+Faster diagnostics on large repositories, bulk-seeding, carrying build outputs across stacked wires, opt-in main-folder edit protection, MCP build queue inspection, and safe in-place self-updates.
+
+- **Bulk-seed all wires, slots, and the gate lane (`xt wire seed --all`):** refreshes the volume seed copy once and clones seeded files into every existing wire, every idle warm build slot, and the idle gate lane (reporting any busy slot to retry later).
+- **Block-clone ignored outputs into stacked wires (`xt wire new --from <wire> --carry <path>`):** repeatable `--carry <path>` (and `carry` on MCP `wire_new`) block-clones an ignored file or folder (such as a built binary or generated bundle) from the source wire into the new wire at zero extra disk cost on ReFS/COW volumes.
+- **Opt-in main-folder edit guard (`xt init --guard-main on|off`):** refuses Claude Code file edits aimed at the main folder even when a session starts in the main folder (leaving `.git/`, `.claude/`, `.agents/`, `AGENTS.md`, `CLAUDE.md`, `.mcp.json`, and `XT_ALLOW_MAIN=1` untouched). Shown in `xt doctor` and `xt init --show`.
+- **Faster `xt doctor`, faster `xt status --quick`, and leaner `Last plug:` output:** `xt doctor` caps per-folder file walks when scanning large unseeded directories (`5,000` files) for a major speedup on large repositories; `xt status --quick` (and MCP `status` with `quick: true`) skips untracked-file walks, global handle-table probes, and cross-wire overlap diffs; and `Last plug:` collapses lists of more than two skipped checks into a single count instead of repeating every skipped command and path pattern.
+- **`build_queue` MCP tool:** read-only MCP tool returning active build slots, waiting jobs with time estimates and `--max-hold` bounds, and held named locks.
+- **Safe self-updater (`xt update`):** `xt update --check` checks GitHub for a newer release; `xt update` downloads the Windows release archive, verifies its SHA-256 checksum, and replaces `xt.exe` via rename-and-copy so running MCP servers are never disrupted (`xt update --from <file>` installs from a local build).
+
 ## 0.13.0
 
 Run `xt agents install` again after upgrading to add the new Claude Code `SubagentStart` hook.

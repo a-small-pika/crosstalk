@@ -884,7 +884,7 @@ fn mcp_offers_every_tool_and_acts_on_a_named_wire_from_the_main_folder() {
         [
             "status", "wire_new", "plug", "sync", "own", "checkpoint", "note_add", "note_search", "search", "task_list",
             "task_add", "task_update", "wire_drop", "wire_checks", "scratch_add", "evidence_add", "wire_describe", "wire_ready",
-            "wire_seed"
+            "wire_seed", "build_queue"
         ]
     );
     for t in tools {
@@ -4083,4 +4083,102 @@ fn session_start_is_compact_with_agents_md_and_subagent_start_sends_wire_identit
             && sub.contains("without overwriting the parent session"),
         "{sub}"
     );
+}
+
+#[test]
+fn wire_seed_all_seeds_existing_wires_and_carry_clones_from_source_wire() {
+    let lab = Lab::new("seed-all-and-carry");
+    fs::write(lab.repo.join(".gitignore"), "deps/\nlocal-bin/\n").unwrap();
+    lab.commit_all(&lab.repo, "ignore deps and local-bin");
+    fs::create_dir_all(lab.repo.join("deps")).unwrap();
+    fs::write(lab.repo.join("deps").join("lib.js"), "module.exports = 42;\n").unwrap();
+    lab.ok(&lab.repo, &["init"]);
+
+    // Make two wires before adding the seed path.
+    let w1 = lab.wire("one");
+    let w2 = lab.wire("two");
+    assert!(!w1.join("deps").join("lib.js").exists());
+
+    lab.ok(&lab.repo, &["init", "--add-seed", "deps"]);
+    let all = lab.ok(&lab.repo, &["wire", "seed", "--all"]);
+    assert!(all.contains("2 wire(s)"), "{all}");
+    assert!(w1.join("deps").join("lib.js").is_file() && w2.join("deps").join("lib.js").is_file());
+
+    // Build an ignored output in wire `one`, then stack wire `three` with `--carry`.
+    fs::create_dir_all(w1.join("local-bin")).unwrap();
+    fs::write(w1.join("local-bin").join("tool.txt"), "built-in-one\n").unwrap();
+    let made = lab.ok(
+        &lab.repo,
+        &[
+            "wire", "new", "three", "--from", "one", "--carry", "local-bin",
+            "--description", "Stack wire three on wire one carrying its built output folder",
+        ],
+    );
+    assert!(made.contains("carried `local-bin` from `one`"), "{made}");
+    let w3 = lab.repo.join(".claude").join("worktrees").join("three");
+    assert_eq!(fs::read_to_string(w3.join("local-bin").join("tool.txt")).unwrap(), "built-in-one\n");
+
+    // Path traversal in `--carry` is refused.
+    let bad = lab.xt(
+        &lab.repo,
+        &[
+            "wire", "new", "four", "--from", "one", "--carry", "../outside",
+            "--description", "Verify path traversal in carry option is rejected by wire new",
+        ],
+    );
+    assert!(!bad.status.success() && text(&bad).contains("relative path inside the wire"), "{}", text(&bad));
+}
+
+#[test]
+fn guard_main_blocks_edits_from_main_but_allows_agent_config_and_wires() {
+    use serde_json::json;
+    let lab = Lab::new("guard-main");
+    lab.ok(&lab.repo, &["init", "--guard-main", "on"]);
+    let wire = lab.wire("alpha");
+
+    let edit = |cwd: &Path, file: PathBuf| json!({ "tool_name": "Edit", "cwd": cwd, "tool_input": { "file_path": file } });
+    // Coordinator in main editing a tracked source file is refused.
+    let denied = hook(&lab, "pre-tool-use", edit(&lab.repo, lab.repo.join("src").join("lib.txt")));
+    assert!(denied.contains("guards the main folder against direct edits"), "{denied}");
+
+    // Agent config files in main (AGENTS.md, .claude/...) are still editable.
+    assert!(hook(&lab, "pre-tool-use", edit(&lab.repo, lab.repo.join("AGENTS.md"))).is_empty());
+    assert!(hook(&lab, "pre-tool-use", edit(&lab.repo, lab.repo.join(".claude").join("settings.local.json"))).is_empty());
+
+    // Edits inside a wire are allowed as usual.
+    assert!(hook(&lab, "pre-tool-use", edit(&wire, wire.join("src").join("lib.txt"))).is_empty());
+}
+
+#[test]
+fn status_quick_build_queue_mcp_and_local_update_work() {
+    use serde_json::json;
+    let lab = Lab::new("quick-and-update");
+    lab.ok(&lab.repo, &["init"]);
+    let _wire = lab.wire("alpha");
+
+    let quick = lab.ok(&lab.repo, &["status", "--quick"]);
+    assert!(quick.contains("alpha"), "{quick}");
+
+    // MCP `build_queue` answers cleanly with slot info.
+    let reply = mcp_session(
+        &lab.repo,
+        &[
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "build_queue", "arguments": {} } }),
+        ],
+    );
+    let queue_text = reply[1]["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(queue_text.contains("Build slots:"), "{queue_text}");
+
+    // `xt update --from` safely replaces a running copy of `xt` with another binary.
+    let bin_name = if cfg!(windows) { "xt-copy.exe" } else { "xt-copy" };
+    let copy_a = lab.root.join(bin_name);
+    let copy_b = lab.root.join(if cfg!(windows) { "xt-src.exe" } else { "xt-src" });
+    let src_exe = env!("CARGO_BIN_EXE_xt");
+    fs::copy(src_exe, &copy_a).unwrap();
+    fs::copy(src_exe, &copy_b).unwrap();
+    let updated = Command::new(&copy_a).args(["update", "--from", copy_b.to_str().unwrap()]).output().unwrap();
+    let out = text(&updated);
+    assert!(updated.status.success() && out.contains("Updated "), "{out}");
+    assert!(Command::new(&copy_a).arg("--version").output().unwrap().status.success());
 }

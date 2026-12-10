@@ -27,8 +27,10 @@ cargo build --release
 Copy-Item target\release\xt.exe $HOME\.local\bin\xt.exe
 ```
 
-`xt --version` checks it is found. To upgrade, replace the file, then run
-`xt agents install` again in each repository (see step 4).
+`xt --version` checks it is found. To upgrade, run `xt update` (or `xt update --from
+target\release\xt.exe` from a local build — it verifies the binary and replaces `xt.exe`
+safely without disrupting running MCP servers), then run `xt agents install` again in
+each repository (see step 4). `xt update --check` checks GitHub without installing.
 
 ### 2. Create the shared volume (Windows, once per machine)
 
@@ -1420,7 +1422,7 @@ and letter works with the existing settings; bases are rebuilt when next needed.
 | `xt agents install` / `print` / `instructions` / `guide` | Connects agents, shows the hook settings, prints the `AGENTS.md` section, or prints the details for agents. `--mcp`, `--antigravity`, `--instructions`, `--shared` |
 | `xt wire new <name>` | Creates a wire. `--description "<8 to 32 words>"`, `--from <wire, branch or commit>`, `--verify`, `--full`, `--no-build-output` |
 | `xt wire describe "<words>"` | Says what a wire is for. `--wire <name>` |
-| `xt wire seed` | Brings the seed list's files into a wire that lacks some; files it has stay. `--wire <name>` |
+| `xt wire seed` | Brings the seed list's files into a wire that lacks some; files it has stay. `--wire <name>`, `--all` (all wires, idle slots, and gate lane) |
 | `xt wire list` | Lists every worktree of the repository, with what each wire is for |
 | `xt wire drop <name>...` | Removes wires. `--dry-run` shows what would happen; `--force` saves uncommitted work as a checkpoint, then removes it; `--keep <pattern>` moves ignored files out first; `--allow-large-keep`; `--scratch keep\|delete`; `--group` takes the lanes too; `--stop-orphans` stops processes nothing waits for; `--when-free` removes it now if nothing uses it, else once nothing does |
 | `xt wire checks` | Lists, or with `--add <command>` and `--remove <command or all>` sets, the checks this wire's plug runs beside the repository's. `--wire <name>` |

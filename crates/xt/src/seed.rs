@@ -448,11 +448,16 @@ pub fn describe_state(repo: &Repo, state: Option<&State>) -> String {
     format!("{list}: {found}, as found {} ago; {how}", ago(s.looked_unix))
 }
 
+/// Per-folder file count cap when scanning unseeded directories in `xt doctor`,
+/// keeping `xt doctor` fast on repositories with huge ignored asset trees.
+pub const UNSEEDED_CAP: u64 = 5_000;
+
 /// Folders Git ignores in the main folder that new wires do not get and
 /// that look like inputs rather than build output or caches: not on the
 /// seed list, no part of the path starting with `.`, not `node_modules`,
 /// no `CACHEDIR.TAG` in them (Cargo's `target` has one), and at least 1,000
-/// files or 100 MB. Largest first; a folder is counted to 100,000 files.
+/// files or 100 MB. Largest first; a folder is counted up to [`UNSEEDED_CAP`]
+/// files.
 pub fn unseeded(repo: &Repo) -> Vec<Root> {
     let Ok(listed) =
         crate::git::git(&repo.main, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"])
@@ -483,7 +488,7 @@ pub fn unseeded(repo: &Repo) -> Vec<Root> {
                 if entry.file_type().is_file() {
                     files += 1;
                     bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
-                    if files >= 100_000 {
+                    if files >= UNSEEDED_CAP {
                         break;
                     }
                 }

@@ -78,7 +78,8 @@ fn base_tools() -> Value {
             "name": "status",
             "description": "Where you are (main folder or a wire), the rules for this repository, open tasks and note topics, and each wire's state: uncommitted files, commits ahead of or behind trunk, age, what it was started from, whether it has landed, and whether a process is using it (working anywhere in it, or holding a file in it open), with each such process named: its number, program, command, start and whether what started it has ended. Also what is running in the build slots and who is waiting, the last plug and trunk check, and a warning when the wires' disk is low. Call this first.",
             "inputSchema": { "type": "object", "properties": {
-                "all": { "type": "boolean", "description": "Also list worktrees that Crosstalk does not manage" }
+                "all": { "type": "boolean", "description": "Also list worktrees that Crosstalk does not manage" },
+                "quick": { "type": "boolean", "description": "Faster status in large repositories: skips untracked-file scans, handle-table probes, and cross-wire overlap checks" }
             } }
         },
         {
@@ -89,7 +90,8 @@ fn base_tools() -> Value {
                 "description": { "type": "string", "description": "What the wire is for and what done looks like, in 8 to 32 words" },
                 "from": { "type": "string", "description": "What to start from instead of trunk: another wire's name (to stack on its unlanded work), a branch or a commit" },
                 "full": { "type": "boolean", "description": "Make every folder a real, writable copy instead of linking any to the shared base. Slower" },
-                "no_build_output": { "type": "boolean", "description": "Leave out the saved build output, for work that builds nothing, such as documentation: quicker, and takes no room" }
+                "no_build_output": { "type": "boolean", "description": "Leave out the saved build output, for work that builds nothing, such as documentation: quicker, and takes no room" },
+                "carry": { "type": "array", "items": { "type": "string" }, "description": "With `from` naming an existing wire: block-clone these ignored files or folders (such as a built binary or bundle) from that wire into the new one" }
             })) }
         },
         {
@@ -256,6 +258,11 @@ fn base_tools() -> Value {
             "inputSchema": { "type": "object", "properties": {
                 "wire": wire.clone()
             } }
+        },
+        {
+            "name": "build_queue",
+            "description": "Show what is currently running in the repository's build slots, who is waiting in order with time estimates and --max-hold bounds, and any named locks currently held. Read-only and instant.",
+            "inputSchema": { "type": "object", "properties": {} }
         }
     ])
 }
@@ -381,7 +388,8 @@ fn call(name: &str, args: &Value, cwd: &Path) -> Result<String> {
     match name {
         "status" => {
             let all = args["all"].as_bool().unwrap_or(false);
-            let mut text = crate::status::render(&crate::status::gather(&repo, &cwd)?, all);
+            let quick = args["quick"].as_bool().unwrap_or(false);
+            let mut text = crate::status::render(&crate::status::gather(&repo, &cwd, quick)?, all);
             text.push_str(&crate::slots::describe(&repo));
             text.push_str(&crate::slots::describe_locks(&repo));
             if !SENT_RULES.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -389,6 +397,14 @@ fn call(name: &str, args: &Value, cwd: &Path) -> Result<String> {
                     text.push_str(&ctx);
                 }
             }
+            Ok(text)
+        }
+        "build_queue" => {
+            let mut text = match crate::slots::describe(&repo).as_str() {
+                "" => format!("Build slots: all {} free, nobody waiting.\n", repo.build_slots()),
+                line => line.to_string(),
+            };
+            text.push_str(&crate::slots::describe_locks(&repo));
             Ok(text)
         }
         "wire_new" => {
@@ -399,7 +415,14 @@ fn call(name: &str, args: &Value, cwd: &Path) -> Result<String> {
             let asked = description.is_none();
             let no_build_output = args["no_build_output"].as_bool().unwrap_or(false);
             let purpose = wire::Purpose { description, author: Some(by.clone()), no_build_output };
-            let made = wire::create(&repo, wire_name, args["from"].as_str(), false, full, purpose)?;
+            let from_arg = args["from"].as_str();
+            let made = wire::create(&repo, wire_name, from_arg, false, full, purpose)?;
+            let carry_paths = strings(&args["carry"]);
+            let carried = match (from_arg, carry_paths.is_empty()) {
+                (Some(src), false) => wire::carry_from(&repo, src, &made.record.path, &carry_paths)?,
+                (None, false) => anyhow::bail!("`carry` requires `from` naming an existing wire"),
+                _ => Vec::new(),
+            };
             let s = made.record.stats.clone().unwrap_or_default();
             let mut text = format!(
                 "Wire {} is ready at {}\nbranch {}, {} files in {} ms",
@@ -422,6 +445,9 @@ fn call(name: &str, args: &Value, cwd: &Path) -> Result<String> {
                     c.reset
                 ));
             }
+            for c in &carried {
+                text.push_str(&format!("\nCarried `{}` ({} file(s), {}).", c.path, c.files, human(c.bytes)));
+            }
             if let Some(src_name) = made.record.from.as_deref() {
                 if let Some(src) = repo.record(src_name).filter(|r| r.path.is_dir()) {
                     let missing: Vec<String> = crate::seed::ignored_inputs_in(&src.path)
@@ -430,8 +456,8 @@ fn call(name: &str, args: &Value, cwd: &Path) -> Result<String> {
                         .collect();
                     if !missing.is_empty() {
                         text.push_str(&format!(
-                            "\nIgnored path(s) in `{src_name}` not carried here: {} (install/build here, or ask the \
-                             owner to run `xt init --add-seed`).",
+                            "\nIgnored path(s) in `{src_name}` not carried here: {} (pass `carry` on `wire_new`, \
+                             install/build here, or ask the owner to run `xt init --add-seed`).",
                             crate::checks::name_some(&missing, 4)
                         ));
                     }

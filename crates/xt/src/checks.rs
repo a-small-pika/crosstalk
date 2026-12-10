@@ -468,7 +468,11 @@ pub fn describe_last(record: &Record, evidence: &[PathBuf], now: u64) -> String 
         out.push_str(" No check was run.");
     }
     if !record.skipped.is_empty() {
-        out.push_str(&format!(" Skipped, nothing they cover changed: {}.", record.skipped.join("; ")));
+        if record.skipped.len() <= 2 {
+            out.push_str(&format!(" Skipped, nothing they cover changed: {}.", record.skipped.join("; ")));
+        } else {
+            out.push_str(&format!(" Skipped {} check(s) (nothing they cover changed).", record.skipped.len()));
+        }
     }
     if !record.uncovered.is_empty() && record.state == "landed" {
         out.push_str(&format!(

@@ -132,6 +132,10 @@ pub struct Config {
     /// Run plug checks in the order given, not shortest first.
     #[serde(default)]
     pub checks_in_given_order: bool,
+    /// Refuse file edits aimed at the main folder even when the session is
+    /// started in the main folder (opt-in via `xt init --guard-main on`).
+    #[serde(default)]
+    pub guard_main: bool,
 }
 
 impl Config {
@@ -520,6 +524,7 @@ impl Repo {
             warm_builds: None,
             feedback: false,
             checks_in_given_order: false,
+            guard_main: false,
         }
     }
 

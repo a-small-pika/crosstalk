@@ -308,6 +308,7 @@ fn owner_command_in(command: &str) -> Option<String> {
         }
         let owners = match sub {
             "init" | "gc" | "golden" | "unlock" | "check" => true,
+            "update" => !has("--check"),
             "volume" => second != "status",
             "agents" => second == "install",
             "wire" => second == "migrate",
@@ -602,17 +603,20 @@ fn guard_shell(input: &serde_json::Value) -> Result<()> {
     Ok(())
 }
 
-/// `PreToolUse` for file-editing tools in a session that works in a wire:
-/// refuse an edit aimed at the main folder, which follows trunk. Such an
-/// edit is not in the wire, does not land with `xt plug`, and can block the
-/// next landing. A session working in the main folder (a coordinator) is
-/// left alone, and so is everyone with `XT_ALLOW_MAIN` set.
+/// `PreToolUse` for file-editing tools: refuse an edit aimed at the main
+/// folder (which follows trunk) when the session works in a wire, OR when the
+/// repository opted into `xt init --guard-main on` (even from the main folder).
+/// Agent setup files (`.claude/`, `.agents/`, `AGENTS.md`, `CLAUDE.md`,
+/// `.mcp.json`) and sessions with `XT_ALLOW_MAIN` are left alone.
 fn guard_main(repo: &Repo, input: &serde_json::Value, file: &Path) -> bool {
     if std::env::var_os("XT_ALLOW_MAIN").is_some() {
         return false;
     }
     let cwd = input_cwd(input);
-    let Some((root, _)) = wire::locate(repo, &cwd) else { return false };
+    let in_wire = wire::locate(repo, &cwd);
+    if in_wire.is_none() && !repo.cfg.guard_main {
+        return false;
+    }
     // Named in full, as the wire is: `C:\Users\RUNNER~1` is `C:\Users\runneradmin`.
     let file: &Path = &crate::procs::long_name(file);
     let (main, at) = (crate::procs::fold(&repo.main), crate::procs::fold(file));
@@ -622,6 +626,18 @@ fn guard_main(repo: &Repo, input: &serde_json::Value, file: &Path) -> bool {
     let rel = at[main.len()..].trim_start_matches('\\');
     if rel.is_empty() || rel == ".git" || rel.starts_with(".git\\") {
         return false;
+    }
+    // In coordinator guard mode (outside a wire), still let agent config files
+    // in the main folder be maintained.
+    if in_wire.is_none() {
+        let allowed = rel == ".claude"
+            || rel.starts_with(".claude\\")
+            || rel == ".agents"
+            || rel.starts_with(".agents\\")
+            || matches!(rel, "agents.md" | "claude.md" | "claude.local.md" | ".mcp.json");
+        if allowed {
+            return false;
+        }
     }
     // Inside another worktree that happens to sit in the main folder (as
     // Claude Code's `.claude/worktrees/...` do): not the main checkout.
@@ -638,14 +654,22 @@ fn guard_main(repo: &Repo, input: &serde_json::Value, file: &Path) -> bool {
     // The path relative to the main folder, with its own letter case.
     let text = file.to_string_lossy().replace('/', "\\");
     let rel = text.get(text.len().saturating_sub(rel.len())..).unwrap_or(rel);
-    deny(&format!(
-        "Crosstalk: this session works in a wire ({}), but this edit is aimed at the main folder ({}), which follows \
-         trunk: it would not be in your wire, would not land with `xt plug`, and can block the next landing. Make \
-         the edit in your wire instead: {}.",
-        root.display(),
-        file.display(),
-        root.join(rel).display()
-    ));
+    match in_wire {
+        Some((root, _)) => deny(&format!(
+            "Crosstalk: this session works in a wire ({}), but this edit is aimed at the main folder ({}), which follows \
+             trunk: it would not be in your wire, would not land with `xt plug`, and can block the next landing. Make \
+             the edit in your wire instead: {}.",
+            root.display(),
+            file.display(),
+            root.join(rel).display()
+        )),
+        None => deny(&format!(
+            "Crosstalk: this repository guards the main folder against direct edits ({}). Start a wire with \
+             EnterWorktree or `xt wire new <name> --description \"...\"` and make the edit there (or set XT_ALLOW_MAIN=1 \
+             only when the owner asks to edit the main folder directly).",
+            file.display()
+        )),
+    }
     true
 }
 
@@ -1449,8 +1473,11 @@ that shares disk space with the others. Finished work reaches trunk only through
   In a session that works in a wire, Claude Code's hook refuses an edit aimed at the
   main folder and names the same file in the wire.
 - To build on another wire's work before it has landed, start from it:
-  `xt wire new <name> --from <other-wire>`. A branch or commit works too.
-- `xt status` says where you are, how every wire stands and which are in use.
+  `xt wire new <name> --from <other-wire>`. Pass `--carry <path>` (repeatable) to
+  block-clone ignored build output or dependencies from `<other-wire>` into the new
+  wire. A branch or commit works too.
+- `xt status` says where you are, how every wire stands and which are in use (`--quick`
+  skips untracked-file and handle-table scans in large repositories).
 - Start every shell, watcher and long-running command from your own wire's folder,
   never from another wire's. A process working in a wire keeps it from being removed,
   and nobody can tell whose it is.
@@ -1465,7 +1492,8 @@ that shares disk space with the others. Finished work reaches trunk only through
   repository's seed list, which the owner sets. `xt status` names the list and what it
   holds, and says when a wire lacks part of it.
 - `xt wire seed` brings the list's files into a wire that lacks them (one made before
-  they were on the list, say); files the wire has are left alone. They arrive as
+  they were on the list, say), and `xt wire seed --all` seeds every existing wire, idle
+  build slot, and the gate lane at once; files a wire has are left alone. They arrive as
   clones: no room taken, and editing one changes nothing anywhere else. Build slots,
   the gate lane and the trunk checks get them too.
 - When a build fails for want of an ignored file the main folder has, do not copy it

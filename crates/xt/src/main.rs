@@ -30,6 +30,7 @@ mod symbols;
 mod tasks;
 mod trace;
 mod trunkcheck;
+mod update;
 mod volume;
 mod warm;
 mod web;
@@ -216,6 +217,11 @@ enum Cmd {
         /// what worked well, for you to pass on. `on` or `off` (the default).
         #[arg(long, value_name = "on|off")]
         feedback: Option<String>,
+        /// Refuse file edits in the main folder even when a Claude Code session
+        /// starts in the main folder: `on` or `off` (default: `off`). Edits to
+        /// the main folder from inside a wire are always refused.
+        #[arg(long, value_name = "on|off")]
+        guard_main: Option<String>,
         /// A slower check run against trunk itself by `xt check`, such as a
         /// release build of what ships (repeatable; `none` clears the list).
         #[arg(long)]
@@ -238,6 +244,10 @@ enum Cmd {
         /// Also list worktrees that Crosstalk does not manage.
         #[arg(long)]
         all: bool,
+        /// Faster status in large repositories: skips untracked-file walks,
+        /// handle-table scans, and cross-wire overlap checks.
+        #[arg(long)]
+        quick: bool,
     },
     /// Create, list or remove wires.
     Wire {
@@ -514,6 +524,16 @@ enum Cmd {
         #[arg(long)]
         landed: bool,
     },
+    /// Check for a newer Crosstalk release or safely replace this `xt` binary
+    /// without disrupting running MCP servers.
+    Update {
+        /// Only check GitHub for a newer release; change nothing.
+        #[arg(long, conflicts_with = "from")]
+        check: bool,
+        /// Install from a local `xt` executable instead of downloading from GitHub.
+        #[arg(long, value_name = "FILE")]
+        from: Option<PathBuf>,
+    },
     /// Clone one folder into another and report how (for experiments).
     #[command(hide = true)]
     CloneTree { src: PathBuf, dst: PathBuf },
@@ -544,6 +564,11 @@ enum WireCmd {
         /// what a build needs again.
         #[arg(long)]
         no_build_output: bool,
+        /// With `--from <wire>`: block-clone this ignored file or folder (such
+        /// as a built binary or generated bundle) from the source wire into
+        /// the new wire (repeatable).
+        #[arg(long, requires = "from", value_name = "PATH")]
+        carry: Vec<String>,
     },
     /// List every worktree of the repository.
     List,
@@ -617,11 +642,16 @@ enum WireCmd {
     /// Bring the seed list's files (files Git ignores that every wire gets,
     /// `xt init --seed`) into a wire that lacks some, such as one made
     /// before they were on the list. Files it has are left as they are.
-    /// Default: this wire.
+    /// Default: this wire; `--all` seeds every existing wire, idle build slot,
+    /// and the gate lane.
     Seed {
         /// The wire, by name.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "all")]
         wire: Option<String>,
+        /// Refresh the seed copy once and clone into every existing wire, idle
+        /// warm build slot, and idle gate lane.
+        #[arg(long)]
+        all: bool,
     },
     /// Say what a wire is for, in 8 to 32 words. Default: this wire.
     Describe {
@@ -1046,6 +1076,7 @@ fn run() -> Result<i32> {
             rust_cache_days,
             warm_builds,
             feedback,
+            guard_main,
             trunk_check,
             trunk_check_every,
             trunk_check_timeout,
@@ -1090,6 +1121,10 @@ fn run() -> Result<i32> {
             }
             if let Some(v) = &feedback {
                 repo.cfg.feedback = on_off(v, "feedback")?;
+                changed = true;
+            }
+            if let Some(v) = &guard_main {
+                repo.cfg.guard_main = on_off(v, "guard-main")?;
                 changed = true;
             }
             if let Some(v) = &check_order {
@@ -1650,12 +1685,49 @@ fn run() -> Result<i32> {
                 println!("About {} of files removed.", human(r.bytes));
             }
         }
+        Cmd::Update { check, from } => {
+            if check {
+                let current = env!("CARGO_PKG_VERSION");
+                let rel = update::latest_release()?;
+                match update::compare_versions(current, &rel.version) {
+                    Some(std::cmp::Ordering::Less) => {
+                        println!("Crosstalk {current} -> {} available ({}).", rel.version, rel.url);
+                        println!("Run `xt update` to download, verify SHA-256, and install safely.");
+                    }
+                    _ => println!("Crosstalk {current} is up to date (latest on GitHub: {}).", rel.tag),
+                }
+                return Ok(0);
+            }
+            if let Some(src) = from {
+                let src = if src.is_absolute() { src } else { cwd.join(src) };
+                let current = env!("CARGO_PKG_VERSION");
+                let new_ver = update::probe_version(&src)?;
+                let target = std::env::current_exe().context("locating the current xt executable")?;
+                update::replace_exe(&target, &src)?;
+                println!(
+                    "Updated {} from {current} to {new_ver}. Run `xt agents install` in each repository if hooks \
+                     changed; running MCP servers pick up the new binary on restart.",
+                    target.display()
+                );
+                return Ok(0);
+            }
+            let (current, latest, target) = update::install_latest()?;
+            if update::compare_versions(&current, &latest) == Some(std::cmp::Ordering::Less) {
+                println!(
+                    "Updated {} from {current} to {latest}. Run `xt agents install` in each repository if hooks \
+                     changed; running MCP servers pick up the new binary on restart.",
+                    target.display()
+                );
+            } else {
+                println!("Crosstalk {current} is already up to date (latest: {latest}).");
+            }
+        }
         Cmd::Doctor => doctor::run(&Repo::discover(&cwd)?)?,
-        Cmd::Status { all } => status(&Repo::open(&cwd)?, &cwd, cli.json, all)?,
+        Cmd::Status { all, quick } => status(&Repo::open(&cwd)?, &cwd, cli.json, all, quick)?,
         Cmd::Wire { cmd } => {
             let repo = Repo::open(&cwd)?;
             match cmd {
-                WireCmd::New { name, description, from, verify, full, no_build_output } => {
+                WireCmd::New { name, description, from, verify, full, no_build_output, carry } => {
                     // Landed wires that were waiting for their session to end.
                     for gone in landed::sweep(&repo) {
                         eprintln!("crosstalk: removed landed wire {gone}, which nothing uses any more");
@@ -1663,6 +1735,10 @@ fn run() -> Result<i32> {
                     let purpose =
                         wire::Purpose { description: description.clone(), author: Some(author_here(&repo)), no_build_output };
                     let made = wire::create(&repo, &name, from.as_deref(), verify, full, purpose)?;
+                    let carried = match (from.as_deref(), carry.is_empty()) {
+                        (Some(src), false) => wire::carry_from(&repo, src, &made.record.path, &carry)?,
+                        _ => Vec::new(),
+                    };
                     if description.is_none() {
                         eprintln!(
                             "crosstalk: wire {name} has no description. Say what it is for in 8 to 32 words: \
@@ -1719,6 +1795,16 @@ fn run() -> Result<i32> {
                     for failed in &made.seeded.failed {
                         eprintln!("crosstalk: not seeded: {failed}");
                     }
+                    for c in &carried {
+                        println!(
+                            "  carried `{}` from `{}` ({} file(s), {}{})",
+                            c.path,
+                            made.record.from.as_deref().unwrap_or(""),
+                            c.files,
+                            human(c.bytes),
+                            if c.shared { ", block-shared" } else { "" }
+                        );
+                    }
                     // Help agents notice missing ignored dependencies right away.
                     if let Some(src_name) = made.record.from.as_deref() {
                         if let Some(src) = repo.record(src_name).filter(|r| r.path.is_dir()) {
@@ -1728,8 +1814,8 @@ fn run() -> Result<i32> {
                                 .collect();
                             if !missing.is_empty() {
                                 println!(
-                                    "  ignored path(s) in `{src_name}` not carried here: {} (install/build here, or ask the \
-                                     owner to add them to `xt init --seed`)",
+                                    "  ignored path(s) in `{src_name}` not carried here: {} (pass `--carry <path>` on \
+                                     `xt wire new --from`, install/build here, or ask the owner for `xt init --add-seed`)",
                                     checks::name_some(&missing, 4)
                                 );
                             }
@@ -1796,10 +1882,45 @@ fn run() -> Result<i32> {
                         print!("{}", wire::describe_ready(&rec));
                     }
                 }
-                WireCmd::Seed { wire: named } => {
+                WireCmd::Seed { wire: named, all } => {
+                    if all {
+                        let done = wire::seed_all(&repo)?;
+                        for failed in &done.failed {
+                            eprintln!("crosstalk: not seeded: {failed}");
+                        }
+                        if cli.json {
+                            println!("{}", serde_json::to_string_pretty(&done)?);
+                        } else {
+                            let mut targets = vec![format!("{} wire(s)", done.wires_seeded)];
+                            if done.slots_seeded > 0 {
+                                targets.push(format!("{} warm build slot(s)", done.slots_seeded));
+                            }
+                            if done.lane_seeded {
+                                targets.push("the gate lane".to_string());
+                            }
+                            println!(
+                                "Seeded {}: {} file(s), {}{}.",
+                                targets.join(", "),
+                                done.files,
+                                human(done.bytes),
+                                if done.refreshed_files > 0 {
+                                    format!(" (refreshed {} file(s), {}, from the main folder)", done.refreshed_files, human(done.refreshed_bytes))
+                                } else {
+                                    String::new()
+                                }
+                            );
+                            if !done.busy.is_empty() {
+                                println!("  Skipped while busy: {} (run `xt wire seed --all` again once idle).", done.busy.join(", "));
+                            }
+                        }
+                        if !done.failed.is_empty() {
+                            return Ok(1);
+                        }
+                        return Ok(0);
+                    }
                     let name = match named {
                         Some(n) => n,
-                        None => here(&repo, &cwd).context("name the wire with --wire, or run this inside it")?.1,
+                        None => here(&repo, &cwd).context("name the wire with --wire, pass --all, or run this inside a wire")?.1,
                     };
                     let (rec, seeded) = wire::seed(&repo, &name)?;
                     for failed in &seeded.failed {
@@ -2759,6 +2880,10 @@ fn show_setup(repo: &Repo) -> String {
         out.push_str(&format!("{title}: {}\n", list.join(", ")));
         command.extend(list.iter().map(|item| format!("{option} {}", quote(item))));
     }
+    if repo.cfg.guard_main {
+        out.push_str("Main guard   on (edits to the main folder are refused even outside a wire)\n");
+        command.push("--guard-main on".to_string());
+    }
     if command.len() > 1 {
         out.push_str(&format!(
             "\nAs one command (Git Bash quoting; each option replaces its whole list):\n  {}\n",
@@ -2942,8 +3067,8 @@ fn init(
     Ok(())
 }
 
-fn status(repo: &Repo, cwd: &Path, json: bool, all: bool) -> Result<()> {
-    let report = status::gather(repo, cwd)?;
+fn status(repo: &Repo, cwd: &Path, json: bool, all: bool, quick: bool) -> Result<()> {
+    let report = status::gather(repo, cwd, quick)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {

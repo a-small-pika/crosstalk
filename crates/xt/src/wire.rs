@@ -575,28 +575,158 @@ pub fn create(repo: &Repo, name: &str, from: Option<&str>, verify: bool, full: b
 /// made before they were on the list, say. Files it has are left alone.
 pub fn seed(repo: &Repo, name: &str) -> Result<(WireRecord, crate::seed::Seeded)> {
     let mut rec = record_named(repo, name)?;
-    if repo.cfg.seed.is_empty() {
-        let deps = crate::seed::unseeded_deps(repo);
-        let hint = match deps.is_empty() {
-            true => String::new(),
-            false => {
-                let flags: Vec<String> = deps.iter().take(5).map(|d| format!("--add-seed \"{d}\"")).collect();
-                format!(
-                    " Dependency folders in the main folder that could be seeded: {} (e.g. `xt init {}`).",
-                    crate::checks::name_some(&deps, 5),
-                    flags.join(" ")
-                )
-            }
-        };
-        bail!(
-            "this repository has no seed list, so there is nothing to bring. The owner sets one: \
-             `xt init --add-seed \"<path>\"`, for files Git ignores that every wire needs.{hint}"
-        );
-    }
+    require_seed_list(repo)?;
     let seeded = crate::seed::fill(repo, &rec.path);
     crate::seed::mark(&mut rec, &seeded);
     repo.save_record(&rec)?;
     Ok((rec, seeded))
+}
+
+fn require_seed_list(repo: &Repo) -> Result<()> {
+    if !repo.cfg.seed.is_empty() {
+        return Ok(());
+    }
+    let deps = crate::seed::unseeded_deps(repo);
+    let hint = match deps.is_empty() {
+        true => String::new(),
+        false => {
+            let flags: Vec<String> = deps.iter().take(5).map(|d| format!("--add-seed \"{d}\"")).collect();
+            format!(
+                " Dependency folders in the main folder that could be seeded: {} (e.g. `xt init {}`).",
+                crate::checks::name_some(&deps, 5),
+                flags.join(" ")
+            )
+        }
+    };
+    bail!(
+        "this repository has no seed list, so there is nothing to bring. The owner sets one: \
+         `xt init --add-seed \"<path>\"`, for files Git ignores that every wire needs.{hint}"
+    );
+}
+
+/// Summary of `xt wire seed --all`.
+#[derive(Serialize, Default)]
+pub struct SeedAll {
+    pub wires_seeded: usize,
+    pub slots_seeded: usize,
+    pub lane_seeded: bool,
+    pub files: u64,
+    pub bytes: u64,
+    pub shared_files: u64,
+    pub refreshed_files: u64,
+    pub refreshed_bytes: u64,
+    pub busy: Vec<String>,
+    pub failed: Vec<String>,
+}
+
+/// Refresh the seed copy once and clone seeded files into every existing wire,
+/// idle warm build slot, and idle gate lane.
+pub fn seed_all(repo: &Repo) -> Result<SeedAll> {
+    require_seed_list(repo)?;
+    let mut out = SeedAll::default();
+    let mut tally = |s: crate::seed::Seeded| {
+        out.files += s.files;
+        out.bytes += s.bytes;
+        out.shared_files += s.shared_files;
+        out.refreshed_files += s.refreshed_files;
+        out.refreshed_bytes += s.refreshed_bytes;
+        out.failed.extend(s.failed);
+    };
+    for mut rec in repo.records() {
+        if !rec.path.is_dir() {
+            continue;
+        }
+        let s = crate::seed::fill(repo, &rec.path);
+        crate::seed::mark(&mut rec, &s);
+        let _ = repo.save_record(&rec);
+        out.wires_seeded += 1;
+        tally(s);
+    }
+    for i in 0..repo.build_slots() {
+        let at = crate::warm::folder(repo, i);
+        if !at.join(".git").is_file() {
+            continue;
+        }
+        match crate::slots::try_index(repo, i, "seed", "xt wire seed --all") {
+            Ok(Some(_guard)) => {
+                let s = crate::seed::fill(repo, &at);
+                out.slots_seeded += 1;
+                tally(s);
+            }
+            _ => out.busy.push(format!("slot {i}")),
+        }
+    }
+    let lane = repo.cfg.xt_dir.join("gate").join("lane");
+    if lane.join(".git").is_file() {
+        match crate::slots::try_named(repo, "plug-queue") {
+            Ok(Some(_guard)) => {
+                let s = crate::seed::fill(repo, &lane);
+                out.lane_seeded = true;
+                tally(s);
+            }
+            _ => out.busy.push("gate lane".to_string()),
+        }
+    }
+    Ok(out)
+}
+
+/// One ignored path carried from a `--from` source wire into a new wire.
+#[derive(Serialize, Clone, Debug)]
+pub struct Carried {
+    pub path: String,
+    pub files: u64,
+    pub bytes: u64,
+    pub shared: bool,
+}
+
+/// Clone `paths` (ignored build outputs or dependencies) from the source wire
+/// named by `from` into `to_wire`, sharing blocks where the volume supports it.
+pub fn carry_from(repo: &Repo, from: &str, to_wire: &Path, paths: &[String]) -> Result<Vec<Carried>> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let clean_from = from.trim().strip_prefix("refs/heads/").unwrap_or(from.trim());
+    let from_name = clean_from.strip_prefix("wire/").unwrap_or(clean_from);
+    let src_rec = repo
+        .record(from_name)
+        .filter(|r| r.path.is_dir())
+        .with_context(|| format!("--carry requires `--from` to name an existing wire (`{from}` is not one)"))?;
+    let mut out = Vec::new();
+    for raw in paths {
+        let rel = slashes(raw);
+        let rel_path = Path::new(&rel);
+        if rel.is_empty()
+            || rel_path.is_absolute()
+            || rel_path.components().any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::Prefix(_) | std::path::Component::RootDir))
+        {
+            bail!("--carry path `{raw}` must be a relative path inside the wire");
+        }
+        let src = src_rec.path.join(&rel);
+        if fs::symlink_metadata(&src).is_err() {
+            bail!("--carry `{rel}` does not exist in wire `{}` ({})", src_rec.name, src.display());
+        }
+        let dst = to_wire.join(&rel);
+        if let Some(parent) = rel_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            own(to_wire, parent, false)?;
+            fs::create_dir_all(to_wire.join(parent))?;
+        }
+        let cloner = Cloner::for_paths(&src, &dst);
+        if src.is_dir() {
+            let stats = fsclone::clone_tree(&src, &dst, &cloner, &|_, _| true)
+                .with_context(|| format!("carrying `{rel}` from wire `{}`", src_rec.name))?;
+            out.push(Carried { path: rel, files: stats.files, bytes: stats.bytes, shared: stats.shared_files > 0 });
+        } else {
+            if dst.exists() {
+                fs::remove_file(&dst)?;
+            }
+            let how = cloner
+                .clone_file(&src, &dst)
+                .with_context(|| format!("carrying `{rel}` from wire `{}`", src_rec.name))?;
+            let bytes = fs::metadata(&dst).map(|m| m.len()).unwrap_or(0);
+            out.push(Carried { path: rel, files: 1, bytes, shared: matches!(how, fsclone::Method::Shared) });
+        }
+    }
+    Ok(out)
 }
 
 /// The files Git LFS tracks that are still pointer files under `root`: Git

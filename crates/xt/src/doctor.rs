@@ -304,6 +304,9 @@ pub fn run(repo: &Repo) -> Result<()> {
             println!("Seed list    {}", crate::seed::describe_state(repo, crate::seed::state(repo).as_ref()));
         }
         println!("Feedback     {}", crate::feedback::describe(repo));
+        if repo.cfg.guard_main {
+            println!("Main guard   on  [edits to the main folder are refused even when started in main]");
+        }
         let outputs = crate::cargo::goldens(repo);
         if !outputs.is_empty() {
             println!(
@@ -375,8 +378,8 @@ pub fn run(repo: &Repo) -> Result<()> {
             .iter()
             .take(5)
             .map(|r| {
-                let over = if r.files >= 100_000 { "over " } else { "" };
-                format!("{} ({over}{} files, {})", r.path, r.files, crate::repo::human(r.bytes))
+                let over = if r.files >= crate::seed::UNSEEDED_CAP { "over " } else { "" };
+                format!("{} ({over}{} files, {over}{})", r.path, r.files, crate::repo::human(r.bytes))
             })
             .collect();
         notes.push(format!(

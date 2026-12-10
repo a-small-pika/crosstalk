@@ -35,7 +35,9 @@ Built:
   and `--remove-seed` edit one item at a time; `doctor`, `wire new` and MCP `wire_new`
   also surface unseeded `node_modules` and ignored paths in a `--from` source wire),
   `wire new|describe|list|drop|trim|migrate|checks|seed` (each wire has an 8-to-32-word
-  description, accepted up to 48 with a note; new fills in Git LFS pointer files where it can, as does each new base,
+  description, accepted up to 48 with a note; `--from <wire> --carry <path>` block-clones
+  ignored files or folders from the source wire; `wire seed --all` seeds all existing
+  wires, idle slots and gate lane; new fills in Git LFS pointer files where it can, as does each new base,
   and names any left; drop takes several names, `--group` for a wire and its lanes,
   names each process using a wire, found
   by working folder, program, open files from the handle table (`procs::open_under`)
@@ -48,12 +50,13 @@ Built:
   they run are not users of it (`wire::removals`); trim removes incremental state
   and replaced test programs; migrate moves an adopted worktree onto the volume),
   `scratch add|list|remove` (folders outside a wire that hold its output),
-  `own`, `adopt` (warns about other tools' worktree folders), `status` (lanes under
-  the wire they came from, owned bytes as `xt du` last measured, `status::Measured`),
+  `own`, `adopt` (warns about other tools' worktree folders), `status` (`--quick` for
+  fast checks in large repos; lanes under the wire they came from, owned bytes as `xt du`
+  last measured, `status::Measured`),
   `du` (owned bytes per wire from ReFS reference counts, `fsclone::footprint`; on a
   volume of its own, where all the used space goes, with shared blocks counted once
   by `fsclone::Shared` and other folders found by `beside`),
-  `doctor`, `gc`.
+  `doctor`, `gc`, `update` (`--check`, `--from`, SHA-256 verified Windows rename-and-replace).
 - **Merging:** `xt plug` (the queue, checks with a time limit, checks limited to
   paths with `--check-when`, a record of what each plug ran in `checks.rs`, trunk at
   `refs/crosstalk/trunk` standing for one recorded branch, which follows it, as
@@ -120,7 +123,8 @@ Built:
   wires, a `CARGO_TARGET_DIR` outside the wire), owns what a `git cherry-pick`,
   `merge`, `rebase` and the like will write before it runs in a wire with links
   (`hook::git_writes_in`, `wire::own_diff`), and one explains a write refused by a
-  read-only link; for edits, one refuses an edit of the main folder from a wire;
+  read-only link; for edits, one refuses an edit of the main folder from a wire (and
+  even from main when `--guard-main on` is set);
   session start rewrites its block of Claude Code's environment file, `ENV_BEGIN`, and
   sends dynamic state only when `AGENTS.md` already holds Crosstalk's current section;
   `SubagentStart` sends concise subagent wire and identity context), the
@@ -183,11 +187,11 @@ Built:
   disk holding its file in `status` and `doctor`), and `xt unlock` (lifts the
   write protection of bases so a folder can be deleted by hand).
 
-Not built or not verified: a guard that stops edits in the main folder; packaging;
+Not built or not verified: packaging;
 Codex, Gemini CLI and opencode; Antigravity's hooks, and its MCP server in a real
 Antigravity session; re-attaching the volume after a real reboot; `xt volume grow`
 and `compact` on a real volume; sccache; `xt wire migrate` and trunk checks on a real
-repository; batching plugs; a faster `xt status` in large repositories; Linux and macOS.
+repository; batching plugs; Linux and macOS.
 
 ### Text that agents read
 
