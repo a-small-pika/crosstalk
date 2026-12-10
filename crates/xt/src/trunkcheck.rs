@@ -95,11 +95,20 @@ pub fn prepare_made(repo: &Repo, at: &Path, commit: &str) -> Result<Option<crate
         let quiet = format!("core.hooksPath={}", none.to_string_lossy().replace('\\', "/"));
         // Nobody works here: whatever a check left is put back to trunk.
         // Files Git ignores, the build output among them, stay.
-        git(at, ["-c", quiet.as_str(), "checkout", "--quiet", "--force", "--detach", commit])
-            .context("bringing the trunk-check folder to trunk")?;
-        git(at, ["clean", "-fdq"])?;
-        seed(repo, at);
-        return Ok(None);
+        let brought = git(at, ["-c", quiet.as_str(), "checkout", "--quiet", "--force", "--detach", commit])
+            .and_then(|_| git(at, ["clean", "-fdq"]));
+        match brought {
+            Ok(_) => {
+                seed(repo, at);
+                return Ok(None);
+            }
+            // Made again below, which costs its build output but not the build.
+            Err(e) => eprintln!(
+                "crosstalk: {} could not be brought to {} ({e:#}); making it again from scratch",
+                at.display(),
+                &commit[..commit.len().min(10)]
+            ),
+        }
     }
     // Also when the listing missed it: a registration whose folder has gone
     // (a rebuilt volume) is locked, and stops `worktree add` below. Removing

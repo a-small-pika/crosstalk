@@ -98,7 +98,9 @@ fn base_tools() -> Value {
             "inputSchema": { "type": "object", "properties": signed(json!({
                 "wire": wire.clone(),
                 "keep_wire": { "type": "boolean", "description": "Keep the wire after it lands, to carry on in it" },
-                "dry_run": { "type": "boolean", "description": "Change nothing: say whether it merges, which checks would run, and which changed files no check covers" },
+                "dry_run": { "type": "boolean", "description": "Change nothing: say whether it merges, which checks would run, which changed files no check covers, and which other ready wires change the same files" },
+                "with": { "type": "array", "items": { "type": "string" }, "description": "With dry_run: other wires to merge onto trunk first, in order, as if they had landed before this one, to see whether they merge together" },
+                "run_checks": { "type": "boolean", "description": "With dry_run: also run the checks a plug would run on the merged result (with the wires in `with`), in a build slot's folder; nothing lands" },
                 "checks": { "type": "array", "items": { "type": "string" }, "description": "Commands to run for this plug only, beside the repository's checks and the wire's own (wire_checks), such as a soak test only this work needs; recorded with the landing" },
                 "retries": { "type": "integer", "minimum": 0, "description": "Run a failed check up to this many times more, to tell a flaky check from a failing one. A check that failed once still fails the plug" },
                 "evidence": { "type": "array", "items": { "type": "string" }, "description": "Files to keep with the landing as evidence of what was verified outside the checks: a long run's log, timings, picture diffs (200 MB each at most). Evidence given earlier with evidence_add in the wire goes with the landing too" },
@@ -200,7 +202,8 @@ fn base_tools() -> Value {
                 "keep": { "type": "array", "items": { "type": "string" }, "description": "Ignored files to move out first, beside the keep list, such as **/report*.txt" },
                 "allow_large_keep": { "type": "boolean", "description": "Move the kept files out even when they come to more than the repository's limit (1 GB unless set); without it such a removal is refused" },
                 "scratch": { "type": "string", "enum": ["keep", "delete"], "description": "What to do with the wire's scratch folders (scratch_add): needed when it has any. delete never follows a link" },
-                "group": { "type": "boolean", "description": "Also remove every wire started from this one, and from those: a lane group, lanes first" }
+                "group": { "type": "boolean", "description": "Also remove every wire started from this one, and from those: a lane group, lanes first" },
+                "when_free": { "type": "boolean", "description": "Remove it as soon as nothing uses it: now if nothing does, else a process in the background waits for that, up to a day. New commits or uncommitted work in it keep it. For a wire your own session still has open" }
             } }
         },
         {
@@ -433,7 +436,13 @@ fn call(name: &str, args: &Value, cwd: &Path) -> Result<String> {
                 None => cwd.as_path(),
             };
             if args["dry_run"].as_bool().unwrap_or(false) {
-                let preview = plug::preview(&repo, &root, &wire_name, &strings(&args["checks"]))?;
+                let checks = strings(&args["checks"]);
+                let mut preview = plug::preview(&repo, &root, &wire_name, &checks, &strings(&args["with"]))?;
+                if args["run_checks"].as_bool().unwrap_or(false) {
+                    let tie = crate::procs::Tie::new();
+                    plug::try_checks(&repo, &mut preview, &wire_name, &checks)?;
+                    tie.finished();
+                }
                 return Ok(plug::describe_preview(&preview));
             }
             let options = plug::PlugOptions {
@@ -617,6 +626,13 @@ fn call(name: &str, args: &Value, cwd: &Path) -> Result<String> {
                 true => wire::group_of(&repo, wire_name),
                 false => vec![wire_name.to_string()],
             };
+            if args["when_free"].as_bool().unwrap_or(false) && !dry_run {
+                let mut text = String::new();
+                for name in &names {
+                    text.push_str(&crate::landed::remove_when_free(&repo, name)?);
+                }
+                return Ok(text);
+            }
             let mut text = String::new();
             let mut refused = Vec::new();
             for name in &names {

@@ -344,11 +344,96 @@ pub struct Preview {
     /// ignores them, so they do not land, and the wire is kept after landing.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub seed_changes: Vec<String>,
+    /// Other wires merged onto trunk first (`--with`), as if they had
+    /// landed before this one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub together: Option<Together>,
+    /// Other wires marked ready that change some of the same files: each
+    /// with those files.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub overlaps: Vec<(String, Vec<String>)>,
+    /// The merged result as a commit nothing refers to, made when checks are
+    /// to run on it (`--run-checks`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merged: Option<String>,
+    /// The checks run on the merged result (`--run-checks`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ran: Vec<Tried>,
+}
+
+/// Other wires a dry run merges first: `xt plug --dry-run --with <wire>`.
+#[derive(Serialize, Debug, Default)]
+pub struct Together {
+    /// Merged, in order, each with the commit taken.
+    pub wires: Vec<(String, String)>,
+    /// The first of them that does not merge onto trunk and those before it,
+    /// with its conflicting files.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conflict: Option<(String, Vec<String>)>,
+    /// This wire conflicts only with them, not with trunk alone.
+    pub only_with_them: bool,
+    /// Those with uncommitted changes, which are left out, as a plug would.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub uncommitted: Vec<String>,
+}
+
+/// A check a dry run ran on the merged result.
+#[derive(Serialize, Debug)]
+pub struct Tried {
+    pub command: String,
+    pub passed: bool,
+    pub seconds: u64,
+    pub log: PathBuf,
+    /// Why it was stopped, if it was.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub note: String,
+}
+
+/// Make a commit of `tree` with `parents` that nothing refers to, for a dry
+/// run: Git removes it in time.
+fn commit_of(repo: &Repo, tree: &str, parents: &[&str]) -> Result<String> {
+    let mut args = vec!["commit-tree", tree];
+    for p in parents {
+        args.extend(["-p", p]);
+    }
+    args.extend(["-m", "xt plug --dry-run"]);
+    let who = std::ffi::OsStr::new("Crosstalk");
+    let mail = std::ffi::OsStr::new("crosstalk@localhost");
+    let env = [("GIT_AUTHOR_NAME", who), ("GIT_AUTHOR_EMAIL", mail), ("GIT_COMMITTER_NAME", who), ("GIT_COMMITTER_EMAIL", mail)];
+    crate::git::git_env(&repo.main, args, &env)
+}
+
+/// The files a commit changes since it left `trunk`.
+pub fn changes_since(repo: &Repo, trunk: &str, head: &str) -> Vec<String> {
+    git(&repo.main, ["diff", "--name-only", "--no-renames", "-z", &format!("{trunk}...{head}")])
+        .map(|out| out.split('\0').filter(|f| !f.is_empty()).map(String::from).collect())
+        .unwrap_or_default()
+}
+
+/// Other wires marked ready, and not changed since, that change some of the
+/// files `mine` changes, with those files.
+pub fn ready_overlaps(repo: &Repo, name: &str, trunk: &str, mine: &[String], leave_out: &[String]) -> Vec<(String, Vec<String>)> {
+    if mine.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for rec in repo.records() {
+        if rec.name == name || leave_out.contains(&rec.name) || !rec.path.is_dir() {
+            continue;
+        }
+        let Some(ready) = &rec.ready else { continue };
+        let shared: Vec<String> =
+            changes_since(repo, trunk, &ready.head).into_iter().filter(|f| mine.contains(f)).collect();
+        if !shared.is_empty() {
+            out.push((rec.name.clone(), shared));
+        }
+    }
+    out
 }
 
 /// Look at what a plug would do. Nothing is merged, run or moved, and the
 /// plug queue is not taken.
-pub fn preview(repo: &Repo, root: &Path, name: &str, extra: &[String]) -> Result<Preview> {
+pub fn preview(repo: &Repo, root: &Path, name: &str, extra: &[String], with: &[String]) -> Result<Preview> {
     let uncommitted: Vec<String> = wire::status(root, &[])?.lines().map(|l| l.trim().to_string()).collect();
     let head = git(root, ["rev-parse", "HEAD"])?;
     let from = start(repo)?;
@@ -366,18 +451,59 @@ pub fn preview(repo: &Repo, root: &Path, name: &str, extra: &[String]) -> Result
         uncovered: Vec::new(),
         suggested: Vec::new(),
         seed_changes: repo.record(name).map(|r| crate::seed::changed(repo, &r)).unwrap_or_default(),
+        together: None,
+        overlaps: Vec::new(),
+        merged: None,
+        ran: Vec::new(),
     };
     if commits == 0 {
         return Ok(preview);
     }
+    preview.overlaps = ready_overlaps(repo, name, &from.onto, &changes_since(repo, &from.onto, &head), with);
+    // The other wires first, each merged onto the result of those before it,
+    // as if they had landed in that order.
+    let mut onto = from.onto.clone();
+    if !with.is_empty() {
+        let mut together = Together::default();
+        for other in with {
+            if other == name {
+                bail!("--with names wire {name} itself");
+            }
+            let rec = repo.record(other).with_context(|| format!("there is no wire named {other}"))?;
+            let theirs = git(&rec.path, ["rev-parse", "HEAD"])?;
+            if !wire::status(&rec.path, &[])?.is_empty() {
+                together.uncommitted.push(other.clone());
+            }
+            match wire::merge_in_store(&repo.main, &onto, &theirs) {
+                wire::Merged::Clean(tree) => {
+                    onto = commit_of(repo, &tree, &[&onto, &theirs])?;
+                    together.wires.push((other.clone(), theirs));
+                }
+                wire::Merged::Conflict(files) => {
+                    together.conflict = Some((other.clone(), files));
+                    preview.together = Some(together);
+                    return Ok(preview);
+                }
+                wire::Merged::CannotTell => bail!("--with needs Git 2.38 or newer, which can merge without a working tree"),
+            }
+        }
+        preview.together = Some(together);
+    }
     // The merged files, when Git can make them without a working tree;
     // otherwise what the wire changed since it left trunk.
-    let changed = match wire::merge_in_store(&repo.main, &from.onto, &head) {
+    let changed = match wire::merge_in_store(&repo.main, &onto, &head) {
         wire::Merged::Conflict(files) => {
+            // With others merged first: is it them, or trunk?
+            if let Some(t) = preview.together.as_mut() {
+                t.only_with_them = matches!(wire::merge_in_store(&repo.main, &from.onto, &head), wire::Merged::Clean(_));
+            }
             preview.conflicts = files;
             return Ok(preview);
         }
-        wire::Merged::Clean(tree) => changed_by(repo, &from, &tree),
+        wire::Merged::Clean(tree) => {
+            preview.merged = Some(commit_of(repo, &tree, &[&onto, &head])?);
+            changed_by(repo, &from, &tree)
+        }
         wire::Merged::CannotTell => git(&repo.main, ["diff", "--name-only", "--no-renames", "-z", &format!("{}...{head}", from.onto)])
             .ok()
             .map(|out| out.split('\0').filter(|f| !f.is_empty()).map(String::from).collect()),
@@ -401,10 +527,69 @@ pub fn preview(repo: &Repo, root: &Path, name: &str, extra: &[String]) -> Result
     Ok(preview)
 }
 
+/// Run the checks a plug would run on a dry run's merged result, in a build
+/// slot's folder, so that nothing is landed or changed: `xt plug --dry-run
+/// --run-checks`. Every check runs, whether or not one before it failed.
+pub fn try_checks(repo: &Repo, p: &mut Preview, who: &str, extra: &[String]) -> Result<()> {
+    let Some(commit) = p.merged.clone() else { return Ok(()) };
+    let mut run = cover(all_checks(repo, &own_checks(repo, &p.wire, extra)), &p.changed).run;
+    checks::order(repo, &mut run);
+    if run.is_empty() {
+        return Ok(());
+    }
+    let slot = slots::acquire_slot_preferring(repo, who, &format!("plug --dry-run checks of {}", p.wire), None)?;
+    let logs = repo.state.join("logs");
+    fs::create_dir_all(&logs)?;
+    let env = crate::cache::prepare(repo);
+    let id = format!("{}-{}", crate::repo::dir_name(&p.wire), now_unix());
+    let ran = crate::warm::in_slot(repo, slot.index, &commit, |at| {
+        let mut ran = Vec::new();
+        for (i, check) in run.iter().enumerate() {
+            eprintln!("crosstalk: dry run, check {} of {}: {}", i + 1, run.len(), check.run);
+            let log = logs.join(format!("dry-run-{id}-{i}.log"));
+            let (passed, note, seconds) = run_check_as(repo, who, check, at, &env, &log)?;
+            ran.push(Tried { command: check.run.clone(), passed, seconds, log, note });
+        }
+        Ok(ran)
+    })?;
+    p.ran = ran;
+    Ok(())
+}
+
 /// A preview in words.
 pub fn describe_preview(p: &Preview) -> String {
     let short = &p.onto[..p.onto.len().min(10)];
-    let mut out = format!("Dry run of plugging wire `{}` onto {short}: nothing was merged, run or changed.\n", p.wire);
+    let after = match &p.together {
+        Some(t) if !t.wires.is_empty() || t.conflict.is_some() => {
+            let mut names: Vec<String> = t.wires.iter().map(|(n, _)| format!("`{n}`")).collect();
+            if let Some((n, _)) = &t.conflict {
+                names.push(format!("`{n}`"));
+            }
+            format!(" after {}", names.join(", then "))
+        }
+        _ => String::new(),
+    };
+    let landed = match p.ran.is_empty() {
+        true => "nothing was merged, run or changed",
+        false => "nothing was landed or changed; the checks ran in a build slot's folder",
+    };
+    let mut out = format!("Dry run of plugging wire `{}` onto {short}{after}: {landed}.\n", p.wire);
+    if let Some(t) = &p.together {
+        if !t.uncommitted.is_empty() {
+            out.push_str(&format!(
+                "  Left out: the uncommitted changes of {}, as a plug of them would.\n",
+                t.uncommitted.join(", ")
+            ));
+        }
+        if let Some((other, files)) = &t.conflict {
+            out.push_str(&format!(
+                "  CONFLICT: wire `{other}` does not merge onto trunk{} in: {}. Try it alone first.\n",
+                if t.wires.is_empty() { String::new() } else { " and the wires before it".to_string() },
+                files.join(", ")
+            ));
+            return out;
+        }
+    }
     if !p.uncommitted.is_empty() {
         out.push_str(&format!(
             "  NOT READY: {} uncommitted change(s) ({}). A plug refuses to start with them: commit them first.\n",
@@ -423,19 +608,66 @@ pub fn describe_preview(p: &Preview) -> String {
         return out;
     }
     if !p.conflicts.is_empty() {
-        out.push_str(&format!(
-            "  CONFLICT with trunk in: {}. Run `xt sync` in the wire, resolve, commit, then plug.\n",
-            p.conflicts.join(", ")
-        ));
+        match &p.together {
+            Some(t) if t.only_with_them => out.push_str(&format!(
+                "  CONFLICT with the wires merged before it, not with trunk alone, in: {}. Whichever lands second \
+                 has to take in the other: `xt sync` in it once the first has landed, resolve, commit, then plug.\n",
+                p.conflicts.join(", ")
+            )),
+            Some(_) => out.push_str(&format!(
+                "  CONFLICT with trunk (and the wires merged before it) in: {}. Run `xt sync` in the wire, resolve, \
+                 commit, then plug.\n",
+                p.conflicts.join(", ")
+            )),
+            None => out.push_str(&format!(
+                "  CONFLICT with trunk in: {}. Run `xt sync` in the wire, resolve, commit, then plug.\n",
+                p.conflicts.join(", ")
+            )),
+        }
         return out;
     }
-    out.push_str(&format!("  Brings {} commit(s) that change {} file(s); it merges cleanly.\n", p.commits, p.changed.len()));
+    match &p.together {
+        Some(t) if !t.wires.is_empty() => out.push_str(&format!(
+            "  Brings {} commit(s); together with the wires before it, {} file(s) change, and all merge cleanly.\n",
+            p.commits,
+            p.changed.len()
+        )),
+        _ => out.push_str(&format!(
+            "  Brings {} commit(s) that change {} file(s); it merges cleanly.\n",
+            p.commits,
+            p.changed.len()
+        )),
+    }
+    for (other, files) in &p.overlaps {
+        out.push_str(&format!(
+            "  Wire `{other}`, marked ready, changes some of the same files: {}. `xt plug --dry-run --with {other}` \
+             merges it first, and `--run-checks` runs the checks on the two together.\n",
+            checks::name_some(files, 4)
+        ));
+    }
     match p.would_run.is_empty() {
         true => out.push_str(
             "  No check would run, so landing would say only that the merge was clean. Give it one: \
              `xt plug --check \"<command>\"`.\n",
         ),
-        false => out.push_str(&format!("  Would run: {}.\n", p.would_run.join("; "))),
+        false if p.ran.is_empty() => out.push_str(&format!("  Would run: {}.\n", p.would_run.join("; "))),
+        false => {
+            let failed = p.ran.iter().filter(|t| !t.passed).count();
+            match failed {
+                0 => out.push_str(&format!("  Ran {} check(s) on the merged result: all PASSED.\n", p.ran.len())),
+                n => out.push_str(&format!("  Ran {} check(s) on the merged result: {n} FAILED.\n", p.ran.len())),
+            }
+            for t in &p.ran {
+                out.push_str(&format!(
+                    "    {} in {} s: `{}`{}{}\n",
+                    if t.passed { "passed" } else { "FAILED" },
+                    t.seconds,
+                    t.command,
+                    if t.passed { String::new() } else { format!(" (log: {})", t.log.display()) },
+                    t.note.replace('\n', " ")
+                ));
+            }
+        }
     }
     if !p.skipped.is_empty() {
         out.push_str(&format!("  Would not run, because the merge changes nothing they cover: {}.\n", p.skipped.join("; ")));
@@ -999,7 +1231,18 @@ fn in_lane(job: &Job, lane: &Path, commit: Option<&str>, made: Option<&wire::Mat
 /// Run one check in the lane (caller holds a build slot), with its output in `log`.
 /// Returns whether it passed, a note when it was stopped, and its seconds.
 fn run_check(job: &Job, check: &Check, lane: &Path, env: &[(&'static str, PathBuf)], log: &Path) -> Result<(bool, String, u64)> {
-    let repo = job.repo;
+    run_check_as(job.repo, job.name, check, lane, env, log)
+}
+
+/// Run one check in `lane` for wire `who`, with its output in `log`.
+fn run_check_as(
+    repo: &Repo,
+    who: &str,
+    check: &Check,
+    lane: &Path,
+    env: &[(&'static str, PathBuf)],
+    log: &Path,
+) -> Result<(bool, String, u64)> {
     let file = fs::File::create(log)?;
     let mut cmd = slots::shell(&check.run);
     crate::cache::apply(&mut cmd, env);
@@ -1031,7 +1274,7 @@ fn run_check(job: &Job, check: &Check, lane: &Path, env: &[(&'static str, PathBu
         std::thread::sleep(Duration::from_millis(150));
     };
     let seconds = began.elapsed().as_secs();
-    let slot_job = slots::Job::new(job.name, &format!("plug check: {}", check.run));
+    let slot_job = slots::Job::new(who, &format!("plug check: {}", check.run));
     slots::remember(repo, &slot_job, seconds, if passed { 0 } else { 1 });
     Ok((passed, note, seconds))
 }

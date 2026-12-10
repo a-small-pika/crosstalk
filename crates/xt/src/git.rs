@@ -42,17 +42,24 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    let mut c = base_command(cwd);
     let args: Vec<std::ffi::OsString> = args.into_iter().map(|a| a.as_ref().to_owned()).collect();
-    c.args(&args);
-    for (k, v) in envs {
-        c.env(k, v);
+    let run = || {
+        let mut c = base_command(cwd);
+        c.args(&args);
+        for (k, v) in envs {
+            c.env(k, v);
+        }
+        let started = std::time::Instant::now();
+        let out = c.output().with_context(|| "could not start git: is it installed and on PATH?");
+        crate::trace::git_call(&args, started);
+        out
+    };
+    let mut out = run()?;
+    // Git refused a wire for its owner, before doing anything: given back,
+    // the command runs again.
+    if !out.status.success() && crate::owner::after_refusal(&String::from_utf8_lossy(&out.stderr)) {
+        out = run()?;
     }
-    let started = std::time::Instant::now();
-    let out = c
-        .output()
-        .with_context(|| "could not start git: is it installed and on PATH?")?;
-    crate::trace::git_call(&args, started);
     if !out.status.success() {
         let shown: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
         bail!(

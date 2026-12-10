@@ -3,6 +3,57 @@
 Crosstalk is a preview. Versions before 1.0 may change commands and the layout of
 `.git\crosstalk` between minor versions; the notes below say when one does.
 
+## 0.11.1
+
+Where an `AGENTS.md` section is installed, run `xt agents install` again after upgrading:
+it now states the description's word limit.
+
+- **Wires made as administrator work for everyone:** what an `xt` run as administrator
+  made (a wire, a build slot, their records in `.git\worktrees`) belonged to the
+  Administrators group, so Git refused it in every ordinary session ("detected dubious
+  ownership"): nobody could commit, sync or plug the wire, and a build that got the slot
+  failed. Such an `xt` now makes what it creates the account's own. When Git refuses one
+  of Crosstalk's own wires, slots or gate lane because the Administrators group owns it,
+  `xt` gives it back to the account and runs the command again; a record the account
+  may not take is made again as a copy it owns. `xt doctor` does the same for every wire
+  and slot. Any other wire Git refuses shows as `GIT REFUSES IT` in `xt status`, with the
+  owner and the command that gives it back, where it used to show as clean.
+- **A slot that cannot be readied no longer fails the build:** when a build slot's folder
+  cannot be brought to the wire's files, it is made again from scratch; if that fails
+  too, the build says it is the slot's fault and runs in the wire instead.
+- **A removal that stopped part way is finished by the next:** when `xt wire drop` could
+  not delete some file, running it again saw the files it had already deleted as
+  uncommitted work, refused, and with `--force` saved tens of thousands of deletions as
+  a checkpoint. The wire's record now says that a removal began, and the next one
+  finishes it.
+- **`xt wire drop --when-free`** removes a wire that something still uses, such as the
+  session asking, as soon as nothing does: at once if nothing uses it, else a process
+  in the background waits for that, for up to a day. New commits or uncommitted work
+  keep the wire. A refusal for a wire in use names it, and the MCP `wire_drop` tool
+  takes `when_free`.
+- **Clearer build lines:** the line that starts a warm build says that files Git
+  ignores are not carried into the slot; the last line says again where the output is
+  and how `--take` brings it into the wire; a command other than `cargo` from a wire
+  says that it runs in the wire.
+- **Owner's commands:** Claude Code's hook lets `--dry-run` of an owner's command
+  through, since it changes nothing, and tells the agent to hand the owner the exact
+  command. In auto mode, where Claude Code refuses a command that sets `XT_OWNER`, it
+  no longer suggests that.
+- **Descriptions:** the `AGENTS.md` section says that a wire's description is 8 to 32
+  words, and the hook refuses `xt wire new` with one outside that before anything
+  chained after it runs.
+- **Ready wires tried together:** two wires waiting to be plugged could each merge onto
+  trunk and still clash with each other, which took a hand merge in one of them to
+  find. `xt plug --dry-run` and `xt status` now name ready wires that change the same
+  files. `xt plug --dry-run --with <wire>` merges other wires first, as if they had
+  landed before, and says whether all merge; `--run-checks` runs the plug's checks on
+  the merged result in a build slot's folder, landing nothing. The MCP `plug` tool
+  takes `with` and `run_checks`.
+- **Crosstalk's own removal is not a user of the wire:** right after a plug, `xt status`
+  could show the landed wire as in use by a `git status` the agent had not run, with
+  advice to stop orphans. It was Crosstalk's own wait to remove the wire, looking at it
+  before removing it. Those waits, and what they run, no longer count as using a wire.
+
 ## 0.11.0
 
 Where feedback is on, run `xt agents install` again after upgrading: the `AGENTS.md`

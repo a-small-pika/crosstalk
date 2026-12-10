@@ -40,7 +40,10 @@ Built:
   and command line, with its agent session read from its environment
   (`procs::session_of`), and can stop the orphaned ones; it unlinks links and never
   follows them, listing each in the dry run (`links_in`), and asks about the wire's
-  scratch folders; trim removes incremental state
+  scratch folders, marks the record `removing` before it deletes so that a retry
+  finishes the removal, and with `--when-free` removes the wire once nothing uses
+  it (`landed::remove_when_free`); Crosstalk's own waits to remove a wire and what
+  they run are not users of it (`wire::removals`); trim removes incremental state
   and replaced test programs; migrate moves an adopted worktree onto the volume),
   `scratch add|list|remove` (folders outside a wire that hold its output),
   `own`, `adopt` (warns about other tools' worktree folders), `status` (lanes under
@@ -53,11 +56,15 @@ Built:
   paths with `--check-when`, a record of what each plug ran in `checks.rs`, trunk at
   `refs/crosstalk/trunk` standing for one recorded branch, which follows it, as
   does the plugged wire; then the wire is removed, or marked and removed by a
-  detached `xt wire drop --when-free` once nothing uses it, in `landed.rs`, unless
+  detached `xt wire drop --waiting` once nothing uses it, in `landed.rs`, unless
   `--keep-wire` or `drop_after_plug` is off, as it is for configurations from before
   0.4), `xt sync`, and trunk checks (`xt check`, `--trunk-check`, every n landings,
   in `trunkcheck.rs`). A landing names the changed files no limited check covered;
   a wire's own checks (`xt wire checks`, `plug --check`) run beside the repository's;
+  `plug --dry-run` merges in Git's object store (`wire::merge_in_store`), names ready
+  wires changing the same files (`plug::ready_overlaps`, also in `status`), merges
+  others first with `--with` (commits nothing refers to, `plug::commit_of`) and runs
+  the checks in a build slot's folder with `--run-checks` (`warm::in_slot`);
   `--retries` tells a flaky check from a failing one, and every failure carries that
   check's history and what it suggests (`checks::history_line`, `failure_context`);
   checks run shortest first by their median passing time (`checks::order`,
@@ -77,6 +84,13 @@ Built:
   output and puts file and folder times back so that Cargo rebuilds only what a plug
   changed (`cargo::settle_times`, `settle_folders`: build scripts that watch a folder
   see its newest time).
+- **Owners:** `owner.rs`. Git refuses a worktree another account owns; an `xt` run
+  as administrator makes what it creates the account's own
+  (`owner::own_what_is_made`, the token's default owner), and `git::git_env` gives a
+  refused wire, slot or lane back and runs the command again (`owner::after_refusal`):
+  only places the repository's Crosstalk manages, only from the Administrators group,
+  remaking a record in `.git\worktrees` that cannot be taken. `status` shows any other
+  as `GIT REFUSES IT`; `doctor` checks every worktree.
 - **Safety nets:** `xt checkpoint` and `--restore`.
 - **Shared knowledge:** `xt note` (an entry records the trunk commit and the paths it
   mentions; `show` marks it possibly stale once trunk changes them), `xt task` (a

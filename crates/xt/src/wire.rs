@@ -386,7 +386,8 @@ pub fn remove_worktree(repo: &Repo, path: &Path) -> Result<()> {
     if !left.is_empty() {
         bail!(
             "some files in {} could not be deleted, most likely because a program is running from them or has them open: {}. \
-             The wire is still registered. Close that program and remove the wire again.",
+             The wire is still registered. Close that program and remove the wire again: that finishes the \
+             removal, and the files already deleted do not count as changes.",
             path.display(),
             left.join(", ")
         );
@@ -550,6 +551,7 @@ pub fn create(repo: &Repo, name: &str, from: Option<&str>, verify: bool, full: b
             }
         }),
         remove_when_free: None,
+        removing: None,
         described: description.is_some(),
         description: description.unwrap_or_else(|| {
             format!(
@@ -1283,6 +1285,7 @@ pub fn adopt(repo: &Repo, path: &Path) -> Result<WireRecord> {
         linked: Vec::new(),
         from: None,
         remove_when_free: None,
+        removing: None,
         description: String::new(),
         described: false,
         author: None,
@@ -1455,6 +1458,7 @@ pub fn migrate(repo: &Repo, name: &str, keep: &[String], dry_run: bool) -> Resul
         linked: made.linked,
         from: None,
         remove_when_free: None,
+        removing: None,
         description: rec.description.clone(),
         described: rec.described,
         author: rec.author.clone(),
@@ -1758,6 +1762,43 @@ pub struct Users {
     open: std::sync::OnceLock<Vec<(u32, String)>>,
     /// Crosstalk's state folder, where sessions' agent programs are recorded.
     state: PathBuf,
+    /// Crosstalk's own waits to remove a wire, and what they run: see
+    /// [`removals`]. Removing the wire is all they are there for, so they do
+    /// not use it.
+    ours: std::collections::HashSet<u32>,
+}
+
+/// The processes of Crosstalk's own waits to remove a wire (`xt wire drop
+/// <name> --waiting`, which a plug or `--when-free` leaves running; before
+/// 0.11.1 started as `--when-free`), and every process they started, such as
+/// the `git status` each runs in the wire before removing it.
+fn removals(procs: &[crate::procs::Proc]) -> std::collections::HashSet<u32> {
+    let waits = |p: &crate::procs::Proc| {
+        let name = p.name.to_lowercase();
+        name.strip_suffix(".exe").unwrap_or(&name) == "xt"
+            && p.command.as_deref().is_some_and(|c| {
+                let c = c.to_lowercase();
+                c.contains(" wire drop ") && (c.contains(" --waiting") || c.contains(" --when-free"))
+            })
+    };
+    let mut ours: std::collections::HashSet<u32> = procs.iter().filter(|p| waits(p)).map(|p| p.pid).collect();
+    // Their children, and theirs. A child is younger than its parent; an
+    // older process is one that was given a number used before.
+    loop {
+        let children: Vec<u32> = procs
+            .iter()
+            .filter(|p| !ours.contains(&p.pid) && ours.contains(&p.parent))
+            .filter(|p| {
+                let parent = procs.iter().find(|q| q.pid == p.parent).and_then(|q| q.started);
+                !matches!((parent, p.started), (Some(a), Some(b)) if a > b + 1)
+            })
+            .map(|p| p.pid)
+            .collect();
+        if children.is_empty() {
+            return ours;
+        }
+        ours.extend(children);
+    }
 }
 
 impl Users {
@@ -1773,6 +1814,7 @@ impl Users {
             }
         }
         Users {
+            ours: removals(&procs),
             procs,
             wires: crate::git::worktrees(&repo.main)
                 .unwrap_or_default()
@@ -1924,7 +1966,7 @@ impl Users {
                 out.push(h);
             }
         };
-        for p in self.procs.iter().filter(|p| p.pid != me) {
+        for p in self.procs.iter().filter(|p| p.pid != me && !self.ours.contains(&p.pid)) {
             if let Some(exe) = p.exe.as_deref().filter(|e| within(e, root)) {
                 note(&mut out, p.pid, format!("runs {}", inside(exe)));
             }
@@ -1938,7 +1980,7 @@ impl Users {
                 .open_files()
                 .iter()
                 .map(|(pid, path)| (*pid, crate::procs::fold(Path::new(path)), path.as_str()))
-                .filter(|(pid, folded, _)| *pid != me && within(folded, root))
+                .filter(|(pid, folded, _)| *pid != me && !self.ours.contains(pid) && within(folded, root))
                 .filter(|(pid, folded, _)| {
                     // A working folder is an open handle too; it is named already.
                     !self.procs.iter().any(|p| p.pid == *pid && p.cwd.as_deref() == Some(folded.as_str()))
@@ -1978,7 +2020,7 @@ impl Users {
                 };
                 note(&mut out, pid, how);
             }
-            for p in self.procs.iter().filter(|p| !self.mine.contains(&p.pid)) {
+            for p in self.procs.iter().filter(|p| !self.mine.contains(&p.pid) && !self.ours.contains(&p.pid)) {
                 let Some(command) = &p.command else { continue };
                 let folded = command.to_lowercase().replace('/', "\\");
                 if crate::procs::names_path(&folded, root) {
@@ -2067,6 +2109,14 @@ impl Users {
                 Look::IfUnknown if !quick.is_empty() => quick,
                 Look::IfUnknown => self.holders(wire, &root, true),
             };
+            // Held only by Crosstalk's own removal of it, which waits its
+            // turn with any other removal: nobody uses it.
+            let removing = self.procs.iter().any(|p| {
+                self.ours.contains(&p.pid) && p.cwd.as_deref().is_some_and(|c| within(c, &root))
+            });
+            if holders.is_empty() && removing {
+                return None;
+            }
             let only_windows = !holders.is_empty() && holders.iter().all(|h| h.harmless);
             let why = match (holders.is_empty(), only_windows) {
                 (true, _) => "something holds it open, but no process of this user could be named: it may be another \
@@ -2083,7 +2133,7 @@ impl Users {
             return Some(InUse { why: "a process is working in one of its linked folders".into(), holders: quick });
         }
         // Processes that say they are working in a base folder.
-        for p in &self.procs {
+        for p in self.procs.iter().filter(|p| !self.ours.contains(&p.pid)) {
             let Some(cwd) = p.cwd.as_deref().filter(|c| within(c, &self.bases) && c.len() > self.bases.len()) else {
                 continue;
             };
@@ -2437,11 +2487,21 @@ fn also_on(repo: &Repo, branch: &str, head: &str) -> Option<String> {
     others.first().map(|b| b.to_string())
 }
 
+/// A `git status --porcelain` line for a file that is gone.
+fn deleted_entry(line: &str) -> bool {
+    let code = line.get(..2).unwrap_or("");
+    code.contains('D') && !code.contains('?')
+}
+
 fn plan_for(repo: &Repo, w: &Worktree, rec: &Option<WireRecord>, options: &DropOptions) -> DropPlan {
     let keep = &options.keep;
     let trunk = repo.trunk_commit().unwrap_or_default();
     let status = status(&w.path, &["--ignored=matching"]).unwrap_or_default();
-    let uncommitted = status.lines().filter(|l| !l.starts_with("!! ")).count();
+    // A removal that stopped part way deleted these files itself: finishing
+    // it is no reason to keep, or save, them.
+    let resuming = rec.as_ref().and_then(|r| r.removing.as_deref()).is_some_and(|at| at == w.head);
+    let uncommitted =
+        status.lines().filter(|l| !l.starts_with("!! ")).filter(|l| !(resuming && deleted_entry(l))).count();
     let listed: Vec<&str> = status.lines().filter_map(|l| l.strip_prefix("!! ")).map(|p| p.trim_matches('"')).collect();
     let mut ignored: Vec<String> = outermost(&listed).into_iter().filter(|p| !same_as_main(repo, &w.path, p)).collect();
     // The seed list's files: what the wire got as it was comes again with
@@ -2875,9 +2935,11 @@ fn drop_wire_unturned(repo: &Repo, name_or_path: &str, options: &DropOptions) ->
         let windows: Vec<String> = plan.holders.iter().map(|h| format!("pid {} {}", h.pid, h.program)).collect();
         bail!(
             "{} is held open by a file browser or editor window ({}) that shows or watches a folder in it: nobody's work, \
-             and safe to close. Close that window, or point it at another folder, and try again. Nothing was removed.",
+             and safe to close. Close that window, or point it at another folder, and try again, or use \
+             `xt wire drop {} --when-free`, which removes it once nothing holds it. Nothing was removed.",
             w.path.display(),
-            windows.join(", ")
+            windows.join(", "),
+            plan.name
         );
     }
     if let Some(who) = &plan.in_use_by {
@@ -2889,14 +2951,18 @@ fn drop_wire_unturned(repo: &Repo, name_or_path: &str, options: &DropOptions) ->
             ),
         };
         bail!(
-            "{} is in use: {who}. This command counts too, if it was run from inside the wire. Close it and try again.{hint} Nothing was removed.",
-            w.path.display()
+            "{} is in use: {who}. This command counts too, if it was run from inside the wire. Close it and try again, \
+             or use `xt wire drop {} --when-free`, which removes it once nothing uses it.{hint} Nothing was removed.",
+            w.path.display(),
+            plan.name
         );
     }
     if is_held_open(&w.path)? {
         bail!(
-            "{} is in use: an agent session, a terminal or an editor has it open. Close it and try again. Nothing was removed.",
-            w.path.display()
+            "{} is in use: an agent session, a terminal or an editor has it open. Close it and try again, or use \
+             `xt wire drop {} --when-free`, which removes it once nothing uses it. Nothing was removed.",
+            w.path.display(),
+            plan.name
         );
     }
     let checkpoint = if plan.uncommitted > 0 {
@@ -2914,6 +2980,13 @@ fn drop_wire_unturned(repo: &Repo, name_or_path: &str, options: &DropOptions) ->
     let room = || fsclone::volume_info(&repo.cfg.wires_root).map(|v| v.free).unwrap_or(0);
     let file_size = || repo.cfg.volume_file.as_ref().and_then(|f| fs::metadata(f).ok()).map(|m| m.len());
     let (room_before, file_before) = (room(), file_size());
+    // From here files go. Should that stop part way, the next removal
+    // finishes it, rather than taking the deletions for work to keep.
+    if let Some(rec) = &rec {
+        let mut marked = rec.clone();
+        marked.removing = Some(git(&w.path, ["rev-parse", "HEAD"]).unwrap_or_else(|_| w.head.clone()));
+        let _ = repo.save_record(&marked);
+    }
     // Links are removed as links, so that nothing can follow one into the base.
     remove_worktree(repo, &w.path)?;
     // Delete scratch folders only after the wire itself has been removed, so a
@@ -3047,6 +3120,36 @@ pub fn usage(repo: &Repo, only: Option<&str>) -> Result<Vec<Usage>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crosstalks_own_removal_and_what_it_runs_are_not_users() {
+        let proc = |pid: u32, parent: u32, name: &str, command: &str, started: u64| crate::procs::Proc {
+            pid,
+            parent,
+            name: name.into(),
+            cwd: None,
+            exe: None,
+            command: Some(command.into()),
+            started: Some(started),
+        };
+        let procs = vec![
+            proc(10, 1, "xt.exe", r#""C:\tools\xt.exe" wire drop alpha --waiting"#, 100),
+            proc(11, 10, "git.exe", r#""git" -c core.longpaths=true status --porcelain"#, 105),
+            proc(12, 11, "git.exe", r#"git status helper"#, 105),
+            // The same number used again for a process older than xt's.
+            proc(13, 10, "bash.exe", "bash", 50),
+            proc(20, 1, "xt.exe", "xt wire drop beta --when-free", 100),
+            proc(21, 20, "git.exe", "git rev-parse HEAD", 101),
+            // An agent's own commands are its use of the wire.
+            proc(30, 1, "xt.exe", "xt wire drop gamma --dry-run", 100),
+            proc(31, 30, "git.exe", "git status --porcelain", 101),
+            proc(40, 1, "bash.exe", "bash -c 'git status'", 100),
+        ];
+        let ours = removals(&procs);
+        let mut got: Vec<u32> = ours.into_iter().collect();
+        got.sort();
+        assert_eq!(got, vec![10, 11, 12, 20, 21]);
+    }
 
     #[test]
     fn a_listing_keeps_only_what_no_listed_folder_holds() {

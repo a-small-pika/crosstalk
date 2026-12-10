@@ -142,7 +142,7 @@ fn unqueue(repo: &Repo, name: &str) {
 fn watch(repo: &Repo, name: &str) {
     let Ok(me) = std::env::current_exe() else { return };
     let mut cmd = crate::procs::command(me);
-    cmd.args(["wire", "drop", name, "--when-free"]).current_dir(&repo.main);
+    cmd.args(["wire", "drop", name, "--waiting"]).current_dir(&repo.main);
     let _ = crate::procs::spawn_detached(&mut cmd);
 }
 
@@ -203,8 +203,29 @@ pub fn sweep(repo: &Repo) -> Vec<String> {
     marked.into_iter().filter(|name| matches!(remove_if_free(repo, &users, name), Freed::Removed(_))).collect()
 }
 
-/// `xt wire drop <name> --when-free`: wait until nothing uses the wire, then
-/// remove it. Gives up after a day; the mark stays, so a later sweep can.
+/// `xt wire drop <name> --when-free`: remove the wire now if nothing uses
+/// it; else mark it, and leave a process waiting until nothing does.
+pub fn remove_when_free(repo: &Repo, name: &str) -> Result<String> {
+    let rec = repo.record(name).ok_or_else(|| anyhow::anyhow!("there is no wire named {name}"))?;
+    let head = git(&rec.path, ["rev-parse", "HEAD"])?;
+    queue(repo, name, &head)?;
+    Ok(match remove_if_free(repo, &wire::Users::look(repo), name) {
+        Freed::Removed(text) => text,
+        Freed::Done(why) => format!("Wire {name} was not removed: {why}.\n"),
+        Freed::InUse => {
+            watch(repo, name);
+            format!(
+                "Wire {name} is in use, so it goes as soon as nothing uses it: a process in the background waits for \
+                 that, for up to a day, and `xt status` shows it as queued. New commits or uncommitted work in it \
+                 keep it.\n"
+            )
+        }
+    })
+}
+
+/// The background wait of `xt wire drop <name> --when-free`: wait until
+/// nothing uses the wire, then remove it. Gives up after a day; the mark
+/// stays, so a later sweep can.
 pub fn wait_and_remove(repo: &Repo, name: &str) -> i32 {
     let started = Instant::now();
     loop {

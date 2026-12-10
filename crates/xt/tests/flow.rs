@@ -212,6 +212,53 @@ fn plug_lands_and_the_main_folder_follows() {
 }
 
 #[test]
+fn a_dry_run_tries_ready_wires_together() {
+    let lab = Lab::new("together");
+    // One file that two wires can change far apart.
+    let lines: Vec<String> = (1..=12).map(|i| format!("line {i}")).collect();
+    fs::write(lab.repo.join("src").join("long.txt"), lines.join("\n") + "\n").unwrap();
+    lab.git(&lab.repo, &["add", "-A"]);
+    lab.git(&lab.repo, &["commit", "-q", "-m", "long"]);
+    lab.ok(&lab.repo, &["init"]);
+    let (a, b, c) = (lab.wire("a"), lab.wire("b"), lab.wire("c"));
+    let change = |wire: &Path, line: usize, to: &str| {
+        let mut now = lines.clone();
+        now[line] = to.to_string();
+        fs::write(wire.join("src").join("long.txt"), now.join("\n") + "\n").unwrap();
+        lab.commit_all(wire, to);
+    };
+    change(&a, 0, "A-LINE");
+    change(&b, 11, "B-LINE");
+    change(&c, 0, "C-LINE");
+    lab.ok(&a, &["wire", "ready", "waiting for review"]);
+    lab.ok(&b, &["wire", "ready", "waiting for review"]);
+
+    // Two ready wires that change one file are named, in the status and the dry run.
+    let status = lab.ok(&lab.repo, &["status"]);
+    assert!(status.contains("same files as ready wire b: `src/long.txt`"), "{status}");
+    let alone = lab.ok(&b, &["plug", "--dry-run"]);
+    assert!(alone.contains("Wire `a`, marked ready, changes some of the same files: `src/long.txt`"), "{alone}");
+
+    // Together they merge, and the checks run on both: here one needs both lines.
+    lab.ok(&lab.repo, &["init", "--check", "git grep -q A-LINE -- src/long.txt && git grep -q B-LINE -- src/long.txt"]);
+    let trunk = lab.git(&lab.repo, &["rev-parse", "main"]);
+    let together = lab.xt(&b, &["plug", "--dry-run", "--with", "a", "--run-checks"]);
+    let said = text(&together);
+    assert_eq!(together.status.code(), Some(0), "{said}");
+    assert!(said.contains("after `a`") && said.contains("all PASSED"), "{said}");
+    let without = lab.xt(&b, &["plug", "--dry-run", "--run-checks"]);
+    assert_eq!(without.status.code(), Some(3), "the check needs a's line too: {}", text(&without));
+    assert!(text(&without).contains("FAILED"), "{}", text(&without));
+
+    // c merges onto trunk alone, but not after a.
+    let clash = lab.xt(&c, &["plug", "--dry-run", "--with", "a"]);
+    assert_eq!(clash.status.code(), Some(2), "{}", text(&clash));
+    assert!(text(&clash).contains("not with trunk alone"), "{}", text(&clash));
+    assert_eq!(lab.xt(&c, &["plug", "--dry-run"]).status.code(), Some(0));
+    assert_eq!(lab.git(&lab.repo, &["rev-parse", "main"]), trunk, "a dry run lands nothing");
+}
+
+#[test]
 fn plug_refuses_conflicts_and_failing_checks() {
     let lab = Lab::new("refuse");
     lab.ok(&lab.repo, &["init"]);
@@ -677,6 +724,50 @@ fn a_forced_drop_saves_the_uncommitted_work_first() {
     let saved = lab.git(&lab.repo, &["show", "refs/crosstalk/keep/alpha:src/lib.txt"]);
     assert!(saved.contains("unsaved idea"), "{saved}");
     assert_eq!(lab.git(&lab.repo, &["show", "refs/crosstalk/keep/alpha:new.txt"]), "scratch");
+}
+
+#[test]
+fn a_removal_that_stopped_part_way_is_finished_by_the_next() {
+    let lab = Lab::new("resume");
+    lab.ok(&lab.repo, &["init"]);
+    let wire = lab.wire("alpha");
+    // As a first removal leaves a wire when a file in it is held open: on
+    // record as being removed, and some of its files gone.
+    let record = lab.repo.join(".git").join("crosstalk").join("wires").join("alpha.json");
+    let mut rec: serde_json::Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    rec["removing"] = lab.git(&wire, &["rev-parse", "HEAD"]).trim().into();
+    fs::write(&record, serde_json::to_vec_pretty(&rec).unwrap()).unwrap();
+    fs::remove_file(wire.join("README.md")).unwrap();
+    fs::remove_file(wire.join("src").join("other.txt")).unwrap();
+
+    let plan = lab.ok(&lab.repo, &["wire", "drop", "alpha", "--dry-run"]);
+    assert!(!plan.contains("BLOCKED"), "{plan}");
+    let out = lab.ok(&lab.repo, &["wire", "drop", "alpha"]);
+    assert!(!out.contains("checkpoint") && !out.contains("saved first"), "{out}");
+    assert!(!wire.exists());
+    assert!(!lab.git(&lab.repo, &["show-ref"]).contains("refs/crosstalk/keep/alpha"), "nothing was saved");
+
+    // Without that record, the same deletions are work to keep.
+    let wire = lab.wire("beta");
+    fs::remove_file(wire.join("README.md")).unwrap();
+    let refused = lab.xt(&lab.repo, &["wire", "drop", "beta"]);
+    assert!(!refused.status.success() && text(&refused).contains("1 uncommitted"), "{}", text(&refused));
+}
+
+#[test]
+fn drop_when_free_removes_a_free_wire_at_once_and_keeps_one_with_work() {
+    let lab = Lab::new("whenfree");
+    lab.ok(&lab.repo, &["init"]);
+    let wire = lab.wire("alpha");
+    let out = lab.ok(&lab.repo, &["wire", "drop", "alpha", "--when-free"]);
+    assert!(out.contains("alpha"), "{out}");
+    assert!(!wire.exists(), "nothing used it, so it went at once");
+
+    let wire = lab.wire("beta");
+    append(&wire.join("src").join("lib.txt"), "unsaved\n").unwrap();
+    let out = lab.ok(&lab.repo, &["wire", "drop", "beta", "--when-free"]);
+    assert!(out.contains("not removed") && out.contains("uncommitted"), "{out}");
+    assert!(wire.join("src").join("lib.txt").is_file());
 }
 
 #[test]
@@ -2585,13 +2676,25 @@ fn hooks_refuse_what_harms_other_wires_and_say_what_to_do_instead() {
     assert!(hook(&lab, "pre-tool-use", shell("git stash list")).is_empty());
     assert!(hook(&lab, "pre-tool-use", shell("git commit -m \"drop the git stash advice\"")).is_empty());
 
-    assert!(reason(hook(&lab, "pre-tool-use", shell("xt gc --landed"))).contains("`$env:XT_OWNER=1; xt gc"));
+    let refused = reason(hook(&lab, "pre-tool-use", shell("xt gc --landed")));
+    assert!(refused.contains("`$env:XT_OWNER=1; xt gc") && refused.contains("hand the owner"), "{refused}");
     assert!(hook(&lab, "pre-tool-use", shell("$env:XT_OWNER=1; xt gc --landed")).is_empty(), "the owner asked");
+    assert!(hook(&lab, "pre-tool-use", shell("xt volume compact --dry-run")).is_empty(), "a dry run changes nothing");
+    // In auto mode nobody approves a command, and Claude Code refuses one
+    // that sets XT_OWNER: the owner is handed the command instead.
+    let mut auto = shell("xt gc --landed");
+    auto["permission_mode"] = "auto".into();
+    let refused = reason(hook(&lab, "pre-tool-use", auto));
+    assert!(!refused.contains("XT_OWNER") && refused.contains("`xt gc --landed`"), "{refused}");
     assert!(hook(&lab, "pre-tool-use", shell("xt status")).is_empty());
 
     // Every wire says what it is for: when it is made, and before it lands.
     assert!(reason(hook(&lab, "pre-tool-use", shell("xt wire new gamma"))).contains("xt wire new gamma --description"));
-    assert!(hook(&lab, "pre-tool-use", shell("xt wire new gamma --description \"eight words or more about it\"")).is_empty());
+    assert!(hook(&lab, "pre-tool-use", shell("xt wire new gamma --description \"eight words or more about what it is for\"")).is_empty());
+    // One outside 8 to 32 words is refused before anything chained after it runs.
+    let long = format!("xt wire new gamma --description \"{}\"; cd gamma", ["word"; 33].join(" "));
+    let refused = reason(hook(&lab, "pre-tool-use", shell(&long)));
+    assert!(refused.contains("this one has 33") && refused.contains("Nothing was run"), "{refused}");
     assert!(reason(hook(&lab, "pre-tool-use", shell("xt plug"))).contains("xt wire describe"));
     lab.ok(&wire, &["wire", "describe", "Keep the hook tests honest about what each guard refuses and allows"]);
     assert!(hook(&lab, "pre-tool-use", shell("xt plug")).is_empty(), "described now");

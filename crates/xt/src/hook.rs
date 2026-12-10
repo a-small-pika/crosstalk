@@ -293,8 +293,10 @@ fn owner_command_in(command: &str) -> Option<String> {
         // Its own options only: not those of the command after `--`.
         let has = |flag: &str| rest.iter().take_while(|w| *w != "--").any(|w| w == flag);
         // Reading about an owner's command changes nothing, and neither does
-        // reading the setup (`xt init --show`, which takes no other option).
-        if has("--help") || has("-h") || sub == "help" || (sub == "init" && has("--show")) {
+        // reading the setup (`xt init --show`, which takes no other option)
+        // or asking what it would do (`--dry-run`, which a command without
+        // one refuses before doing anything).
+        if has("--help") || has("-h") || has("--dry-run") || sub == "help" || (sub == "init" && has("--show")) {
             return None;
         }
         let owners = match sub {
@@ -310,6 +312,22 @@ fn owner_command_in(command: &str) -> Option<String> {
             "build" | "cache" => format!("xt {sub} --trim"),
             _ => format!("xt {sub}"),
         })
+    })
+}
+
+/// The text given to `--description` (or `--about`) among a command's own
+/// words, as the shell passed it on.
+fn description_in(own: &[&str]) -> Option<String> {
+    own.iter().enumerate().find_map(|(i, w)| {
+        for flag in ["--description", "--about"] {
+            if *w == flag {
+                return own.get(i + 1).map(|d| d.to_string());
+            }
+            if let Some(d) = w.strip_prefix(&format!("{flag}=")) {
+                return Some(d.to_string());
+            }
+        }
+        None
     })
 }
 
@@ -370,6 +388,14 @@ fn undescribed(repo: &Repo, command: &str, cwd: &Path) -> Option<String> {
                     "Crosstalk: say what the new wire is for and what done looks like, in 8 to 32 words: \
                      `xt wire new {name} --description \"<description>\"`."
                 ));
+            }
+            ["wire", "new", name, ..] => {
+                if let Some(Err(e)) = description_in(&own).map(|d| crate::repo::check_description(&d)) {
+                    return Some(format!(
+                        "Crosstalk: {e:#}. Nothing was run. Say it again in 8 to 32 words: \
+                         `xt wire new {name} --description \"<description>\"`."
+                    ));
+                }
             }
             ["plug", ..] => {
                 let (root, _) = wire::locate(repo, cwd)?;
@@ -490,11 +516,24 @@ fn guard_shell(input: &serde_json::Value) -> Result<()> {
         return Ok(());
     }
     if let Some(name) = owner {
+        // In auto mode nobody approves the command, and Claude Code refuses
+        // one that sets XT_OWNER as getting round oversight.
+        let auto = input["permission_mode"].as_str() == Some("auto");
+        let shown = match command.trim() {
+            c if c.chars().count() <= 200 => c.to_string(),
+            _ => format!("{name} ..."),
+        };
         deny(&format!(
             "Crosstalk: `{name}` is set-up or housekeeping that belongs to the repository's owner, and is refused for \
-             agents. Builds and plugs give back room on their own when the volume is short. Only if the owner asked \
-             you to run it in this conversation, run it again as `{}{name} ...`.",
-            if powershell { "$env:XT_OWNER=1; " } else { "XT_OWNER=1 " }
+             agents. Builds and plugs give back room on their own when the volume is short. `--help` and `--dry-run` \
+             are fine. If it should run, hand the owner the exact command to run themselves: `{shown}`.{}",
+            match auto {
+                true => String::new(),
+                false => format!(
+                    " Only if the owner asked you to run it in this conversation, run it again as `{}{name} ...`.",
+                    if powershell { "$env:XT_OWNER=1; " } else { "XT_OWNER=1 " }
+                ),
+            }
         ));
         return Ok(());
     }
@@ -1268,8 +1307,8 @@ its own branch that shares disk space with the others. Work reaches trunk only t
 `xt plug`.
 
 - Start work in a wire, never in the main folder: in Claude Code, the EnterWorktree tool
-  or `claude -w`; elsewhere `xt wire new <name> --description "<what it is for and what
-  done looks like>"`. In a wire made for you, say what it is for with
+  or `claude -w`; elsewhere `xt wire new <name> --description "<8 to 32 words: what it is
+  for and what done looks like>"`. In a wire made for you, say what it is for with
   `xt wire describe "<description>"`. Build on another wire with `--from <wire>`. Run
   every shell and long command from your wire's folder.
 - Commit in the wire as usual. `xt checkpoint` saves uncommitted work; `git stash` is
@@ -1390,7 +1429,10 @@ that shares disk space with the others. Finished work reaches trunk only through
   which checks would run, which changed files no check limited to paths covers, and
   the checks earlier plugs added for themselves when they changed files in the same
   folders. It changes nothing, and exits with 2 on a conflict and 1 when changes are
-  not committed.
+  not committed. It also names other wires marked ready that change the same files:
+  `--with <wire>` merges such a wire first, as if it had landed before yours, and
+  `--run-checks` runs the checks on the merged result in a build slot's folder (exit 3
+  when one fails), so you need not merge them by hand to know they work together.
 - When your change needs a check the repository does not run (a soak test, a
   benchmark), add it: `xt plug --check "<command>"` for this plug, or
   `xt wire checks --add "<command>"` for every plug of the wire. It is recorded with
@@ -1578,10 +1620,11 @@ that shares disk space with the others. Finished work reaches trunk only through
 - Set-up and housekeeping (`xt init`, `xt agents install`, `xt volume` other than
   `status`, `xt gc`, `xt golden`, `xt unlock`, `xt check`, `xt wire migrate`,
   `xt build --trim`, `xt cache --trim`) belong to the repository's owner: do not run them
-  unless asked (their `--help` is fine). Claude Code's hook refuses them; when the owner
-  did ask, run the command as `XT_OWNER=1 xt ...` (in PowerShell,
-  `$env:XT_OWNER=1; xt ...`). Builds and plugs give back room on their own when the
-  volume is short. `xt status` shows how
+  unless asked (their `--help` and `--dry-run` are fine). Claude Code's hook refuses them.
+  If one should run, hand the owner the exact command to run themselves; when the owner
+  asked you in the conversation to run it and someone approves your commands, run it as
+  `XT_OWNER=1 xt ...` (in PowerShell, `$env:XT_OWNER=1; xt ...`). Builds and plugs give
+  back room on their own when the volume is short. `xt status` shows how
   the last trunk check (`xt check`) went.
 - Many commands take `--json`. If a `crosstalk` MCP server is connected, its tools do
   the same things from outside a sandboxed shell. If your session's permission rules
@@ -1672,6 +1715,9 @@ mod tests {
             ("xt init -h", None),
             ("xt help gc", None),
             ("xt build --trim -- cargo --help", Some("xt build --trim")),
+            ("xt volume compact --dry-run", None),
+            ("xt wire migrate --dry-run", None),
+            ("xt build --trim -- cargo --dry-run", Some("xt build --trim")),
             ("xt wire seed", None),
             ("xt agents guide", None),
             ("xt feedback done all", None),

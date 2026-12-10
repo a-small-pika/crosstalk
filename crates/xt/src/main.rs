@@ -17,6 +17,7 @@ mod landed;
 mod links;
 mod mcp;
 mod notes;
+mod owner;
 mod plug;
 mod procs;
 mod repo;
@@ -267,6 +268,15 @@ enum Cmd {
         /// which checks would run, and which changed files no check covers.
         #[arg(long)]
         dry_run: bool,
+        /// With --dry-run: merge this wire onto trunk first, as if it had
+        /// landed before (repeatable, in order), to see whether they merge
+        /// together.
+        #[arg(long, value_name = "WIRE", requires = "dry_run")]
+        with: Vec<String>,
+        /// With --dry-run: also run the checks a plug would run on the merged
+        /// result, in a build slot's folder.
+        #[arg(long, requires = "dry_run")]
+        run_checks: bool,
     },
     /// Keep files with a landing as evidence of what was verified outside
     /// the plug's checks, or list what is kept.
@@ -547,10 +557,14 @@ enum WireCmd {
         /// 4 when the removal would be refused.
         #[arg(long)]
         dry_run: bool,
-        /// Wait until nothing uses the wire, then remove it: what a plug
-        /// starts for a wire that landed while in use.
-        #[arg(long, hide = true)]
+        /// Remove the wire as soon as nothing uses it: now if nothing does,
+        /// else a process in the background waits for that (up to a day).
+        /// New commits or uncommitted work in it keep it.
+        #[arg(long)]
         when_free: bool,
+        /// The background wait `--when-free` starts.
+        #[arg(long, hide = true)]
+        waiting: bool,
         /// Move the kept files out even when they come to more than the
         /// repository's limit (`xt init --keep-limit-gb`, 1 GB by default).
         #[arg(long)]
@@ -964,6 +978,9 @@ fn here(repo: &Repo, cwd: &Path) -> Result<(PathBuf, String)> {
 }
 
 fn run() -> Result<i32> {
+    // Run as administrator, what this makes stays usable by the same
+    // person's ordinary sessions.
+    owner::own_what_is_made();
     let cli = Cli::parse();
     let cwd = procs::long_name(&std::env::current_dir().context("no current folder")?).into_owned();
     ident::set(ident::Given {
@@ -1775,18 +1792,26 @@ fn run() -> Result<i32> {
                     stop_orphans,
                     dry_run,
                     when_free,
+                    waiting,
                     allow_large_keep,
                     scratch,
                     group,
                 } => {
-                    if when_free {
-                        // Started by a plug: waits, so it must not hold the wire itself.
+                    if waiting {
+                        // Waits, so it must not hold the wire itself.
                         let _ = std::env::set_current_dir(&repo.main);
                         let mut code = 0;
                         for name in &names {
                             code = code.max(landed::wait_and_remove(&repo, name));
                         }
                         return Ok(code);
+                    }
+                    if when_free {
+                        let _ = std::env::set_current_dir(&repo.main);
+                        for name in &names {
+                            print!("{}", landed::remove_when_free(&repo, name)?);
+                        }
+                        return Ok(0);
                     }
                     let names = match group {
                         false => names,
@@ -1985,11 +2010,17 @@ fn run() -> Result<i32> {
                 Err(why) => println!("Nothing run: {why}."),
             }
         }
-        Cmd::Plug { keep_wire, checks, retries, evidence, evidence_note, dry_run } => {
+        Cmd::Plug { keep_wire, checks, retries, evidence, evidence_note, dry_run, with, run_checks } => {
             let repo = Repo::open(&cwd)?;
             let (root, name) = here(&repo, &cwd)?;
             if dry_run {
-                let preview = plug::preview(&repo, &root, &name, &checks)?;
+                let mut preview = plug::preview(&repo, &root, &name, &checks, &with)?;
+                if run_checks {
+                    // Checks must not keep running if this process is killed.
+                    let tie = procs::Tie::new();
+                    plug::try_checks(&repo, &mut preview, &name, &checks)?;
+                    tie.finished();
+                }
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&preview)?);
                 } else {
@@ -1997,10 +2028,14 @@ fn run() -> Result<i32> {
                 }
                 // As the plug itself would end: 2 for a conflict, 1 for
                 // changes that are not committed.
-                return Ok(match (preview.conflicts.is_empty(), preview.uncommitted.is_empty()) {
-                    (false, _) => 2,
-                    (true, false) => 1,
-                    (true, true) => 0,
+                let conflict = !preview.conflicts.is_empty()
+                    || preview.together.as_ref().is_some_and(|t| t.conflict.is_some());
+                let failed = preview.ran.iter().any(|t| !t.passed);
+                return Ok(match (conflict, preview.uncommitted.is_empty(), failed) {
+                    (true, _, _) => 2,
+                    (false, false, _) => 1,
+                    (false, true, true) => 3,
+                    (false, true, false) => 0,
                 });
             }
             let evidence = evidence.into_iter().map(|p| if p.is_absolute() { p } else { cwd.join(p) }).collect();
@@ -2263,22 +2298,47 @@ fn run() -> Result<i32> {
             // Where the command ran, which is where `--take` reads from.
             let mut ran_in = cwd.clone();
             let mut came_back = String::new();
+            // Where a warm build left its output, for the last line.
+            let mut output_in: Option<(usize, PathBuf)> = None;
             let code = match (warm, &wire_here) {
                 (true, Some((root, name))) => {
                     let index = held.iter().map(|s| s.index).min().unwrap_or(0);
                     eprintln!(
-                        "crosstalk: building in slot {index}'s warm folder ({}) with this wire's files. Its output stays \
-                         there and the next build may replace it: `--take <path>` copies a built file into this wire; \
-                         `--here` builds in the wire.",
+                        "crosstalk: building in slot {index}'s warm folder ({}) with this wire's files: those Git \
+                         tracks, and its uncommitted changes. Files Git ignores (generated output, node_modules) are \
+                         the slot's own and not carried. The output stays there and the next build may replace it: \
+                         `--take <path>` copies a built file into this wire; `--here` builds in the wire.",
                         warm::folder(&repo, index).display()
                     );
-                    let (code, done) = warm::run(&repo, root, name, index, &command, limit)?;
-                    eprint!("{}", warm::describe(&done));
-                    came_back = warm::summary(&done);
-                    ran_in = done.ran_in;
-                    code
+                    match warm::run(&repo, root, name, index, &command, limit) {
+                        Ok((code, done)) => {
+                            eprint!("{}", warm::describe(&done));
+                            came_back = warm::summary(&done);
+                            output_in = Some((index, done.folder.clone()));
+                            ran_in = done.ran_in;
+                            code
+                        }
+                        // Nothing has run yet: the build is not lost to the slot.
+                        Err(e) if e.is::<warm::SlotFault>() => {
+                            eprintln!("crosstalk: {e}");
+                            came_back = format!(" (in this wire: slot {index} was at fault)");
+                            slots::run(&repo, &command, limit)?
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
-                _ => slots::run(&repo, &command, limit)?,
+                _ => {
+                    // Only Cargo goes to a slot's warm folder; say so where a
+                    // build from this wire otherwise might.
+                    if !warm && !in_place && wire_here.is_some() && repo.warm_builds_on() {
+                        eprintln!(
+                            "crosstalk: running in this wire ({}): only a command that starts with `cargo` builds in a \
+                             slot's warm folder.",
+                            cwd.display()
+                        );
+                    }
+                    slots::run(&repo, &command, limit)?
+                }
             };
             // Taken while the slot is still held, so no other build has
             // written there since; never from a build that failed.
@@ -2342,7 +2402,19 @@ fn run() -> Result<i32> {
                     "crosstalk: xt build: the command passed, but a --take FAILED (exit 1) after {}",
                     slots::span(took)
                 ),
-                false => eprintln!("{}{came_back}", slots::verdict(code, took, limit.is_some())),
+                false => {
+                    // Said again at the end, where a log cut short or read
+                    // from its tail still shows it.
+                    let output = match (&output_in, take.is_empty()) {
+                        (Some((index, folder)), true) => format!(
+                            "; the output is in slot {index}'s folder ({}), not in this wire: `--take <path>` copies a \
+                             built file here",
+                            folder.display()
+                        ),
+                        _ => String::new(),
+                    };
+                    eprintln!("{}{came_back}{output}", slots::verdict(code, took, limit.is_some()))
+                }
             }
             return Ok(code);
         }

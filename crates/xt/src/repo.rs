@@ -181,6 +181,11 @@ pub struct WireRecord {
     /// moved on since.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remove_when_free: Option<String>,
+    /// Set when a removal began deleting the wire's files: the commit the
+    /// wire was at. A removal that stopped part way is finished by the next
+    /// one, which does not count the files already deleted as changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removing: Option<String>,
     /// What the wire is for, in 8 to 32 words, or a stand-in saying that
     /// nobody has said yet (see `described`).
     #[serde(default)]
@@ -399,6 +404,8 @@ impl Repo {
         };
         cfg.wires_root = crate::procs::long_name(&cfg.wires_root).into_owned();
         cfg.xt_dir = crate::procs::long_name(&cfg.xt_dir).into_owned();
+        // Wires, build slots and the gate lane, and Git's records of them.
+        crate::owner::manage(&[&cfg.wires_root, &cfg.xt_dir, &common.join("worktrees")]);
         Ok(Repo { main, common, state, cfg, initialised, tier_cache: std::sync::OnceLock::new() })
     }
 

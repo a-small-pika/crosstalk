@@ -54,6 +54,13 @@ pub struct WireStatus {
     /// Paths on the seed list that it does not have (`xt wire seed`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub seed_missing: Vec<String>,
+    /// Git refuses to work in it, and why.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+    /// Other wires marked ready that change some of the same files, each
+    /// with those files: whichever lands second was not tested with the other.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub overlaps: Vec<(String, Vec<String>)>,
 }
 
 /// A wire's ready mark, as it stands now.
@@ -76,6 +83,16 @@ pub struct Measured {
     /// Scratch folders: (folded path, bytes of their files, when measured).
     #[serde(default)]
     pub scratch: Vec<(String, u64, u64)>,
+}
+
+/// Why Git would not look at a wire, in a line.
+fn refusal(path: &Path, e: &anyhow::Error) -> String {
+    if let Some(why) = crate::owner::refusal(path) {
+        return why;
+    }
+    let said = format!("{e:#}");
+    let line = said.lines().find(|l| l.contains("fatal:")).unwrap_or_else(|| said.lines().next().unwrap_or(""));
+    format!("Git refuses it: {}", line.trim())
 }
 
 fn measured_file(repo: &Repo) -> PathBuf {
@@ -178,10 +195,13 @@ pub fn gather(repo: &Repo, cwd: &Path) -> Result<Report> {
                 .map(|w| {
                     let exists = w.path.is_dir();
                     let w_fold = crate::procs::fold(&w.path);
-                    let uncommitted = if exists {
-                        wire::status(&w.path, &[]).map(|s| s.lines().count()).unwrap_or(0)
-                    } else {
-                        0
+                    // A wire Git refuses is not clean: nobody can work in it.
+                    let (uncommitted, refused) = match exists {
+                        true => match wire::status(&w.path, &[]) {
+                            Ok(s) => (s.lines().count(), None),
+                            Err(e) => (0, Some(refusal(&w.path, &e))),
+                        },
+                        false => (0, None),
                     };
                     let level = exists && heads.iter().any(|(p, h)| *p == w_fold && !trunk.is_empty() && *h == trunk);
                     let counts = match !exists || level {
@@ -224,7 +244,7 @@ pub fn gather(repo: &Repo, cwd: &Path) -> Result<Report> {
                         (Some(s), true) => crate::seed::missing(s, &w.path),
                         _ => Vec::new(),
                     };
-                    let clean = exists && uncommitted == 0 && ahead == 0;
+                    let clean = exists && refused.is_none() && uncommitted == 0 && ahead == 0;
                     let landed = clean
                         && landings.iter().any(|r| r.wire == w.name && r.state == "landed" && r.when_unix >= created);
                     WireStatus {
@@ -234,12 +254,14 @@ pub fn gather(repo: &Repo, cwd: &Path) -> Result<Report> {
                         holders: used.map(|u| u.holders).unwrap_or_default(),
                         from,
                         landed,
-                        removable: exists && uncommitted == 0 && ahead == 0 && !held && w.kind == "wire",
+                        removable: clean && !held && w.kind == "wire",
                         queued: record.is_some_and(|r| r.remove_when_free.is_some()),
                         owns,
                         scratch,
                         ready,
                         seed_missing,
+                        refused,
+                        overlaps: Vec::new(),
                         name: w.name,
                         path: w.path,
                         branch: w.branch,
@@ -257,6 +279,27 @@ pub fn gather(repo: &Repo, cwd: &Path) -> Result<Report> {
             (open, crate::volume::space(repo))
         },
     );
+    let mut wires = wires;
+    // Ready wires that change the same files, as they stand.
+    let ready: Vec<(usize, Vec<String>)> = wires
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| !w.landed && w.ready.as_ref().is_some_and(|r| !r.changed))
+        .filter_map(|(i, w)| {
+            let fold = crate::procs::fold(&w.path);
+            let head = heads.iter().find(|(p, _)| *p == fold).map(|(_, h)| h.clone())?;
+            Some((i, crate::plug::changes_since(repo, &trunk, &head)))
+        })
+        .collect();
+    for (i, mine) in &ready {
+        for (j, theirs) in ready.iter().filter(|(j, _)| j != i) {
+            let shared: Vec<String> = mine.iter().filter(|f| theirs.contains(f)).cloned().collect();
+            if !shared.is_empty() {
+                let other = wires[*j].name.clone();
+                wires[*i].overlaps.push((other, shared));
+            }
+        }
+    }
     let last_plug = landings.last().cloned();
     let last_trunk_check = crate::trunkcheck::records(repo).pop();
     let measured_unix = sizes.wires.iter().map(|(_, _, when)| *when).min();
@@ -334,9 +377,10 @@ pub fn render(report: &Report, all: bool) -> String {
         out.push_str("No wires yet. `xt wire new <name>` makes one.\n");
     }
     for (depth, w) in grouped(&report.wires) {
-        let work = match w.uncommitted {
-            0 => "clean".to_string(),
-            n => format!("{n} uncommitted"),
+        let work = match (w.uncommitted, &w.refused) {
+            (_, Some(_)) => "GIT REFUSES IT".to_string(),
+            (0, None) => "clean".to_string(),
+            (n, None) => format!("{n} uncommitted"),
         };
         let versus = match (w.ahead, w.behind) {
             (0, 0) => "level with trunk".to_string(),
@@ -387,6 +431,9 @@ pub fn render(report: &Report, all: bool) -> String {
             };
             out.push_str(&format!("      {indent}scratch {} ({size})\n", path.display()));
         }
+        if let Some(why) = &w.refused {
+            out.push_str(&format!("      {indent}{why}\n"));
+        }
         if !w.seed_missing.is_empty() {
             out.push_str(&format!(
                 "      {indent}lacks files the seed list gives every wire: {}. `xt wire seed --wire {}` brings them.\n",
@@ -407,6 +454,14 @@ pub fn render(report: &Report, all: bool) -> String {
                      take the mark off (`xt wire ready --clear`).\n"
                 ),
             });
+        }
+        for (other, files) in &w.overlaps {
+            out.push_str(&format!(
+                "      {indent}changes some of the same files as ready wire {other}: {}. From {}, `xt plug --dry-run \
+                 --with {other} --run-checks` tries the two together.\n",
+                crate::checks::name_some(files, 3),
+                w.name
+            ));
         }
         // Who holds it, so that a leftover can be told from live work.
         if w.in_use {

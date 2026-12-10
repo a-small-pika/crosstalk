@@ -213,6 +213,27 @@ ignores are brought, never tracked ones.
   likely missing inputs.
 - `xt du` counts the copy as `seed copy`; `xt gc` removes it once the list is empty.
 
+### Wires made as administrator
+
+Git refuses a worktree whose folder, `.git` file or record in `.git\worktrees` another
+account owns ("detected dubious ownership"). On Windows, what a program run as
+administrator makes belongs to the Administrators group rather than to you, so a wire
+or build slot made from an agent session run as administrator would be refused by all
+of your ordinary sessions: nobody could commit, sync or plug it.
+
+- **It does not happen:** an `xt` run as administrator makes what it and the programs
+  it starts create belong to you, the account itself.
+- **What is found is given back:** when Git refuses one of Crosstalk's own wires, build
+  slots or gate lane for this, and the owner is the Administrators group, `xt` makes you
+  the owner of those three places and runs the command again, saying so. A record in
+  `.git\worktrees` that you may not take is made again as a copy you own. `xt doctor`
+  looks at every wire and slot and does the same.
+- **Anything else is named:** a wire that another account owns is shown in `xt status`
+  as `GIT REFUSES IT`, with the account and the `icacls` command that gives it back,
+  run as that account or as administrator. Only places Crosstalk manages, and only from
+  the Administrators group, are ever given back: Git's check is there to stop a
+  repository another account planted from running its programs as you.
+
 ### Who wrote it
 
 Every wire, note entry, task change and plug is signed with the wire it came from
@@ -400,6 +421,25 @@ itself would refuse them. `--check` works with it, to see the list with that che
 ```powershell
 xt plug --dry-run
 ```
+
+Two wires that wait to be plugged can each merge onto trunk and still not merge, or not
+pass, together. The dry run names every other wire marked ready (`xt wire ready`) that
+changes some of the same files, and so does `xt status`, under each of them.
+
+- `--with <wire>` merges that wire onto trunk first, as if it had landed before this
+  one, and then this wire onto the result (repeatable, in order). It says whether they
+  all merge, and when this wire conflicts only with them, not with trunk alone. The
+  other wire's committed work is taken; its uncommitted changes are left out, as a plug
+  of it would.
+- `--run-checks` also runs the checks a plug would run on the merged result, with or
+  without `--with`, in a build slot's folder, where it waits for a slot like a build.
+  Every check runs, and each says whether it passed, with its log. Nothing lands.
+
+```powershell
+xt plug --dry-run --with editor-polish --run-checks
+```
+
+It exits with 3 when a check failed.
 
 A failed check can be run again on the same merged result to tell a flaky check from
 a failing one: `xt plug --retries 2`. A check that failed once still fails the plug,
@@ -801,8 +841,12 @@ path, which keeps its `target` from build to build, whichever wire asked:
   changed while the command ran; it says which, and the last line, the one that says
   how the command ended, names them again, with the new ones Git does not track,
   which `xt wire drop` would otherwise refuse the wire for.
+- Files Git ignores are not carried: generated output, `node_modules` and the like in
+  the slot's folder are its own, from the [seed list](#files-git-ignores-the-seed-list) or from
+  earlier builds there, not the wire's. The line that starts the build says so.
 - What the build makes stays in the slot's folder. Run what you built through
-  `xt build` as well (`xt build -- cargo test ...`, `xt build -- cargo run ...`).
+  `xt build` as well (`xt build -- cargo test ...`, `xt build -- cargo run ...`). The
+  last line says again where the output is, unless `--take` brought it into the wire.
 - `xt build --take <path> -- cargo build ...` copies a built file or folder into the
   wire at the same path once the command has passed, while the slot is still held:
   `--take target/debug/app.exe`. `--take <path>=<where>` puts it elsewhere (a `<where>`
@@ -812,7 +856,12 @@ path, which keeps its `target` from build to build, whichever wire asked:
   hand: the next build there, by any wire, replaces them.
 - `xt build --here -- ...` builds in the wire itself; `xt build --warm -- ...` uses
   the slot's folder for one command where the setting is off. Commands other than
-  `cargo` always run in the wire. `xt init --warm-builds off` removes the folders.
+  `cargo` always run in the wire, `pwsh -Command cargo ...` among them, and say so.
+  `xt init --warm-builds off` removes the folders.
+- **A slot that cannot be readied is the slot's fault, not the build's.** When its
+  folder cannot be brought to the wire's files in place, it is made again from scratch
+  (its build output goes, the build does not). If even that fails, the build says so
+  and runs in the wire instead, as `--here` would.
 - Each folder is a full copy of the repository, block-shared on ReFS, plus one warm
   `target`. A wire that builds only through `xt build` needs no `target` of its own.
 - **Each folder warms itself.** Incremental state cannot be copied from one folder to
@@ -936,7 +985,7 @@ would be carried and what left behind.
 ### Seeing what is going on
 
 - `xt status`: where you are (the main folder or a wire), and for each wire its
-  uncommitted files, commits ahead of or behind trunk, age, whether it has landed
+  uncommitted files (or `GIT REFUSES IT`, and why), commits ahead of or behind trunk, age, whether it has landed
   (`landed, removable`, or `landed, goes when nothing uses it`), and whether a process
   is using it (`IN USE`, or `OPEN IN A WINDOW` when only a file browser or editor
   such as Explorer or VS Code holds a folder of it open to show or watch it: nobody's
@@ -1042,7 +1091,15 @@ none of the others:
   drive) is left as it was. The dry run lists each one: `Link shared -> D:\cache:
   unlinked, not followed`, and the folder links to the shared base as one line.
 - If some file still cannot be deleted, the removal stops and says which. The wire
-  stays registered, so the same command can be run again once the file is free.
+  stays registered, so the same command can be run again once the file is free. That
+  finishes the removal: the files it had already deleted do not count as uncommitted
+  work, so it is neither refused for them nor, with `--force`, saves them as a
+  checkpoint.
+- `--when-free` removes a wire that something still uses, such as your own session,
+  as soon as nothing does: at once if nothing uses it now, else a process in the
+  background waits for that, for up to a day, and `xt status` shows the wire as
+  queued. New commits or uncommitted work in it keep it. A refusal for a wire in use
+  names it.
 - A process working inside a linked folder counts too. One started from PowerShell or
   cmd is matched to its wire exactly. One started from Git Bash reports the shared
   folder instead of the wire, so it is matched through the process that started it;
@@ -1175,7 +1232,7 @@ say which folder it starts servers in.
 | `feedback` | `xt feedback add`, offered only where feedback is on | `text`, `kind`, `about`, `same_as`, `wire` |
 | `feedback_list` | `xt feedback list` and `guide`, offered only where feedback is on | `guide`, `all`, `id` |
 | `feedback_mark` | `xt feedback mark`, offered only where feedback is on | `ids`, `state`, `note`, `version`, `wire` |
-| `plug` | `xt plug` | `wire`, `keep_wire`, `checks`, `retries`, `evidence`, `evidence_note`, `dry_run` |
+| `plug` | `xt plug` | `wire`, `keep_wire`, `checks`, `retries`, `evidence`, `evidence_note`, `dry_run`, `with`, `run_checks` |
 | `sync` | `xt sync` | `from`, `wire` |
 | `own` | `xt own` | `paths`, `deep`, `for`, `wire` |
 | `checkpoint` | `xt checkpoint` | `restore`, `wire` |
@@ -1185,7 +1242,7 @@ say which folder it starts servers in.
 | `task_list` | `xt task list` and `show` | `all`, `id` |
 | `task_add` | `xt task add` | `title`, `note`, `wire` |
 | `task_update` | `xt task update`, `claim` and `done` | `id`, `status`, `progress`, `note`, `owner`, `wire` |
-| `wire_drop` | `xt wire drop` | `name`, `dry_run`, `force`, `stop_orphans`, `keep`, `allow_large_keep`, `scratch`, `group` |
+| `wire_drop` | `xt wire drop` | `name`, `dry_run`, `force`, `stop_orphans`, `keep`, `allow_large_keep`, `scratch`, `group`, `when_free` |
 | `wire_checks` | `xt wire checks` | `add`, `remove`, `wire` |
 | `scratch_add` | `xt scratch add` | `path`, `wire` |
 | `evidence_add` | `xt evidence add` | `files`, `note`, `wire`, `landing` |
@@ -1346,13 +1403,13 @@ and letter works with the existing settings; bases are rebuilt when next needed.
 | `xt wire describe "<words>"` | Says what a wire is for. `--wire <name>` |
 | `xt wire seed` | Brings the seed list's files into a wire that lacks some; files it has stay. `--wire <name>` |
 | `xt wire list` | Lists every worktree of the repository, with what each wire is for |
-| `xt wire drop <name>...` | Removes wires. `--dry-run` shows what would happen; `--force` saves uncommitted work as a checkpoint, then removes it; `--keep <pattern>` moves ignored files out first; `--allow-large-keep`; `--scratch keep\|delete`; `--group` takes the lanes too; `--stop-orphans` stops processes nothing waits for |
+| `xt wire drop <name>...` | Removes wires. `--dry-run` shows what would happen; `--force` saves uncommitted work as a checkpoint, then removes it; `--keep <pattern>` moves ignored files out first; `--allow-large-keep`; `--scratch keep\|delete`; `--group` takes the lanes too; `--stop-orphans` stops processes nothing waits for; `--when-free` removes it now if nothing uses it, else once nothing does |
 | `xt wire checks` | Lists, or with `--add <command>` and `--remove <command or all>` sets, the checks this wire's plug runs beside the repository's. `--wire <name>` |
 | `xt scratch add` / `list` / `remove` | Records folders outside a wire that hold its output. `--wire <name>` |
 | `xt wire trim [<name>...]` | Removes build output that is cheap to make again |
 | `xt wire migrate <name>` | Moves an adopted worktree onto the wires' volume. `--keep <pattern>`, `--dry-run` |
 | `xt wire ready ["<what it waits for>"]` | Marks a wire as finished and waiting for a review or go-ahead; `xt status` shows it. `--clear`, `--wire <name>` |
-| `xt plug` | Merges the wire onto trunk, runs the checks, lands it if they pass, then removes the wire. `--keep-wire`, `--check <command>`, `--retries <n>`, `--evidence <file>`, `--evidence-note "<text>"`; `--dry-run` says what would run and which changed files no check covers |
+| `xt plug` | Merges the wire onto trunk, runs the checks, lands it if they pass, then removes the wire. `--keep-wire`, `--check <command>`, `--retries <n>`, `--evidence <file>`, `--evidence-note "<text>"`; `--dry-run` says what would run, which changed files no check covers and which ready wires change the same files, with `--with <wire>` to merge others first and `--run-checks` to run the checks on the result |
 | `xt evidence add <file>...` / `list` | Keeps files, or a note (`--note "<text>"`), with a landing as evidence, or lists them. In a wire they wait with it and go with its landing. `--landing <last, commit or wire>`, `--all` |
 | `xt check` | Runs the trunk checks against trunk. `--if-due` |
 | `xt cache` | What the shared Rust compile cache holds, and how often it saved a compile. `--trim` removes what no wire can use (and the least recently used when the volume is short); `--clear` |

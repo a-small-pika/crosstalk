@@ -89,6 +89,30 @@ pub fn run(repo: &Repo) -> Result<()> {
             notes.extend(crate::volume::advice(&space));
         }
     }
+    // Git refuses a worktree another account owns: one made from a session
+    // run as administrator is given back here, any other is named.
+    if repo.initialised {
+        let main = crate::procs::fold(&repo.main);
+        let (mut given, mut left) = (0, 0);
+        for w in crate::git::worktrees(&repo.main).unwrap_or_default() {
+            if crate::procs::fold(&w.path) == main || !w.path.exists() {
+                continue;
+            }
+            let done = crate::owner::repair(&w.path);
+            given += done.fixed.len() + done.rebuilt.len();
+            left += usize::from(!done.whole());
+            if let Some(line) = crate::owner::describe(&w.path, &done) {
+                let mut chars = line.chars();
+                let first = chars.next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default();
+                notes.push(format!("{first}{}.", chars.as_str()));
+            }
+        }
+        match (given, left) {
+            (0, 0) => println!("Owners       every wire and build slot is this account's"),
+            (n, 0) => println!("Owners       gave {n} place(s) of wires or build slots back to this account (see below)"),
+            (_, n) => println!("Owners       Git refuses {n} wire(s) or build slot(s) another account owns (see below)"),
+        }
+    }
     // A volume that grows as it is used lives in a file on another disk, and
     // can only grow while that disk has room.
     if let Some(file) = &repo.cfg.volume_file {

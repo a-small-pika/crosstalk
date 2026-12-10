@@ -347,6 +347,50 @@ pub struct Warm {
 
 /// Run `command` in slot `index`'s build folder with the files of the wire
 /// at `root`, then copy back what it changed. Returns its exit code.
+/// Bring slot `index`'s folder (the caller holds the slot) to `commit`, with
+/// the seed list's files, and run `f` there. What the folder then holds is
+/// put on record, as after a build, so the next build there rewrites only
+/// what differs.
+pub fn in_slot<T>(repo: &Repo, index: usize, commit: &str, f: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+    let at = folder(repo, index);
+    if let Err(e) = bring(repo, index, &at, commit) {
+        return Err(SlotFault { index, folder: at, why: format!("{e:#}") }.into());
+    }
+    for failed in crate::seed::fill(repo, &at).failed {
+        eprintln!("crosstalk: not seeded into slot {index}'s folder: {failed}");
+    }
+    let since = SystemTime::now();
+    std::env::set_var("XT_KEEP_INCREMENTAL", "1");
+    let out = f(&at);
+    let (_, held) = after_command(&at, commit, since);
+    keep_record(repo, index, held);
+    out
+}
+
+/// A build slot's folder that could not be made ready for a build: a fault
+/// of the slot, before the command ran, not of the build.
+#[derive(Debug)]
+pub struct SlotFault {
+    pub index: usize,
+    pub folder: PathBuf,
+    pub why: String,
+}
+
+impl std::fmt::Display for SlotFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "slot {}'s folder ({}) could not be brought to this wire's files: {}. That is a fault of the slot, not of \
+             this build, which runs in the wire instead, as `--here` would. The next build there makes the folder again.",
+            self.index,
+            self.folder.display(),
+            self.why
+        )
+    }
+}
+
+impl std::error::Error for SlotFault {}
+
 pub fn run(
     repo: &Repo,
     root: &Path,
@@ -367,7 +411,9 @@ pub fn run(
         None => git(root, ["rev-parse", "HEAD"])?,
     };
     let at = folder(repo, index);
-    bring(repo, index, &at, &commit).context("bringing the build folder to the wire's files")?;
+    if let Err(e) = bring(repo, index, &at, &commit) {
+        return Err(SlotFault { index, folder: at, why: format!("{e:#}") }.into());
+    }
     if let Some(parent) = last_file(repo, wire).parent() {
         let _ = fs::create_dir_all(parent);
     }
