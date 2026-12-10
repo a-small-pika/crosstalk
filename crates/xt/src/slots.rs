@@ -46,13 +46,16 @@ pub struct Job {
     /// The agent session that asked for it, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
+    /// Maximum hold time (`--max-hold`), in seconds, when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_hold: Option<u64>,
 }
 
 impl Job {
     pub fn new(who: &str, what: &str) -> Job {
         let what: String = what.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(70).collect();
         let session = Some(crate::ident::Author::here(None, who).session).filter(|s| s != crate::ident::NOT_GIVEN);
-        Job { pid: std::process::id(), who: who.to_string(), what, since: now_unix(), exclusive: false, session }
+        Job { pid: std::process::id(), who: who.to_string(), what, since: now_unix(), exclusive: false, session, max_hold: None }
     }
 }
 
@@ -256,6 +259,130 @@ fn minutes(since: u64) -> String {
     }
 }
 
+/// Group running slot records by pid so an exclusive hold across many slots
+/// appears as one job with its slot count and earliest start time.
+fn collapse_running(busy: &[Job]) -> Vec<(Job, usize)> {
+    let mut out: Vec<(Job, usize)> = Vec::new();
+    for job in busy {
+        if let Some((existing, slots)) = out.iter_mut().find(|(j, _)| j.pid == job.pid) {
+            *slots += 1;
+            existing.since = existing.since.min(job.since);
+            existing.exclusive |= job.exclusive;
+            if existing.max_hold.is_none() {
+                existing.max_hold = job.max_hold;
+            }
+        } else {
+            out.push((job.clone(), 1));
+        }
+    }
+    out
+}
+
+/// Shorten a command for wait lines so they stay readable.
+fn short_cmd(what: &str, max: usize) -> String {
+    let count = what.chars().count();
+    if count <= max {
+        what.to_string()
+    } else {
+        let cut: String = what.chars().take(max.saturating_sub(1)).collect();
+        format!("{}…", cut.trim_end())
+    }
+}
+
+/// Remaining seconds for a running job: from history (`usual`), else bounded by
+/// `max_hold` (`bounded == true`).
+fn remaining_of(job: &Job, past: &[Past], now: u64) -> (Option<u64>, bool) {
+    let ran = now.saturating_sub(job.since);
+    if let Some(u) = usual(past, &job.who, &job.what) {
+        if u > ran {
+            let rem = match job.max_hold {
+                Some(h) => (u - ran).min(h.saturating_sub(ran)),
+                None => u - ran,
+            };
+            return (Some(rem), false);
+        }
+    }
+    if let Some(h) = job.max_hold {
+        return (Some(h.saturating_sub(ran)), true);
+    }
+    (None, false)
+}
+
+/// One concise summary of what is running in the slots, one entry per job.
+fn summarize_running(busy: &[Job], count: usize, skip_pid: Option<u32>) -> String {
+    let grouped = collapse_running(busy);
+    let items: Vec<String> = grouped
+        .into_iter()
+        .filter(|(j, _)| skip_pid != Some(j.pid))
+        .map(|(j, slots)| {
+            let cmd = short_cmd(&j.what, 50);
+            let hold = j.max_hold.map(|h| format!(", max-hold {}", span(h))).unwrap_or_default();
+            if j.exclusive || slots > 1 {
+                let held = if slots >= count { format!("{slots} slots") } else { format!("{slots}/{count} slots") };
+                format!("{} (exclusive, {held}, {cmd}, {}{hold})", j.who, minutes(j.since))
+            } else {
+                format!("{} ({cmd}, {}{hold})", j.who, minutes(j.since))
+            }
+        })
+        .collect();
+    if items.is_empty() {
+        "nothing".to_string()
+    } else {
+        items.join("; ")
+    }
+}
+
+/// Estimated wait before `ticket_name` starts, as a short phrase, when history
+/// or `--max-hold` lets us estimate it.
+fn estimate_wait(busy: &[Job], line: &[(String, Job)], ticket_name: &str, count: usize, past: &[Past]) -> Option<String> {
+    let now = now_unix();
+    let mut free_at: Vec<u64> = Vec::with_capacity(count);
+    let mut bounded_only = false;
+    let mut any_known = false;
+    for job in busy {
+        let (rem, is_bound) = remaining_of(job, past, now);
+        match rem {
+            Some(r) => {
+                any_known = true;
+                bounded_only |= is_bound;
+                free_at.push(r);
+            }
+            None => free_at.push(0),
+        }
+    }
+    if !any_known {
+        return None;
+    }
+    free_at.resize(count.max(free_at.len()), 0);
+    let mut known = true;
+    for (name, job) in line {
+        free_at.sort_unstable();
+        let starts = match job.exclusive {
+            true => free_at.last().copied().unwrap_or(0),
+            false => free_at.first().copied().unwrap_or(0),
+        };
+        if name == ticket_name {
+            if !known || starts == 0 {
+                return None;
+            }
+            return Some(match bounded_only {
+                true => format!("; starts within {} (max-hold)", span(starts)),
+                false => format!("; starts in about {}", span(starts)),
+            });
+        }
+        let takes = usual(past, &job.who, &job.what).or(job.max_hold);
+        if usual(past, &job.who, &job.what).is_none() && job.max_hold.is_some() {
+            bounded_only = true;
+        }
+        match (takes, job.exclusive) {
+            (Some(t), true) => free_at.iter_mut().for_each(|f| *f = starts + t),
+            (Some(t), false) => free_at[0] = starts + t,
+            (None, _) => known = false,
+        }
+    }
+    None
+}
+
 /// The build slots as people read them: what runs, and who waits in which
 /// order. Empty when nothing runs and nobody waits.
 ///
@@ -273,8 +400,9 @@ pub fn describe(repo: &Repo) -> String {
     let details = |job: &Job| {
         let orphan = procs.iter().find(|p| p.pid == job.pid).is_some_and(|me| crate::procs::is_orphan(me, &procs));
         let session = job.session.as_ref().map(|s| format!(", session {}", short_session(s))).unwrap_or_default();
+        let hold = job.max_hold.map(|h| format!(", max-hold {}", span(h))).unwrap_or_default();
         format!(
-            "(pid {}, {}{session}{})",
+            "(pid {}, {}{hold}{session}{})",
             job.pid,
             minutes(job.since),
             if orphan { ", started by a process that has ended" } else { "" }
@@ -282,13 +410,17 @@ pub fn describe(repo: &Repo) -> String {
     };
     let held_by = |pid: u32| busy.iter().filter(|j| j.pid == pid).count();
     let past = history(repo);
-    // Time left for a running build, from how long the same build took before.
+    let now = now_unix();
+    // Time left for a running build, from how long the same build took before
+    // or from its `--max-hold`.
     let left = |job: &Job| -> String {
-        let ran = now_unix().saturating_sub(job.since);
-        match usual(&past, &job.who, &job.what) {
-            Some(u) if u > ran => format!("  [about {} left; usually {}]", span(u - ran), span(u)),
-            Some(u) => format!("  [over its usual {}]", span(u)),
-            None => String::new(),
+        let ran = now.saturating_sub(job.since);
+        match (usual(&past, &job.who, &job.what), job.max_hold) {
+            (Some(u), _) if u > ran => format!("  [about {} left; usually {}]", span(u - ran), span(u)),
+            (Some(u), Some(h)) => format!("  [over its usual {}; up to {} left on max-hold]", span(u), span(h.saturating_sub(ran))),
+            (Some(u), None) => format!("  [over its usual {}]", span(u)),
+            (None, Some(h)) => format!("  [up to {} left on max-hold]", span(h.saturating_sub(ran))),
+            (None, None) => String::new(),
         }
     };
     let mut out = format!("Build slots: {} of {count} in use, {} waiting.\n", busy.len(), line.len());
@@ -296,9 +428,8 @@ pub fn describe(repo: &Repo) -> String {
     // When each slot comes free, as far as can be told, for the waits below.
     let mut free_at: Vec<u64> = Vec::new();
     for job in &busy {
-        let ran = now_unix().saturating_sub(job.since);
-        let rest = usual(&past, &job.who, &job.what).map(|u| u.saturating_sub(ran)).unwrap_or(0);
-        free_at.push(rest);
+        let (rem, _) = remaining_of(job, &past, now);
+        free_at.push(rem.unwrap_or(0));
         if !job.exclusive {
             out.push_str(&format!("  running   {:<18} {}  {}{}\n", job.who, job.what, details(job), left(job)));
         } else if held_by(job.pid) == count && !shown.contains(&job.pid) {
@@ -328,7 +459,7 @@ pub fn describe(repo: &Repo) -> String {
             (false, Some(t)) => format!("  [takes about {}]", span(t)),
             (false, None) => String::new(),
         };
-        match (takes, job.exclusive) {
+        match (takes.or(job.max_hold), job.exclusive) {
             (Some(t), true) => free_at.iter_mut().for_each(|f| *f = starts + t),
             (Some(t), false) => free_at[0] = starts + t,
             (None, _) => known = false,
@@ -351,6 +482,9 @@ fn try_slot(repo: &Repo, i: usize, job: &Job) -> Result<Option<Slot>> {
     Ok(Some(Slot { _lock: file, note, index: i }))
 }
 
+/// Minimum interval between repeated wait lines while waiting for a slot.
+const WAIT_LINE_EVERY: Duration = Duration::from_secs(60);
+
 /// Wait for every build slot at once, in the order of asking, for a run that
 /// needs the machine to itself: a timing, a benchmark. It waits its turn like
 /// any build. Once it is first in line it keeps each slot that comes free,
@@ -359,10 +493,11 @@ fn try_slot(repo: &Repo, i: usize, job: &Job) -> Result<Option<Slot>> {
 ///
 /// A wire may have one exclusive run in the line at a time. A series of them
 /// is then a series of turns, with everyone else's builds in between.
-pub fn acquire_all(repo: &Repo, who: &str, what: &str) -> Result<Vec<Slot>> {
+pub fn acquire_all(repo: &Repo, who: &str, what: &str, max_hold: Option<Duration>) -> Result<Vec<Slot>> {
     let count = repo.build_slots();
     let mut job = Job::new(who, what);
     job.exclusive = true;
+    job.max_hold = max_hold.map(|d| d.as_secs());
     let also_mine = |j: &Job| j.exclusive && j.who == who && j.pid != job.pid;
     if running(repo).iter().any(also_mine) || waiting(repo).iter().any(|(_, j)| also_mine(j)) {
         bail!(
@@ -372,7 +507,7 @@ pub fn acquire_all(repo: &Repo, who: &str, what: &str) -> Result<Vec<Slot>> {
     }
     let mut ticket = take_ticket(repo, &job)?;
     let mut held: Vec<Option<Slot>> = (0..count).map(|_| None).collect();
-    let mut told = (usize::MAX, usize::MAX);
+    let mut last_told: Option<std::time::Instant> = None;
     loop {
         let line = waiting(repo);
         let Some(place) = line.iter().position(|(name, _)| *name == ticket.name) else {
@@ -399,16 +534,14 @@ pub fn acquire_all(repo: &Repo, who: &str, what: &str) -> Result<Vec<Slot>> {
         if have == count {
             return Ok(held.into_iter().flatten().collect());
         }
-        if (place, have) != told {
-            told = (place, have);
-            let others: Vec<String> = running(repo)
-                .iter()
-                .filter(|j| j.pid != job.pid)
-                .map(|j| format!("{} ({}, {})", j.who, j.what, minutes(j.since)))
-                .collect();
+        if last_told.is_none_or(|t| t.elapsed() >= WAIT_LINE_EVERY) {
+            last_told = Some(std::time::Instant::now());
+            let busy = running(repo);
+            let past = history(repo);
+            let eta = estimate_wait(&busy, &line, &ticket.name, count, &past).unwrap_or_default();
             eprintln!(
-                "crosstalk: waiting for all {count} build slot(s): {have} held, {place} ahead of you in line. Running: {}. `xt build --queue` shows the line.",
-                if others.is_empty() { "nothing".to_string() } else { others.join("; ") }
+                "crosstalk: waiting for all {count} build slot(s): {have} held, {place} ahead of you in line{eta}. Running: {}. `xt build --queue` shows the line.",
+                summarize_running(&busy, count, Some(job.pid))
             );
         }
         std::thread::sleep(Duration::from_millis(250));
@@ -419,14 +552,27 @@ pub fn acquire_all(repo: &Repo, who: &str, what: &str) -> Result<Vec<Slot>> {
 /// many agents queue here instead of all starting at once. `who` and `what`
 /// say whose build it is, for everyone else to see.
 pub fn acquire_slot(repo: &Repo, who: &str, what: &str) -> Result<Slot> {
-    acquire_slot_preferring(repo, who, what, None)
+    acquire_slot_with(repo, who, what, None, None)
 }
 
 /// As [`acquire_slot`], taking slot `prefer` when it is free: the one whose
 /// warm build folder last held this wire's files.
 pub fn acquire_slot_preferring(repo: &Repo, who: &str, what: &str, prefer: Option<usize>) -> Result<Slot> {
+    acquire_slot_with(repo, who, what, prefer, None)
+}
+
+/// As [`acquire_slot_preferring`], recording `max_hold` on the slot note for
+/// waiters and `xt build --queue`.
+pub fn acquire_slot_with(
+    repo: &Repo,
+    who: &str,
+    what: &str,
+    prefer: Option<usize>,
+    max_hold: Option<Duration>,
+) -> Result<Slot> {
     let count = repo.build_slots();
-    let job = Job::new(who, what);
+    let mut job = Job::new(who, what);
+    job.max_hold = max_hold.map(|d| d.as_secs());
     let order: Vec<usize> = prefer.filter(|p| *p < count).into_iter().chain((0..count).filter(|i| Some(*i) != prefer)).collect();
     let take = |job: &Job| -> Result<Option<Slot>> {
         for &i in &order {
@@ -443,7 +589,7 @@ pub fn acquire_slot_preferring(repo: &Repo, who: &str, what: &str, prefer: Optio
         }
     }
     let mut ticket = take_ticket(repo, &job)?;
-    let mut told = usize::MAX;
+    let mut last_told: Option<std::time::Instant> = None;
     loop {
         let line = waiting(repo);
         let place = match line.iter().position(|(name, _)| *name == ticket.name) {
@@ -464,13 +610,14 @@ pub fn acquire_slot_preferring(repo: &Repo, who: &str, what: &str, prefer: Optio
                 return Ok(slot);
             }
         }
-        if place != told {
-            told = place;
-            let busy: Vec<String> = running(repo).iter().map(|j| format!("{} ({}, {})", j.who, j.what, minutes(j.since))).collect();
+        if last_told.is_none_or(|t| t.elapsed() >= WAIT_LINE_EVERY) {
+            last_told = Some(std::time::Instant::now());
+            let busy = running(repo);
+            let past = history(repo);
+            let eta = estimate_wait(&busy, &line, &ticket.name, count, &past).unwrap_or_default();
             eprintln!(
-                "crosstalk: all {count} build slot(s) are busy; {} ahead of you in line. Running: {}. `xt build --queue` shows the line.",
-                place,
-                if busy.is_empty() { "unknown".to_string() } else { busy.join("; ") }
+                "crosstalk: all {count} build slot(s) are busy; {place} ahead of you in line{eta}. Running: {}. `xt build --queue` shows the line.",
+                summarize_running(&busy, count, None)
             );
         }
         std::thread::sleep(Duration::from_millis(250));
@@ -673,16 +820,34 @@ pub fn parse_duration(text: &str) -> Result<Duration> {
     Ok(Duration::from_secs(number * scale))
 }
 
+/// Options for running a command through a build slot or named lock.
+#[derive(Default, Clone, Copy)]
+pub struct RunOptions<'a> {
+    pub limit: Option<Duration>,
+    pub cwd: Option<&'a Path>,
+    /// Keep the caller's `CARGO_TARGET_DIR` (when it points inside this wire
+    /// and the build runs in the wire itself).
+    pub keep_target_dir: bool,
+    /// Extra environment variables to pass to the command.
+    pub extra_env: &'a [(&'a str, &'a str)],
+}
+
 /// Run a command line with the repository's cache folders, returning its exit
 /// code. Falls back to the shell for scripts that are not programs. With a
 /// `limit`, a command still running after that long is stopped with
 /// everything it started, and [`STOPPED`] is returned.
 pub fn run(repo: &Repo, command: &[String], limit: Option<Duration>) -> Result<i32> {
-    run_in(repo, command, limit, None)
+    run_with(repo, command, RunOptions { limit, ..RunOptions::default() })
 }
 
 /// As [`run`], in the folder `cwd` when one is given.
 pub fn run_in(repo: &Repo, command: &[String], limit: Option<Duration>, cwd: Option<&Path>) -> Result<i32> {
+    run_with(repo, command, RunOptions { limit, cwd, ..RunOptions::default() })
+}
+
+/// As [`run_in`], with control over `CARGO_TARGET_DIR` and extra environment
+/// variables.
+pub fn run_with(repo: &Repo, command: &[String], opts: RunOptions<'_>) -> Result<i32> {
     let (program, args) = command.split_first().context("no command given")?;
     let env = crate::cache::prepare(repo);
     let found = on_path(program);
@@ -695,24 +860,30 @@ pub fn run_in(repo: &Repo, command: &[String], limit: Option<Duration>, cwd: Opt
             bash.display()
         );
     }
+    let apply_env = |c: &mut Command| {
+        crate::cache::apply_with(c, &env, opts.keep_target_dir);
+        for (k, v) in opts.extra_env {
+            c.env(k, v);
+        }
+    };
     let mut cmd = crate::procs::command(found.as_deref().unwrap_or(Path::new(program)));
     cmd.args(args);
-    crate::cache::apply(&mut cmd, &env);
-    if let Some(dir) = cwd {
+    apply_env(&mut cmd);
+    if let Some(dir) = opts.cwd {
         cmd.current_dir(dir);
     }
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(_) => {
             let mut sh = shell(&command.join(" "));
-            crate::cache::apply(&mut sh, &env);
-            if let Some(dir) = cwd {
+            apply_env(&mut sh);
+            if let Some(dir) = opts.cwd {
                 sh.current_dir(dir);
             }
             sh.spawn().with_context(|| format!("could not run {program}"))?
         }
     };
-    let Some(limit) = limit else {
+    let Some(limit) = opts.limit else {
         return Ok(child.wait()?.code().unwrap_or(1));
     };
     let began = std::time::Instant::now();
@@ -764,6 +935,33 @@ mod tests {
         assert!(parse_duration("soon").is_err());
         assert!(parse_duration("0").is_err());
         assert!(parse_duration("5 days").is_err());
+    }
+
+    #[test]
+    fn wait_lines_collapse_exclusive_holds_and_estimate_from_max_hold() {
+        let now = now_unix();
+        let make = |pid, who: &str, what: &str, exclusive, max_hold| Job {
+            pid,
+            who: who.into(),
+            what: what.into(),
+            since: now.saturating_sub(120),
+            exclusive,
+            session: None,
+            max_hold,
+        };
+        let busy = vec![
+            make(42, "bench-lane", "python bench.py --warm", true, Some(600)),
+            make(42, "bench-lane", "python bench.py --warm", true, Some(600)),
+            make(42, "bench-lane", "python bench.py --warm", true, Some(600)),
+            make(42, "bench-lane", "python bench.py --warm", true, Some(600)),
+        ];
+        let summary = summarize_running(&busy, 4, None);
+        assert_eq!(summary.matches("bench-lane").count(), 1, "exclusive hold collapses to one entry: {summary}");
+        assert!(summary.contains("exclusive, 4 slots") && summary.contains("max-hold 10 min"), "{summary}");
+        let waiter = make(99, "other", "cargo test", false, None);
+        let line = vec![("001-99".to_string(), waiter)];
+        let eta = estimate_wait(&busy, &line, "001-99", 4, &[]).expect("max-hold gives an upper-bound estimate");
+        assert!(eta.contains("starts within") && eta.contains("max-hold"), "{eta}");
     }
 
     #[cfg(windows)]

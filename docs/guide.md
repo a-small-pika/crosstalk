@@ -257,6 +257,12 @@ conversation's transcript is, so that a reader can go back to the conversation.
   Its session-start hook also sets `XT_SESSION` and `XT_TRANSCRIPT` for the session's
   shell, `XT_MODEL` when Claude Code names the model, and keeps them for Claude
   Code's process.
+- A subagent sharing its parent's session id does not overwrite the parent's model or
+  transcript: when `xt whoami` is run inside a wire with a different model or
+  transcript than the session already keeps (without passing `--session`), it keeps the
+  override for that wire alone. Claude Code hooks prefer `agent_transcript_path` when
+  present, and `XT_AGENT_ID` / `CLAUDE_AGENT_ID` resolves a subagent transcript under
+  `<session>/subagents/` beside the parent transcript when present.
 - MCP tools that write take `model`, `session` and `transcript`; the client's own
   name stands in for a model nobody gave.
 - What is missing is recorded as `not given`, and the command says how to give it:
@@ -702,18 +708,24 @@ left behind by a process that died, but a command can outlive the shell or agent
 asked for it and go on holding its slot; that note is how to tell such a leftover
 from a build somebody is waiting for.
 
-Every build is timed and kept (`builds.jsonl` in Crosstalk's state). The queue then
-says how long each running build usually takes and how long it has left, and when
-each waiter should start and how long it will take, from the last runs of the same
-command in the same wire (or any wire). An agent can decide from it whether to wait
-or do something else first.
+Every build is timed and kept (`builds.jsonl` in Crosstalk's state). The queue — and
+the wait line while `xt build` waits, printed at most once a minute with one entry per
+job rather than one per slot — then says how long each running build usually takes (or
+its `--max-hold` upper bound) and how long it has left, and when each waiter should
+start. An agent can decide from it whether to wait or do something else first.
 
-An exclusive run ends by saying how much of the machine other processes used while it
-held every slot: `clean: other processes used 0.8% of the CPU ...`, or
-`contaminated: 18% CPU from other processes ...` with the programs that used most. A
-timing taken while something else ran (a game, a dev server, a profiler) is not
-comparable with a clean one. On Windows the run's own processes are told apart by the
-job object `xt` puts them in.
+When a non-exclusive `xt build` fails while other builds were running or other
+processes loaded the machine, `xt build` notes the contention so timeout failures are
+not mistaken for code regressions.
+
+An exclusive run ends by saying how much of the whole machine's CPU other processes
+used while it held every slot: `clean: other processes used 1.4% of total CPU (whole
+machine) ...` (below 5%), or `contaminated: other processes used 18% of total CPU
+(whole machine) ...` with the programs that used most. A timing taken while something
+else ran (a game, a dev server, a profiler) is not comparable with a clean one. On
+Windows the run's own processes are told apart by the job object `xt` puts them in,
+and a background sampler catches short-lived processes that start and exit mid-hold as
+well as children of the run that broke away from its job (`XT_BUILD_RUN`).
 
 `xt build` uses the build slots of the repository it is run in. From a folder outside
 it, name the repository: `xt build --repo C:\src\myrepo -- <command>` runs the command where
@@ -801,7 +813,11 @@ Three things keep it down:
   cache. Crates built from a fixed path (third-party ones) are shared; a workspace
   crate's build depends on the wire's path. Not tried yet. Crosstalk's own cache, below, shares workspace crates too.
 
-Commands xt runs and Claude Code sessions do not get `CARGO_TARGET_DIR`: `cargo` run
+Commands xt runs pass the caller's environment through, except that Crosstalk sets its
+configured cache and Rust build variables and clears `CARGO_TARGET_DIR` when building
+in a warm slot or when it points outside the wire (`xt build` says so when it clears
+it; a `CARGO_TARGET_DIR` pointing inside the current wire is kept for `--here` and
+non-cargo commands). Claude Code sessions also drop `CARGO_TARGET_DIR` so `cargo` run
 in a wire builds into the wire's own `target` (with [warm builds](#warm-builds) on,
 `xt build -- cargo ...` builds in its slot's folder instead), and Claude Code's hook
 refuses a shell command that points Cargo's build folder outside the wire.
@@ -841,9 +857,11 @@ path, which keeps its `target` from build to build, whichever wire asked:
   changed while the command ran; it says which, and the last line, the one that says
   how the command ended, names them again, with the new ones Git does not track,
   which `xt wire drop` would otherwise refuse the wire for.
-- Files Git ignores are not carried: generated output, `node_modules` and the like in
-  the slot's folder are its own, from the [seed list](#files-git-ignores-the-seed-list) or from
-  earlier builds there, not the wire's. The line that starts the build says so.
+- Files on the [seed list](#files-git-ignores-the-seed-list) are brought into the
+  slot's folder before each warm build (and `--warm-up`), as clones. Other files Git
+  ignores are not carried: wire-local generated output and unseeded `node_modules` stay
+  in the wire, and when a warm build fails `xt build` names any ignored paths the wire
+  has that the slot lacks. The line that starts the build says so.
 - What the build makes stays in the slot's folder. Run what you built through
   `xt build` as well (`xt build -- cargo test ...`, `xt build -- cargo run ...`). The
   last line says again where the output is, unless `--take` brought it into the wire.

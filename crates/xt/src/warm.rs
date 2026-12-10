@@ -343,6 +343,9 @@ pub struct Warm {
     pub new: Vec<String>,
     /// Files the command changed that the wire had changed meanwhile, left alone.
     pub skipped: Vec<String>,
+    /// Git-ignored paths present in the wire that the slot's folder lacked when
+    /// a build failed (such as generated bundles or `node_modules`).
+    pub missing_ignored: Vec<String>,
 }
 
 /// Run `command` in slot `index`'s build folder with the files of the wire
@@ -398,6 +401,7 @@ pub fn run(
     index: usize,
     command: &[String],
     limit: Option<std::time::Duration>,
+    extra_env: &[(&str, &str)],
 ) -> Result<(i32, Warm)> {
     // One look at the wire serves the snapshot and, through the times of its
     // uncommitted files, the copy back: a file the wire changed while the
@@ -414,6 +418,9 @@ pub fn run(
     if let Err(e) = bring(repo, index, &at, &commit) {
         return Err(SlotFault { index, folder: at, why: format!("{e:#}") }.into());
     }
+    for failed in crate::seed::fill(repo, &at).failed {
+        eprintln!("crosstalk: not seeded into slot {index}'s folder: {failed}");
+    }
     if let Some(parent) = last_file(repo, wire).parent() {
         let _ = fs::create_dir_all(parent);
     }
@@ -426,13 +433,32 @@ pub fn run(
     // Compiles here keep their incremental state (see `rustcache`).
     std::env::set_var("XT_KEEP_INCREMENTAL", "1");
     let run_at = if run_at.is_dir() { run_at } else { at.clone() };
-    let code = crate::slots::run_in(repo, command, limit, Some(&run_at))?;
+    let code = crate::slots::run_with(
+        repo,
+        command,
+        crate::slots::RunOptions { limit, cwd: Some(&run_at), keep_target_dir: false, extra_env },
+    )?;
     let (changed, held) = after_command(&at, &commit, since);
     keep_record(repo, index, held);
     // Back into the wire, unless the wire changed the file meanwhile: an
     // uncommitted file whose time moved, a committed one written since the
     // look, or one the commit has that is gone from the wire.
-    let mut warm = Warm { folder: at.clone(), ran_in: run_at, copied: Vec::new(), new: Vec::new(), skipped: Vec::new() };
+    let missing_ignored = if code != 0 {
+        crate::seed::ignored_inputs_in(root)
+            .into_iter()
+            .filter(|rel| fs::symlink_metadata(at.join(rel)).is_err())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut warm = Warm {
+        folder: at.clone(),
+        ran_in: run_at,
+        copied: Vec::new(),
+        new: Vec::new(),
+        skipped: Vec::new(),
+        missing_ignored,
+    };
     let gone: Vec<String> = changed
         .iter()
         .filter(|rel| !before.iter().any(|(r, _)| r == *rel) && modified(&root.join(rel)).is_none())
@@ -522,6 +548,9 @@ pub fn warm_up(repo: &Repo, command: &[String], limit: Option<std::time::Duratio
         let began = std::time::Instant::now();
         let at = folder(repo, index);
         bring(repo, index, &at, &commit).with_context(|| format!("preparing slot {index}'s folder"))?;
+        for failed in crate::seed::fill(repo, &at).failed {
+            eprintln!("crosstalk: not seeded into slot {index}'s folder: {failed}");
+        }
         eprintln!("crosstalk: warming slot {index}'s folder ({})", at.display());
         let since = SystemTime::now();
         let code = crate::slots::run_in(repo, command, limit, Some(&at))?;
@@ -615,6 +644,13 @@ pub fn describe(w: &Warm) -> String {
             "crosstalk: not copied back, because this wire changed them while the command ran (the build folder has the command's copy, {}): {}\n",
             w.folder.display(),
             some(&w.skipped)
+        ));
+    }
+    if !w.missing_ignored.is_empty() {
+        out.push_str(&format!(
+            "crosstalk: note: this wire has Git-ignored path(s) that this slot's folder lacks: {}. If the build failed \
+             for a missing generated file or dependency, run with `--here` or ask the owner to add it to `xt init --seed`.\n",
+            some(&w.missing_ignored)
         ));
     }
     out

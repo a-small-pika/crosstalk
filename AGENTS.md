@@ -29,9 +29,11 @@ Built:
   hand or with `--link-auto`; `--own` lists paths made real in every wire, `--keep`
   ignored files to move out when a wire is removed, `--kept-days` how long they stay,
   `--keep-limit-gb` above which a removal is refused without `--allow-large-keep`,
-  `--seed` ignored files cloned into every new wire, the gate lane and the trunk-check
-  folder, from a copy on the wires' volume kept level with the main folder when the main
-  folder cannot share blocks with them: `seed.rs`),
+  `--seed` ignored files cloned into every new wire, every warm build slot, the gate
+  lane and the trunk-check folder, from a copy on the wires' volume kept level with the
+  main folder when the main folder cannot share blocks with them: `seed.rs`; `doctor`
+  and `wire new` also surface unseeded `node_modules` and ignored paths in a `--from`
+  source wire),
   `wire new|describe|list|drop|trim|migrate|checks|seed` (each wire has an 8-to-32-word
   description; new fills in Git LFS pointer files where it can, as does each new base,
   and names any left; drop takes several names, `--group` for a wire and its lanes,
@@ -74,9 +76,13 @@ Built:
   with a landing, and in a wire they wait with it until it lands (`evidence.rs`,
   `state/evidence/waiting/<wire>`).
 - **Sharing the machine:** `xt build` (build slots, `--exclusive` for every slot,
-  with the load of other processes meanwhile from the job's CPU accounting
-  (`procs::contamination`), `--max-hold`, `--repo` from outside the repository,
-  build times kept for the queue's estimates in `slots::remember`), `xt lock` (named
+  with the load of other processes meanwhile from the job's CPU accounting and a
+  1-second background sampler catching mid-hold processes and escaped children via
+  `XT_BUILD_RUN` (`procs::LoadMonitor`, `procs::contamination_across`), `--max-hold`,
+  collapsed rate-limited wait lines with estimates in `slots.rs`, contention notes on
+  failed non-exclusive builds, caller `CARGO_TARGET_DIR` kept when pointing inside the
+  wire on non-warm builds and announced when cleared, `--repo` from outside the
+  repository, build times kept for the queue's estimates in `slots::remember`), `xt lock` (named
   locks), `golden save` (Cargo build output for new
   wires). The gate lane is kept from plug to plug as a folder of real copies, like a
   build slot's (`warm::bring_lane`, `state/slots/held/lane.json`), so checks see what
@@ -103,8 +109,11 @@ Built:
   task change and plug is signed with the wire, model, session id and transcript
   path (`ident.rs`, `xt whoami`, `--model`/`--session`/`--transcript`, `XT_*`,
   Claude Code's `CLAUDE_CODE_SESSION_ID`; what `xt whoami` is told is kept for the
-  program running the commands, found by `procs::agent`; the MCP server keeps what a
-  connection said once).
+  program running the commands, found by `procs::agent`, and a different model or
+  transcript told inside a wire without `--session` is scoped to that wire so subagents
+  do not overwrite the parent session; hooks prefer `agent_transcript_path` and
+  `XT_AGENT_ID`/`CLAUDE_AGENT_ID` resolves subagent transcripts; the MCP server keeps
+  what a connection said once).
 - **Agents:** `xt agents install|print|instructions|guide`, Claude Code hooks (`xt hook`;
   for Bash and PowerShell, one refuses what breaks other wires (`git stash`, deleting a
   wire by hand, owner commands, stopping another live session's process, undescribed

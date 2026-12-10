@@ -128,7 +128,15 @@ pub fn for_session(repo: &Repo) -> Vec<(&'static str, PathBuf)> {
 /// what a plug saves for new wires is the gate lane's own, so a build folder
 /// set for the whole machine is not passed on.
 pub fn apply(cmd: &mut Command, vars: &[(&'static str, PathBuf)]) {
-    cmd.env_remove("CARGO_TARGET_DIR");
+    apply_with(cmd, vars, false);
+}
+
+/// As [`apply`], optionally keeping the caller's `CARGO_TARGET_DIR` (when it
+/// points inside this wire and the command runs in the wire itself).
+pub fn apply_with(cmd: &mut Command, vars: &[(&'static str, PathBuf)], keep_target_dir: bool) {
+    if !keep_target_dir {
+        cmd.env_remove("CARGO_TARGET_DIR");
+    }
     for (name, dir) in vars {
         cmd.env(name, dir);
     }

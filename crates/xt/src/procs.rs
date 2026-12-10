@@ -216,26 +216,46 @@ pub fn my_session() -> Option<String> {
         .find_map(|name| std::env::var(name).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
 }
 
+/// Environment variable set on exclusive builds so a child that breaks away
+/// from Crosstalk's Windows job is still recognised as belonging to this run.
+pub const BUILD_RUN_VAR: &str = "XT_BUILD_RUN";
+
+/// One external process's cumulative CPU time at one sample.
+#[derive(Clone, Debug)]
+pub struct ProcCpu {
+    pub pid: u32,
+    pub name: String,
+    /// Process creation time in 100 ns ticks (Windows FILETIME), so a reused
+    /// pid is never confused with the process before it.
+    pub created: u64,
+    /// Cumulative kernel + user CPU time in 100 ns ticks.
+    pub cpu: u64,
+}
+
 /// The machine's CPU time, and this run's, at one moment: two of these say
 /// how much of the machine other processes used in between.
 pub struct LoadSample {
     at: std::time::Instant,
+    /// Wall clock in 100 ns ticks since 1601 (matching Windows FILETIME).
+    wall_ticks: u64,
     /// Busy time of every CPU together, in 100 ns units.
     busy: u64,
     /// Busy and idle time of every CPU together.
     total: u64,
     /// The CPU time of this run's processes (the tie's job), if it can be told.
     ours: Option<u64>,
-    /// Each other process: (pid, program, CPU time).
-    others: Vec<(u32, String, u64)>,
+    /// Each other process outside our job.
+    others: Vec<ProcCpu>,
 }
 
 /// What other processes used of the machine while a run held every slot.
 pub struct Contamination {
-    /// Their share of all the CPU time there was, from 0 to 1.
+    /// Their share of all the CPU time there was (whole machine), from 0 to 1.
     pub share: f64,
-    /// The programs that used most, with their share.
+    /// The programs that used most, with their share of total CPU.
     pub top: Vec<(String, f64)>,
+    /// Programs that started from this run but escaped its job, counted as ours.
+    pub escaped: Vec<(String, f64)>,
     pub seconds: u64,
 }
 
@@ -249,33 +269,109 @@ impl Contamination {
                 self.top.iter().map(|(p, s)| format!("{p} {:.0}%", s * 100.0)).collect::<Vec<_>>().join(", ")
             ),
         };
-        match pct < 2.0 {
-            true => format!("clean: other processes used {pct:.1}% of the CPU in the {} s it held every slot", self.seconds),
+        let escaped = match self.escaped.is_empty() {
+            true => String::new(),
             false => format!(
-                "contaminated: {pct:.0}% CPU from other processes in the {} s it held every slot{top}; a timing taken now is not comparable with a clean one",
+                "; {} belonged to this run outside its job and was not counted as contamination",
+                self.escaped.iter().map(|(p, s)| format!("{p} {:.0}%", s * 100.0)).collect::<Vec<_>>().join(", ")
+            ),
+        };
+        match pct < 5.0 {
+            true => format!(
+                "clean: other processes used {pct:.1}% of total CPU (whole machine) in the {} s it held every slot{top}{escaped}",
+                self.seconds
+            ),
+            false => format!(
+                "contaminated: other processes used {pct:.0}% of total CPU (whole machine) in the {} s it held every slot{top}{escaped}; a timing taken now is not comparable with a clean one",
                 self.seconds
             ),
         }
     }
 }
 
+fn now_filetime_ticks() -> u64 {
+    let unix_100ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| (d.as_nanos() / 100) as u64)
+        .unwrap_or(0);
+    unix_100ns.saturating_add(116_444_736_000_000_000)
+}
+
 /// How much of the machine processes outside the run used between two
 /// samples. `None` where it cannot be told, as when the run's own CPU time
 /// is not known.
 pub fn contamination(before: &LoadSample, after: &LoadSample) -> Option<Contamination> {
+    contamination_across(before, &[], after, &std::collections::HashSet::new())
+}
+
+/// As [`contamination`], combining intermediate samples taken during the hold
+/// (so processes that start and exit mid-hold are caught and named) and
+/// excluding `(pid, created)` pairs that belonged to this run outside its job.
+pub fn contamination_across(
+    before: &LoadSample,
+    middle: &[Vec<ProcCpu>],
+    after: &LoadSample,
+    escaped_ours: &std::collections::HashSet<(u32, u64)>,
+) -> Option<Contamination> {
+    use std::collections::HashMap;
     let total = after.total.checked_sub(before.total).filter(|t| *t > 0)?;
     let busy = after.busy.saturating_sub(before.busy);
     let ours = after.ours?.saturating_sub(before.ours?);
-    let share = (busy.saturating_sub(ours) as f64 / total as f64).clamp(0.0, 1.0);
-    let mut used: Vec<(String, u64)> = Vec::new();
-    for (pid, program, cpu) in &after.others {
-        let Some((_, _, was)) = before.others.iter().find(|(p, n, _)| p == pid && n == program) else { continue };
-        let delta = cpu.saturating_sub(*was);
-        match used.iter_mut().find(|(p, _)| p == program) {
-            Some(entry) => entry.1 += delta,
-            None => used.push((program.clone(), delta)),
+
+    // Baseline CPU at `before` for each `(pid, created)`.
+    let mut start_cpu: HashMap<(u32, u64), u64> = HashMap::with_capacity(before.others.len());
+    for p in &before.others {
+        start_cpu.insert((p.pid, p.created), p.cpu);
+    }
+
+    // Track (name, first_cpu_if_preexisting, max_cpu) for every process seen
+    // in any intermediate sample or in `after`.
+    let mut seen: HashMap<(u32, u64), (String, u64, u64)> = HashMap::new();
+    // Allow 2 s slack between `before.wall_ticks` and `GetProcessTimes` creation.
+    let mid_cutoff = before.wall_ticks.saturating_sub(20_000_000);
+    for snap in middle.iter().chain(std::iter::once(&after.others)) {
+        for p in snap {
+            let key = (p.pid, p.created);
+            let entry = seen.entry(key).or_insert_with(|| {
+                let base = match start_cpu.get(&key) {
+                    Some(&was) => was,
+                    None if p.created >= mid_cutoff => 0,
+                    // Pre-existing process that could not be opened at `before`:
+                    // count only CPU accumulated after it was first seen.
+                    None => p.cpu,
+                };
+                (p.name.clone(), base, p.cpu)
+            });
+            if p.cpu > entry.2 {
+                entry.2 = p.cpu;
+            }
         }
     }
+
+    let mut used: Vec<(String, u64)> = Vec::new();
+    let mut escaped_used: Vec<(String, u64)> = Vec::new();
+    let mut escaped_total_cpu: u64 = 0;
+    for (key, (program, base, peak)) in seen {
+        let delta = peak.saturating_sub(base);
+        if delta == 0 {
+            continue;
+        }
+        if escaped_ours.contains(&key) {
+            escaped_total_cpu = escaped_total_cpu.saturating_add(delta);
+            match escaped_used.iter_mut().find(|(p, _)| p == &program) {
+                Some(entry) => entry.1 += delta,
+                None => escaped_used.push((program, delta)),
+            }
+        } else {
+            match used.iter_mut().find(|(p, _)| p == &program) {
+                Some(entry) => entry.1 += delta,
+                None => used.push((program, delta)),
+            }
+        }
+    }
+
+    let other_busy = busy.saturating_sub(ours.saturating_add(escaped_total_cpu));
+    let share = (other_busy as f64 / total as f64).clamp(0.0, 1.0);
     used.sort_by_key(|e| std::cmp::Reverse(e.1));
     let top = used
         .into_iter()
@@ -283,7 +379,42 @@ pub fn contamination(before: &LoadSample, after: &LoadSample) -> Option<Contamin
         .filter(|(_, s)| *s >= 0.01)
         .take(3)
         .collect();
-    Some(Contamination { share, top, seconds: after.at.duration_since(before.at).as_secs() })
+    escaped_used.sort_by_key(|e| std::cmp::Reverse(e.1));
+    let escaped = escaped_used
+        .into_iter()
+        .map(|(p, d)| (p, d as f64 / total as f64))
+        .filter(|(_, s)| *s >= 0.01)
+        .take(3)
+        .collect();
+    Some(Contamination { share, top, escaped, seconds: after.at.duration_since(before.at).as_secs() })
+}
+
+type MonitorOutput = (Vec<Vec<ProcCpu>>, std::collections::HashSet<(u32, u64)>);
+
+/// Samples other processes in the background during an `--exclusive` hold so
+/// short-lived processes and escaped children of the run are caught and named.
+pub struct LoadMonitor {
+    before: LoadSample,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<MonitorOutput>>,
+}
+
+impl LoadMonitor {
+    /// Stop sampling and compute contamination against `after`.
+    pub fn finish(mut self, after: &LoadSample) -> Option<Contamination> {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (middle, escaped) = self.handle.take().and_then(|h| h.join().ok()).unwrap_or_default();
+        contamination_across(&self.before, &middle, after, &escaped)
+    }
+}
+
+impl Drop for LoadMonitor {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
 }
 
 /// The files and folders under one of `roots` (folded, see [`fold`]) that a
@@ -482,8 +613,50 @@ impl Tie {
 
     /// The machine's CPU time and this run's, now.
     pub fn sample(&self) -> LoadSample {
+        let wall_ticks = now_filetime_ticks();
         let (busy, total, others) = imp::system_times();
-        LoadSample { at: std::time::Instant::now(), busy, total, ours: self.0.cpu(), others }
+        LoadSample { at: std::time::Instant::now(), wall_ticks, busy, total, ours: self.0.cpu(), others }
+    }
+
+    /// Start monitoring external processes every second until [`LoadMonitor::finish`].
+    /// `run_token` is the unique value passed in `XT_BUILD_RUN` so any child
+    /// that broke away from this job is recognised as belonging to this run.
+    pub fn monitor(&self, run_token: Option<String>) -> LoadMonitor {
+        let before = self.sample();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let mid_cutoff = before.wall_ticks.saturating_sub(20_000_000);
+        let handle = std::thread::spawn(move || {
+            use std::collections::HashSet;
+            let mut snaps: Vec<Vec<ProcCpu>> = Vec::new();
+            let mut checked: HashSet<(u32, u64)> = HashSet::new();
+            let mut escaped: HashSet<(u32, u64)> = HashSet::new();
+            while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                for _ in 0..10 {
+                    if stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                        return (snaps, escaped);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                let (_, _, others) = imp::system_times();
+                if let Some(ref token) = run_token {
+                    for p in &others {
+                        // Only inspect processes that started during this hold
+                        // and used noticeable CPU (> 50 ms).
+                        if p.created >= mid_cutoff
+                            && p.cpu >= 500_000
+                            && checked.insert((p.pid, p.created))
+                            && imp::variable_of(p.pid, BUILD_RUN_VAR).as_deref() == Some(token.as_str())
+                        {
+                            escaped.insert((p.pid, p.created));
+                        }
+                    }
+                }
+                snaps.push(others);
+            }
+            (snaps, escaped)
+        });
+        LoadMonitor { before, stop, handle: Some(handle) }
     }
 }
 
@@ -536,7 +709,7 @@ mod imp {
 
     /// The machine's busy and total CPU time, and each process's CPU time
     /// but those in this process's job.
-    pub fn system_times() -> (u64, u64, Vec<(u32, String, u64)>) {
+    pub fn system_times() -> (u64, u64, Vec<super::ProcCpu>) {
         let mut others = Vec::new();
         unsafe {
             let (mut idle, mut kernel, mut user): (FILETIME, FILETIME, FILETIME) = std::mem::zeroed();
@@ -563,7 +736,12 @@ mod imp {
                         if !ours && GetProcessTimes(process, &mut created[0], &mut exited[0], &mut in_kernel[0], &mut in_user[0]) != 0 {
                             let end = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
                             let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
-                            others.push((pid, name, ticks(&in_kernel[0]) + ticks(&in_user[0])));
+                            others.push(super::ProcCpu {
+                                pid,
+                                name,
+                                created: ticks(&created[0]),
+                                cpu: ticks(&in_kernel[0]) + ticks(&in_user[0]),
+                            });
                         }
                         CloseHandle(process);
                     }
@@ -1141,7 +1319,7 @@ mod imp {
         None
     }
 
-    pub fn system_times() -> (u64, u64, Vec<(u32, String, u64)>) {
+    pub fn system_times() -> (u64, u64, Vec<super::ProcCpu>) {
         (0, 0, Vec::new())
     }
 }
@@ -1158,6 +1336,57 @@ mod tests {
         assert!(within(&wire, &wire));
         assert!(!within(&fold(Path::new(r"X:\repo\w\alphabet")), &wire), "a longer name is another folder");
         assert!(!within(&wire, ""));
+    }
+
+    #[test]
+    fn contamination_names_mid_hold_processes_and_excludes_escaped_children() {
+        let t0 = std::time::Instant::now();
+        let wall0 = 1_000_000_000u64;
+        let before = LoadSample {
+            at: t0,
+            wall_ticks: wall0,
+            busy: 1_000,
+            total: 10_000,
+            ours: Some(100),
+            others: vec![ProcCpu { pid: 10, name: "idle.exe".into(), created: wall0 - 500_000_000, cpu: 500 }],
+        };
+        // Short-lived culprit started mid-hold and exited before `after`, plus
+        // an escaped child of this run that used 40% of total CPU.
+        let mid_snap = vec![
+            ProcCpu { pid: 10, name: "idle.exe".into(), created: wall0 - 500_000_000, cpu: 520 },
+            ProcCpu { pid: 20, name: "short.exe".into(), created: wall0 + 10, cpu: 1_500 },
+            ProcCpu { pid: 30, name: "child.exe".into(), created: wall0 + 20, cpu: 4_000 },
+        ];
+        let after = LoadSample {
+            at: t0 + std::time::Duration::from_secs(10),
+            wall_ticks: wall0 + 100_000_000,
+            // Total delta = 10_000; busy delta = 6_000; ours = 500; escaped = 4_000 -> external = 1_500 (15%).
+            busy: 7_000,
+            total: 20_000,
+            ours: Some(600),
+            others: vec![ProcCpu { pid: 10, name: "idle.exe".into(), created: wall0 - 500_000_000, cpu: 520 }],
+        };
+        let mut escaped = std::collections::HashSet::new();
+        escaped.insert((30, wall0 + 20));
+        let c = contamination_across(&before, &[mid_snap], &after, &escaped).unwrap();
+        assert!((c.share - 0.15).abs() < 0.001, "share={}", c.share);
+        assert_eq!(c.top.len(), 1);
+        assert_eq!(c.top[0].0, "short.exe");
+        let text = c.describe();
+        assert!(text.starts_with("contaminated:") && text.contains("short.exe 15%") && text.contains("whole machine"), "{text}");
+        assert!(text.contains("child.exe 40%") && text.contains("belonged to this run"), "{text}");
+
+        // Under 5% total CPU is reported as clean, even at the 3% idle floor.
+        let quiet_after = LoadSample {
+            at: t0 + std::time::Duration::from_secs(10),
+            wall_ticks: wall0 + 100_000_000,
+            busy: 1_800,
+            total: 20_000,
+            ours: Some(600),
+            others: vec![ProcCpu { pid: 10, name: "idle.exe".into(), created: wall0 - 500_000_000, cpu: 800 }],
+        };
+        let q = contamination(&before, &quiet_after).unwrap();
+        assert!(q.describe().starts_with("clean:") && q.describe().contains("3.0%"), "{}", q.describe());
     }
 
     #[cfg(all(windows, target_pointer_width = "64"))]

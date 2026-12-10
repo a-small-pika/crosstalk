@@ -34,11 +34,18 @@ fn model_of(input: &serde_json::Value) -> Option<String> {
 }
 
 /// Who is behind a hook: its session and transcript come with its input.
+/// For a subagent hook that supplies `agent_transcript_path`, prefer it over
+/// the parent session's `transcript_path`.
 fn author_of(repo: &Repo, input: &serde_json::Value, wire: &str) -> crate::ident::Author {
+    let transcript = input["agent_transcript_path"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| input["transcript_path"].as_str())
+        .map(String::from);
     let given = crate::ident::Given {
         model: model_of(input),
         session: input["session_id"].as_str().map(String::from),
-        transcript: input["transcript_path"].as_str().map(String::from),
+        transcript,
         fallback_model: Some("Claude Code".into()),
     };
     crate::ident::Author::with(Some(repo), wire, &given)
@@ -1378,8 +1385,8 @@ that shares disk space with the others. Finished work reaches trunk only through
   holds, and says when a wire lacks part of it.
 - `xt wire seed` brings the list's files into a wire that lacks them (one made before
   they were on the list, say); files the wire has are left alone. They arrive as
-  clones: no room taken, and editing one changes nothing anywhere else. The gate lane
-  and the trunk checks get them too.
+  clones: no room taken, and editing one changes nothing anywhere else. Build slots,
+  the gate lane and the trunk checks get them too.
 - When a build fails for want of an ignored file the main folder has, do not copy it
   in by hand: that is a full copy in every wire, gigabytes for assets. Ask the owner to
   put it on the seed list, then run `xt wire seed`.
@@ -1413,6 +1420,11 @@ that shares disk space with the others. Finished work reaches trunk only through
 - Through the MCP tools, pass `model`, `session` and `transcript` to the first tool
   that writes (`wire_new`, `wire_describe`, `note_add`, `task_add`, `task_update`): the
   server keeps them for the rest of the connection.
+- A subagent sharing its parent's session id should not overwrite the parent's model or
+  transcript: pass `--model <id>` and `--transcript <path>` (its own file under the
+  session's `subagents/` folder, when known) on its commands, or run `xt whoami` inside
+  its own wire, which keeps a different model or transcript for that wire alone without
+  changing what is saved for the parent session.
 
 ### Land the work
 
@@ -1492,9 +1504,19 @@ that shares disk space with the others. Finished work reaches trunk only through
 - Output you keep outside the wire (videos, archives, long runs' logs on another
   drive): record the folder with `xt scratch add <folder>`. `xt status` then shows its
   size with the wire, and removing the wire asks whether to keep or delete it.
+- `xt build` passes the caller's environment through, except that it sets the
+  repository's configured cache and Rust build variables (`CARGO_HOME`, `TEMP`,
+  `RUSTC_WRAPPER`, etc.) and clears `CARGO_TARGET_DIR` when building in a warm slot or
+  when it points outside the wire (a `CARGO_TARGET_DIR` pointing inside this wire is
+  kept for `--here` and non-cargo commands; when cleared, `xt build` says so).
+- When a non-exclusive `xt build` fails while other builds were running or the machine
+  was heavily loaded, `xt build` notes the contention so timeout failures are not
+  mistaken for code regressions.
 - When the repository has warm builds on (`xt doctor` says), `xt build -- cargo ...`
-  from a wire runs in its build slot's own folder with your wire's files as they are,
-  uncommitted ones included. That folder keeps its build output and incremental state
+  from a wire runs in its build slot's own folder with your wire's files as they are
+  (uncommitted ones and the seed list included; other Git-ignored files in the wire are
+  not carried, and on failure `xt build` names any ignored paths the wire has that the
+  slot lacks). That folder keeps its build output and incremental state
   from build to build, so a rebuild after an edit is quick even in a new wire. What
   the build makes stays there: run what you built through `xt build` too
   (`xt build -- cargo test ...`, `xt build -- cargo run ...`). Files the command
@@ -1520,10 +1542,12 @@ that shares disk space with the others. Finished work reaches trunk only through
   wire means this. In Claude Code, the hook names the `xt own` to run after a shell
   command is refused a write.
 - A program that follows links may refuse a file it reaches through one, because the
-  file's real place is outside the wire (a loader that says a path escapes its
-  folder). That is a refused read, not a broken checkout: `xt own --deep <folder>`
-  makes the folder real. Do not run a command that writes (`git lfs checkout`, a
-  generator) against a linked folder to get around it.
+  file's real place is outside the wire (a loader or test suite that rejects links or
+  reparse points, or says a path escapes its folder). Recursive copy tools such as
+  Node's `fs.cp` can also fail with `EPERM` on a directory link unless given
+  `dereference: true`. That is a linked-folder refusal, not a broken checkout:
+  `xt own --deep <folder>` makes the folder real. Do not run a command that writes
+  (`git lfs checkout`, a generator) against a linked folder to get around it.
 - Before a `git cherry-pick`, `merge`, `rebase` or `checkout` of another commit by
   hand, run `xt own --for <ref>`. `xt sync` and `xt plug` do this themselves, and in
   Claude Code the hook does it before such a command runs.

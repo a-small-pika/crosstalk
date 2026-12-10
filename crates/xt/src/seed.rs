@@ -495,3 +495,90 @@ pub fn unseeded(repo: &Repo) -> Vec<Root> {
     out.sort_by_key(|r| std::cmp::Reverse(r.bytes));
     out
 }
+
+/// Git-ignored `node_modules` folders present in the main folder that are not
+/// covered by the seed list. Found with one `git ls-files` call, without
+/// walking into them.
+pub fn unseeded_deps(repo: &Repo) -> Vec<String> {
+    let Ok(listed) =
+        crate::git::git(&repo.main, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"])
+    else {
+        return Vec::new();
+    };
+    // Filter for `node_modules/` before calling `outermost`: when a parent
+    // directory has no tracked files, Git lists `parent/` alongside
+    // `parent/node_modules/`, and `outermost` on the raw list would drop the
+    // child.
+    let candidates: Vec<&str> = listed
+        .split('\0')
+        .filter(|l| l.ends_with('/'))
+        .filter(|dir| {
+            let d = dir.trim_end_matches('/');
+            d.rsplit('/').next() == Some("node_modules") && !d.split('/').any(|part| part.starts_with('.'))
+        })
+        .collect();
+    let mut out: Vec<String> = crate::wire::outermost(&candidates)
+        .into_iter()
+        .filter(|dir| {
+            let d = dir.trim_end_matches('/');
+            let path = repo.main.join(d);
+            let crosstalks = [&repo.cfg.wires_root, &repo.cfg.xt_dir]
+                .iter()
+                .any(|own| crate::repo::is_inside(own, &path) || crate::repo::is_inside(&path, own));
+            !crosstalks
+                && !repo.cfg.seed.iter().any(|p| crate::checks::matches(p, d) || crate::wire::could_hold(p, d))
+        })
+        .map(|d| d.trim_end_matches('/').to_string())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Git-ignored folders and files in a wire `root` that look like dependencies
+/// or generated build inputs (not `target/`, `.git/`, dot-folders, or folders
+/// with `CACHEDIR.TAG`). Fast: one `git ls-files` call, no recursive walk.
+pub fn ignored_inputs_in(root: &Path) -> Vec<String> {
+    let Ok(listed) =
+        crate::git::git(root, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"])
+    else {
+        return Vec::new();
+    };
+    let raw: Vec<&str> = listed.split('\0').filter(|l| !l.is_empty()).collect();
+    // Drop non-ignored parent directory wrappers that Git lists alongside an
+    // ignored child inside them (e.g. `web/` when `web/dist/` is also listed).
+    let specific: Vec<&str> = raw
+        .iter()
+        .copied()
+        .filter(|entry| {
+            if !entry.ends_with('/') {
+                return true;
+            }
+            !raw.iter().any(|other| *other != *entry && other.starts_with(entry))
+        })
+        .collect();
+    let mut out: Vec<String> = crate::wire::outermost(&specific)
+        .into_iter()
+        .filter_map(|entry| {
+            let clean = entry.trim_end_matches('/');
+            if clean.is_empty() {
+                return None;
+            }
+            let top = clean.split('/').next().unwrap_or("");
+            if top == "target" || top == ".git" {
+                return None;
+            }
+            if clean.split('/').any(|part| part.starts_with('.')) {
+                return None;
+            }
+            let path = root.join(clean);
+            if path.is_dir() && path.join("CACHEDIR.TAG").is_file() {
+                return None;
+            }
+            Some(clean.to_string())
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}

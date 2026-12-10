@@ -359,6 +359,17 @@ pub fn run(repo: &Repo) -> Result<()> {
     }
     // Inputs a build may need that no wire gets: agents find out by a failed
     // build and copy gigabytes by hand.
+    let unseeded_deps = crate::seed::unseeded_deps(repo);
+    if !unseeded_deps.is_empty() {
+        let flags: Vec<String> = unseeded_deps.iter().take(5).map(|d| format!("--seed \"{d}\"")).collect();
+        notes.push(format!(
+            "Dependency folders Git ignores in the main folder that new wires and the gate lane do not get: {}. To give \
+             every wire and build slot block-shared clones instead of installing in each wire, run `xt init {}` (include \
+             any existing --seed paths).",
+            crate::checks::name_some(&unseeded_deps, 5),
+            flags.join(" ")
+        ));
+    }
     let unseeded = crate::seed::unseeded(repo);
     if !unseeded.is_empty() {
         let named: Vec<String> = unseeded
@@ -370,10 +381,10 @@ pub fn run(repo: &Repo) -> Result<()> {
             })
             .collect();
         notes.push(format!(
-            "Folders Git ignores in the main folder that new wires do not get, largest first: {}. If a build or test needs \
-             one, put it on the seed list, `xt init --seed \"<folder>\"` (name every path: the list is replaced), and every \
-             new wire gets clones of it. Caches are left out of this list: folders holding CACHEDIR.TAG, `node_modules`, \
-             and names starting with `.`.",
+            "Other large folders Git ignores in the main folder that new wires do not get, largest first: {}. If a build \
+             or test needs one, put it on the seed list, `xt init --seed \"<folder>\"` (name every path: the list is \
+             replaced), and every new wire, build slot and gate lane gets clones of it. Caches are left out of this list: \
+             folders holding CACHEDIR.TAG and names starting with `.`.",
             named.join("; ")
         ));
     }

@@ -332,7 +332,11 @@ enum Cmd {
         deep: bool,
     },
     /// Run a heavy command in a build slot, so agents take turns. Slots are
-    /// given out in the order they were asked for.
+    /// given out in the order they were asked for. The caller's environment is
+    /// passed through, except that Crosstalk sets its configured cache and
+    /// Rust build variables (`CARGO_HOME`, `TEMP`, `RUSTC_WRAPPER`, etc.) and
+    /// clears `CARGO_TARGET_DIR` in a warm slot or when it points outside the
+    /// wire.
     Build {
         /// Show what is running in the slots and who is waiting, in order.
         #[arg(long)]
@@ -1679,8 +1683,8 @@ fn run() -> Result<i32> {
                     if !made.record.linked.is_empty() || !hard.is_empty() {
                         println!(
                             "  These are read-only until made the wire's own: `xt own <path>` (`--deep` for a folder) \
-                             before editing. Claude Code's edits do it themselves; a tool that writes into the file \
-                             in place is refused."
+                             before editing. Claude Code's edits do it themselves; a tool that writes in place, a \
+                             recursive copy without dereferencing links, or a test that rejects links needs `xt own --deep <folder>`."
                         );
                     }
                     if let Some(line) = seed::describe(&made.seeded) {
@@ -1688,6 +1692,32 @@ fn run() -> Result<i32> {
                     }
                     for failed in &made.seeded.failed {
                         eprintln!("crosstalk: not seeded: {failed}");
+                    }
+                    // Help agents notice missing ignored dependencies right away.
+                    if let Some(src_name) = made.record.from.as_deref() {
+                        if let Some(src) = repo.record(src_name).filter(|r| r.path.is_dir()) {
+                            let missing: Vec<String> = seed::ignored_inputs_in(&src.path)
+                                .into_iter()
+                                .filter(|rel| std::fs::symlink_metadata(made.record.path.join(rel)).is_err())
+                                .collect();
+                            if !missing.is_empty() {
+                                println!(
+                                    "  ignored path(s) in `{src_name}` not carried here: {} (install/build here, or ask the \
+                                     owner to add them to `xt init --seed`)",
+                                    checks::name_some(&missing, 4)
+                                );
+                            }
+                        }
+                    } else if repo.cfg.seed.is_empty() {
+                        let deps = seed::unseeded_deps(&repo);
+                        if !deps.is_empty() {
+                            let flags: Vec<String> = deps.iter().take(4).map(|d| format!("--seed \"{d}\"")).collect();
+                            println!(
+                                "  not seeded (ignored in main): {}; ask the owner to add them (`xt init {}`)",
+                                checks::name_some(&deps, 4),
+                                flags.join(" ")
+                            );
+                        }
                     }
                     if let Some(line) = wire::describe_lfs(&made.lfs_pointers) {
                         eprintln!("crosstalk: {line}");
@@ -1975,7 +2005,7 @@ fn run() -> Result<i32> {
             let me = ident::Author::here(Some(&repo), &place);
             let told = cli.model.is_some() || cli.session.is_some() || cli.transcript.is_some();
             if told && repo.initialised {
-                let kept = me.save(&repo)?;
+                let kept = me.save_with(&repo, cli.session.is_some())?;
                 println!("Kept for {}.", kept.join(", for "));
             }
             if cli.json {
@@ -2288,12 +2318,57 @@ fn run() -> Result<i32> {
             let warm = !in_place && wire_here.is_some() && (warm_asked || warm::wanted(&repo, &command));
             let prefer = if warm { warm::last_slot(&repo, &who) } else { None };
             let held = match exclusive {
-                true => slots::acquire_all(&repo, &who, &command.join(" "))?,
-                false => vec![slots::acquire_slot_preferring(&repo, &who, &command.join(" "), prefer)?],
+                true => slots::acquire_all(&repo, &who, &command.join(" "), limit)?,
+                false => vec![slots::acquire_slot_with(&repo, &who, &command.join(" "), prefer, limit)?],
             };
             let began = std::time::Instant::now();
-            // What else uses the machine while a timing holds every slot.
-            let before = exclusive.then(|| tie.sample());
+            // For `--exclusive`: monitor external CPU every second and tag the
+            // child so escaped children of this run are not counted as
+            // contamination. For normal builds: note busy-machine contention if
+            // the build fails.
+            let run_token = exclusive.then(|| {
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                format!("{}-{nanos}", std::process::id())
+            });
+            let extra_env_owned: Vec<(&str, String)> =
+                run_token.iter().map(|t| (procs::BUILD_RUN_VAR, t.clone())).collect();
+            let extra_env: Vec<(&str, &str)> = extra_env_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            let monitor = exclusive.then(|| tie.monitor(run_token.clone()));
+            let before_normal = (!exclusive).then(|| {
+                let me = std::process::id();
+                let mut others: Vec<u32> =
+                    slots::running(&repo).into_iter().filter(|j| j.pid != me).map(|j| j.pid).collect();
+                others.sort_unstable();
+                others.dedup();
+                (others.len(), tie.sample())
+            });
+            // Caller's `CARGO_TARGET_DIR`: kept when running in the wire itself
+            // and pointing inside this wire; otherwise cleared with a note so
+            // the caller is never surprised.
+            let caller_target = std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty());
+            let keep_target_dir = match (&caller_target, warm, &wire_here) {
+                (Some(val), false, Some((root, _))) => {
+                    let p = PathBuf::from(val);
+                    let abs = if p.is_absolute() { p } else { cwd.join(p) };
+                    wire::locate(&repo, &abs).is_some_and(|(r, _)| r == *root)
+                }
+                _ => false,
+            };
+            if let Some(val) = &caller_target {
+                if !keep_target_dir {
+                    eprintln!(
+                        "crosstalk: cleared CARGO_TARGET_DIR={} for this build ({}); other environment variables pass through.",
+                        Path::new(val).display(),
+                        match warm {
+                            true => "warm slot uses its own target; use `--here` with a path inside this wire or set it inside the command if a script needs it",
+                            false => "points outside this wire; set it to a path inside this wire or inside the command if a script needs it",
+                        }
+                    );
+                }
+            }
             // The limit is on holding the slots, so it starts once they are held.
             // Where the command ran, which is where `--take` reads from.
             let mut ran_in = cwd.clone();
@@ -2305,12 +2380,12 @@ fn run() -> Result<i32> {
                     let index = held.iter().map(|s| s.index).min().unwrap_or(0);
                     eprintln!(
                         "crosstalk: building in slot {index}'s warm folder ({}) with this wire's files: those Git \
-                         tracks, and its uncommitted changes. Files Git ignores (generated output, node_modules) are \
-                         the slot's own and not carried. The output stays there and the next build may replace it: \
-                         `--take <path>` copies a built file into this wire; `--here` builds in the wire.",
+                         tracks, its uncommitted changes, and the seed list. Other files Git ignores (wire-local \
+                         generated output, unseeded node_modules) are not carried. The output stays there and the next \
+                         build may replace it: `--take <path>` copies a built file into this wire; `--here` builds in the wire.",
                         warm::folder(&repo, index).display()
                     );
-                    match warm::run(&repo, root, name, index, &command, limit) {
+                    match warm::run(&repo, root, name, index, &command, limit, &extra_env) {
                         Ok((code, done)) => {
                             eprint!("{}", warm::describe(&done));
                             came_back = warm::summary(&done);
@@ -2322,7 +2397,11 @@ fn run() -> Result<i32> {
                         Err(e) if e.is::<warm::SlotFault>() => {
                             eprintln!("crosstalk: {e}");
                             came_back = format!(" (in this wire: slot {index} was at fault)");
-                            slots::run(&repo, &command, limit)?
+                            slots::run_with(
+                                &repo,
+                                &command,
+                                slots::RunOptions { limit, cwd: None, keep_target_dir, extra_env: &extra_env },
+                            )?
                         }
                         Err(e) => return Err(e),
                     }
@@ -2337,7 +2416,11 @@ fn run() -> Result<i32> {
                             cwd.display()
                         );
                     }
-                    slots::run(&repo, &command, limit)?
+                    slots::run_with(
+                        &repo,
+                        &command,
+                        slots::RunOptions { limit, cwd: None, keep_target_dir, extra_env: &extra_env },
+                    )?
                 }
             };
             // Taken while the slot is still held, so no other build has
@@ -2362,10 +2445,35 @@ fn run() -> Result<i32> {
                 }
             }
             let took = began.elapsed().as_secs();
-            if let Some(before) = before {
-                match procs::contamination(&before, &tie.sample()) {
+            if let Some(monitor) = monitor {
+                match monitor.finish(&tie.sample()) {
                     Some(c) => eprintln!("crosstalk: {}", c.describe()),
                     None => eprintln!("crosstalk: the load from other processes could not be measured"),
+                }
+            } else if code != 0 {
+                if let Some((others_start, before)) = before_normal {
+                    let me = std::process::id();
+                    let mut others_end: Vec<u32> =
+                        slots::running(&repo).into_iter().filter(|j| j.pid != me).map(|j| j.pid).collect();
+                    others_end.sort_unstable();
+                    others_end.dedup();
+                    let others = others_start.max(others_end.len());
+                    let cpu = procs::contamination(&before, &tie.sample());
+                    let high_cpu = cpu.as_ref().is_some_and(|c| c.share >= 0.25);
+                    if others > 0 || high_cpu {
+                        let mut parts = Vec::new();
+                        if others > 0 {
+                            parts.push(format!("{others} other build(s) were running"));
+                        }
+                        if let Some(c) = cpu.filter(|c| c.share >= 0.10) {
+                            parts.push(format!("other processes used {:.0}% of total CPU", c.share * 100.0));
+                        }
+                        eprintln!(
+                            "crosstalk: note: the machine was busy during this failed build ({}); timeout failures may \
+                             pass on a rerun or with `--exclusive`.",
+                            parts.join("; ")
+                        );
+                    }
                 }
             }
             {
@@ -2407,8 +2515,8 @@ fn run() -> Result<i32> {
                     // from its tail still shows it.
                     let output = match (&output_in, take.is_empty()) {
                         (Some((index, folder)), true) => format!(
-                            "; the output is in slot {index}'s folder ({}), not in this wire: `--take <path>` copies a \
-                             built file here",
+                            "; ran in slot {index}'s folder ({}), not in this wire: `--take <path>` copies a built file \
+                             here, `--here` runs in this wire",
                             folder.display()
                         ),
                         _ => String::new(),

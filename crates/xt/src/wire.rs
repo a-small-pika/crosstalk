@@ -576,9 +576,21 @@ pub fn create(repo: &Repo, name: &str, from: Option<&str>, verify: bool, full: b
 pub fn seed(repo: &Repo, name: &str) -> Result<(WireRecord, crate::seed::Seeded)> {
     let mut rec = record_named(repo, name)?;
     if repo.cfg.seed.is_empty() {
+        let deps = crate::seed::unseeded_deps(repo);
+        let hint = match deps.is_empty() {
+            true => String::new(),
+            false => {
+                let flags: Vec<String> = deps.iter().take(5).map(|d| format!("--seed \"{d}\"")).collect();
+                format!(
+                    " Dependency folders in the main folder that could be seeded: {} (e.g. `xt init {}`).",
+                    crate::checks::name_some(&deps, 5),
+                    flags.join(" ")
+                )
+            }
+        };
         bail!(
             "this repository has no seed list, so there is nothing to bring. The owner sets one: \
-             `xt init --seed \"<path>\"`, for files Git ignores that every wire needs"
+             `xt init --seed \"<path>\"`, for files Git ignores that every wire needs.{hint}"
         );
     }
     let seeded = crate::seed::fill(repo, &rec.path);

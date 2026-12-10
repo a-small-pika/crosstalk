@@ -160,6 +160,23 @@ pub(crate) fn safe(session: &str) -> String {
     session.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).take(80).collect()
 }
 
+/// If `agent_id` is given and a subagent transcript exists beside a Claude
+/// Code session transcript (`<dir>/<session>/subagents/agent-<id>.jsonl`),
+/// return it.
+fn subagent_transcript(parent_transcript: &str, agent_id: &str) -> Option<String> {
+    let path = std::path::Path::new(parent_transcript);
+    let stem = path.file_stem()?.to_string_lossy();
+    let dir = path.parent()?.join(stem.as_ref()).join("subagents");
+    let id = safe(agent_id);
+    for candidate in [format!("{id}.jsonl"), format!("agent-{id}.jsonl")] {
+        let file = dir.join(candidate);
+        if file.is_file() {
+            return Some(file.display().to_string());
+        }
+    }
+    None
+}
+
 impl Author {
     /// The author of what this command writes from `wire`.
     pub fn here(repo: Option<&Repo>, wire: &str) -> Author {
@@ -167,7 +184,7 @@ impl Author {
     }
 
     /// The author from what a caller gave, then the variables, then what was
-    /// saved for the session.
+    /// saved for the wire (within the same session) or the session.
     pub fn with(repo: Option<&Repo>, wire: &str, given: &Given) -> Author {
         let mut session = clean(given.session.clone()).or_else(|| var("XT_SESSION"));
         let mut found_transcript = None;
@@ -177,23 +194,40 @@ impl Author {
                 found_transcript = t;
             }
         }
-        let kept = match session.as_deref() {
-            Some(s) => saved(repo, s),
+        let (wire_kept, kept) = match session.as_deref() {
+            Some(s) => {
+                // A wire-scoped identity set by a subagent sharing this session
+                // applies in its own wire without overwriting the session's.
+                let wire_kept = saved_in_wire(repo, wire).filter(|w| w.session == s);
+                (wire_kept, saved(repo, s))
+            }
             // No session given at all: what the agent process that ran this
             // said last, else whoever last said who they are in this wire.
-            None => saved_by_agent(repo)
-                .filter(|k| !k.model.starts_with(NOT_GIVEN) || k.session != NOT_GIVEN)
-                .or_else(|| saved_in_wire(repo, wire))
-                .inspect(|k| session = clean(Some(k.session.clone()))),
+            None => {
+                let k = saved_by_agent(repo)
+                    .filter(|k| !k.model.starts_with(NOT_GIVEN) || k.session != NOT_GIVEN)
+                    .or_else(|| saved_in_wire(repo, wire))
+                    .inspect(|k| session = clean(Some(k.session.clone())));
+                (None, k)
+            }
         };
         let model = clean(given.model.clone())
             .or_else(|| var("XT_MODEL"))
-            .or_else(|| kept.as_ref().map(|k| k.model.clone()).and_then(|m| clean(Some(m))))
+            .or_else(|| wire_kept.as_ref().and_then(|k| clean(Some(k.model.clone()))))
+            .or_else(|| kept.as_ref().and_then(|k| clean(Some(k.model.clone()))))
             .or_else(|| clean(given.fallback_model.clone()).map(|f| format!("{NOT_GIVEN} ({f})")));
-        let transcript = clean(given.transcript.clone())
+        let mut transcript = clean(given.transcript.clone())
+            .or_else(|| wire_kept.as_ref().and_then(|k| clean(Some(k.transcript.clone()))))
             .or_else(|| var("XT_TRANSCRIPT"))
-            .or_else(|| kept.as_ref().map(|k| k.transcript.clone()).and_then(|t| clean(Some(t))))
+            .or_else(|| kept.as_ref().and_then(|k| clean(Some(k.transcript.clone()))))
             .or(found_transcript);
+        if given.transcript.is_none() {
+            if let (Some(base), Some(agent_id)) = (transcript.as_deref(), var("XT_AGENT_ID").or_else(|| var("CLAUDE_AGENT_ID"))) {
+                if let Some(sub) = subagent_transcript(base, &agent_id) {
+                    transcript = Some(sub);
+                }
+            }
+        }
         Author {
             wire: wire.to_string(),
             model: model.unwrap_or_else(|| NOT_GIVEN.to_string()),
@@ -285,6 +319,14 @@ impl Author {
     /// this, so that its later commands need nothing (a model alone is worth
     /// keeping there); and in a wire, for the wire too. Says where it was kept.
     pub fn save(&self, repo: &Repo) -> anyhow::Result<Vec<String>> {
+        self.save_with(repo, true)
+    }
+
+    /// As [`save`], scoping a different model or transcript to the current wire
+    /// when `explicit_session` is false and the inherited session already has
+    /// another model or transcript saved (so a subagent in its own wire does
+    /// not overwrite the parent session's identity).
+    pub fn save_with(&self, repo: &Repo, explicit_session: bool) -> anyhow::Result<Vec<String>> {
         let mut me = self.clone();
         // A stand-in such as "not given (Claude Code)" is not worth keeping.
         if me.model.starts_with(NOT_GIVEN) {
@@ -306,6 +348,27 @@ impl Author {
             crate::repo::atomic_write(&file, &body)?;
             Ok(())
         };
+        if in_wire && !explicit_session && me.session != NOT_GIVEN {
+            if let Some(existing) = saved(Some(repo), &me.session) {
+                let model_differs = !existing.model.starts_with(NOT_GIVEN)
+                    && !me.model.starts_with(NOT_GIVEN)
+                    && existing.model != me.model;
+                let transcript_differs = !existing.transcript.is_empty()
+                    && !me.transcript.is_empty()
+                    && existing.transcript != me.transcript;
+                if model_differs || transcript_differs {
+                    write(wire_file(repo, &me.wire))?;
+                    let kept_what = match model_differs {
+                        true => format!("model {}", existing.model),
+                        false => format!("transcript {}", existing.transcript),
+                    };
+                    return Ok(vec![format!(
+                        "wire {} only (session {} keeps {kept_what}; pass --session {} to change it for the whole session)",
+                        me.wire, me.session, me.session
+                    )]);
+                }
+            }
+        }
         let mut kept = Vec::new();
         if me.session != NOT_GIVEN {
             write(repo.state.join("sessions").join(format!("{}.json", safe(&me.session))))?;
@@ -383,5 +446,20 @@ mod tests {
             assert_eq!(b.model, "not given (claude-code 2.1)");
             assert_eq!(b.missing(), ["model", "session", "transcript"]);
         }
+    }
+
+    #[test]
+    fn subagent_transcript_is_found_beside_parent_session() {
+        let root = std::env::temp_dir().join(format!("xt-subagent-{}", std::process::id()));
+        let sub = root.join("sess-1").join("subagents");
+        std::fs::create_dir_all(&sub).unwrap();
+        let parent = root.join("sess-1.jsonl");
+        let child = sub.join("agent-abc123.jsonl");
+        std::fs::write(&parent, "{}\n").unwrap();
+        std::fs::write(&child, "{}\n").unwrap();
+        assert_eq!(subagent_transcript(&parent.to_string_lossy(), "abc123"), Some(child.display().to_string()));
+        assert_eq!(subagent_transcript(&parent.to_string_lossy(), "agent-abc123"), Some(child.display().to_string()));
+        assert_eq!(subagent_transcript(&parent.to_string_lossy(), "missing"), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

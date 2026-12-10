@@ -3914,3 +3914,118 @@ fn plugs_run_the_quickest_checks_first_once_they_know_how_long_each_takes() {
     let (quick, long) = (preview.find("git --version").unwrap(), preview.find(slow).unwrap());
     assert!(long < quick, "{preview}");
 }
+
+#[test]
+fn subagent_whoami_in_a_wire_does_not_overwrite_parent_session_model() {
+    let lab = Lab::new("subagent-whoami");
+    lab.ok(&lab.repo, &["init"]);
+    let parent_env = [("XT_SESSION", "parent-sess-1")];
+    let set_parent = xt_with(&lab.repo, &["whoami", "--model", "model-parent", "--transcript", "T-parent"], &parent_env);
+    assert!(set_parent.status.success(), "{}", text(&set_parent));
+
+    // Subagent sharing the parent's session works in its own wire and sets its own model.
+    let sub_wire = lab.wire("sub-lane");
+    let set_sub = xt_with(&sub_wire, &["whoami", "--model", "model-sub", "--transcript", "T-sub"], &parent_env);
+    let set_sub_out = text(&set_sub);
+    assert!(set_sub.status.success() && set_sub_out.contains("wire sub-lane only"), "{set_sub_out}");
+
+    // Inside the subagent's wire, notes carry the subagent's model and transcript.
+    let sub_note = xt_with(&sub_wire, &["note", "add", "findings", "subagent finding"], &parent_env);
+    assert!(sub_note.status.success(), "{}", text(&sub_note));
+
+    // Back in main (or another wire), the parent still has its own model and transcript.
+    let main_note = xt_with(&lab.repo, &["note", "add", "findings", "parent finding"], &parent_env);
+    assert!(main_note.status.success(), "{}", text(&main_note));
+    let shown = lab.ok(&lab.repo, &["note", "show", "findings"]);
+    assert!(shown.contains("by sub-lane") && shown.contains("model model-sub") && shown.contains("transcript T-sub"), "{shown}");
+    assert!(shown.contains("by main") && shown.contains("model model-parent") && shown.contains("transcript T-parent"), "{shown}");
+}
+
+#[test]
+fn build_keeps_in_wire_target_dir_and_announces_when_clearing_outside_one() {
+    let lab = Lab::new("build-env-target");
+    lab.ok(&lab.repo, &["init"]);
+    let wire = lab.wire("env-test");
+    let inside_target = wire.join("custom-target");
+    let outside_target = lab.root.join("outside-target");
+    let print_env = if cfg!(windows) {
+        vec!["build", "--here", "--", "cmd", "/c", "echo TARGET=%CARGO_TARGET_DIR%"]
+    } else {
+        vec!["build", "--here", "--", "sh", "-c", "echo TARGET=$CARGO_TARGET_DIR"]
+    };
+
+    let kept = xt_with(&wire, &print_env, &[("CARGO_TARGET_DIR", inside_target.to_str().unwrap())]);
+    let kept_out = text(&kept);
+    assert!(kept.status.success(), "{kept_out}");
+    assert!(kept_out.contains(&format!("TARGET={}", inside_target.display())), "in-wire CARGO_TARGET_DIR should pass through: {kept_out}");
+    assert!(!kept_out.contains("cleared CARGO_TARGET_DIR"), "{kept_out}");
+
+    let cleared = xt_with(&wire, &print_env, &[("CARGO_TARGET_DIR", outside_target.to_str().unwrap())]);
+    let cleared_out = text(&cleared);
+    assert!(cleared.status.success(), "{cleared_out}");
+    assert!(cleared_out.contains("cleared CARGO_TARGET_DIR="), "clearing outside CARGO_TARGET_DIR should be announced: {cleared_out}");
+    assert!(!cleared_out.contains(&format!("TARGET={}", outside_target.display())), "{cleared_out}");
+}
+
+#[test]
+fn doctor_and_wire_new_surface_unseeded_dependencies_and_source_wire_ignored_folders() {
+    let lab = Lab::new("unseeded-hints");
+    fs::write(lab.repo.join(".gitignore"), "web/node_modules/\nweb/dist/\n").unwrap();
+    lab.commit_all(&lab.repo, "ignore web deps and dist");
+    fs::create_dir_all(lab.repo.join("web").join("node_modules").join("pkg")).unwrap();
+    fs::write(lab.repo.join("web").join("node_modules").join("pkg").join("index.js"), "module.exports = 1;\n").unwrap();
+    lab.ok(&lab.repo, &["init"]);
+
+    let doc = lab.ok(&lab.repo, &["doctor"]);
+    assert!(doc.contains("web/node_modules") && doc.contains("--seed \"web/node_modules\""), "{doc}");
+
+    let made = lab.ok(&lab.repo, &["wire", "new", "parent-w", "--description", "Create a parent wire to test unseeded dependency hints"]);
+    assert!(made.contains("not seeded (ignored in main):") && made.contains("web/node_modules"), "{made}");
+
+    // Populate an ignored generated bundle inside parent-w, then branch a child wire from it.
+    let parent = lab.repo.join(".claude").join("worktrees").join("parent-w");
+    fs::create_dir_all(parent.join("web").join("dist")).unwrap();
+    fs::write(parent.join("web").join("dist").join("bundle.js"), "console.log(1);\n").unwrap();
+    let child = lab.ok(
+        &lab.repo,
+        &["wire", "new", "child-w", "--from", "parent-w", "--description", "Create a child wire from parent wire to test ignored hints"],
+    );
+    assert!(child.contains("ignored path(s) in `parent-w` not carried here") && child.contains("web/dist"), "{child}");
+}
+
+#[test]
+fn warm_build_slot_receives_seeded_files_and_names_missing_wire_ignored_paths_on_failure() {
+    let lab = Lab::new("warm-slot-seed");
+    fs::write(lab.repo.join(".gitignore"), "seeded/\nlocal-gen/\n").unwrap();
+    lab.commit_all(&lab.repo, "ignore seeded and local-gen");
+    fs::create_dir_all(lab.repo.join("seeded")).unwrap();
+    fs::write(lab.repo.join("seeded").join("receipt.txt"), "ok\n").unwrap();
+    lab.ok(&lab.repo, &["init", "--warm-builds", "on", "--seed", "seeded"]);
+
+    let wire = lab.wire("warm-w");
+    // The warm slot should have `seeded/receipt.txt` when running `--warm`.
+    let check_seed = if cfg!(windows) {
+        vec!["build", "--warm", "--", "cmd", "/c", "if exist seeded\\receipt.txt (exit 0) else (exit 1)"]
+    } else {
+        vec!["build", "--warm", "--", "test", "-f", "seeded/receipt.txt"]
+    };
+    let seeded_ok = lab.xt(&wire, &check_seed);
+    assert!(seeded_ok.status.success(), "warm slot should receive seeded files: {}", text(&seeded_ok));
+
+    // Create an unseeded generated file in the wire only, then fail a warm build:
+    // xt build should name `local-gen` as an ignored path the slot lacks.
+    fs::create_dir_all(wire.join("local-gen")).unwrap();
+    fs::write(wire.join("local-gen").join("artifact.bin"), "data\n").unwrap();
+    let fail_cmd = if cfg!(windows) {
+        vec!["build", "--warm", "--", "cmd", "/c", "exit 2"]
+    } else {
+        vec!["build", "--warm", "--", "sh", "-c", "exit 2"]
+    };
+    let failed = lab.xt(&wire, &fail_cmd);
+    let failed_out = text(&failed);
+    assert!(!failed.status.success(), "{failed_out}");
+    assert!(
+        failed_out.contains("Git-ignored path(s) that this slot's folder lacks") && failed_out.contains("local-gen"),
+        "{failed_out}"
+    );
+}

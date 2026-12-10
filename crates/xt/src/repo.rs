@@ -252,13 +252,45 @@ impl WireRecord {
 /// A wire's description: 8 to 32 words saying what it is for.
 pub fn check_description(text: &str) -> Result<String> {
     let words: Vec<&str> = text.split_whitespace().collect();
-    if words.len() < 8 || words.len() > 32 {
+    if words.len() < 8 {
         bail!(
-            "a wire's description is 8 to 32 words saying what the wire is for and what done looks like; this one has {}",
-            words.len()
+            "a wire's description is 8 to 32 words (space-separated) saying what the wire is for and what done looks \
+             like; this one has {} (add at least {} more)",
+            words.len(),
+            8 - words.len()
+        );
+    }
+    if words.len() > 32 {
+        let over = words.len() - 32;
+        let excess = words[32..].join(" ");
+        bail!(
+            "a wire's description is 8 to 32 words (space-separated) saying what the wire is for and what done looks \
+             like; this one has {} ({over} too many; word 32 is \"{}\", followed by: \"{excess}\")",
+            words.len(),
+            words[31]
         );
     }
     Ok(words.join(" "))
+}
+
+#[cfg(test)]
+mod description_tests {
+    use super::check_description;
+
+    #[test]
+    fn description_errors_say_how_words_are_counted_and_where_the_limit_falls() {
+        let short = check_description("only three words").unwrap_err().to_string();
+        assert!(short.contains("8 to 32 words") && short.contains("add at least 5 more"), "{short}");
+        let long_text: String = (1..=35).map(|i| format!("w{i}")).collect::<Vec<_>>().join(" ");
+        let long = check_description(&long_text).unwrap_err().to_string();
+        assert!(
+            long.contains("8 to 32 words")
+                && long.contains("35 (3 too many")
+                && long.contains("word 32 is \"w32\"")
+                && long.contains("w33 w34 w35"),
+            "{long}"
+        );
+    }
 }
 
 /// `YYYY-MM-DD HH:MM UTC` for a Unix time.
