@@ -153,7 +153,8 @@ fn fetch_text(url: &str, timeout_secs: u64) -> Result<String> {
                 "-Command",
                 &format!(
                     "$ProgressPreference='SilentlyContinue'; \
-                     (Invoke-WebRequest -UseBasicParsing -TimeoutSec {timeout_secs} -Headers @{{'User-Agent'='crosstalk-xt'}} -Uri '{}').Content",
+                     $r = Invoke-WebRequest -UseBasicParsing -TimeoutSec {timeout_secs} -Headers @{{'User-Agent'='crosstalk-xt'}} -Uri '{}'; \
+                     if ($r.Content -is [byte[]]) {{ [System.Text.Encoding]::UTF8.GetString($r.Content) }} else {{ $r.Content }}",
                     url.replace('\'', "''")
                 ),
             ])

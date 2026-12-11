@@ -3,6 +3,10 @@
 Crosstalk is a preview. Versions before 1.0 may change commands and the layout of
 `.git\crosstalk` between minor versions; the notes below say when one does.
 
+## 0.16.1
+
+- **Fix SHA-256 download decoding on Windows PowerShell 5.1:** decode `application/octet-stream` `.sha256` response bodies from UTF-8 bytes in `xt update` so GitHub release downloads verify cleanly on Windows.
+
 ## 0.16.0
 
 Automatic GitHub release detection, in-place upgrades that keep every existing wire current without touching work, version-tag pinning/rollback, and a one-line PowerShell installer.
