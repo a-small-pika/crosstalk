@@ -87,9 +87,15 @@ flowchart LR
 
 ## Install
 
-Download `xt.exe` from the [latest release](https://github.com/a-small-pika/crosstalk/releases)
-and put it in a folder on your `PATH`, such as `%USERPROFILE%\.local\bin`. Or build it
-with a recent stable Rust:
+Install (or upgrade in place) from the [latest GitHub release](https://github.com/a-small-pika/crosstalk/releases) with PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/a-small-pika/crosstalk/main/install.ps1 | iex
+```
+
+It downloads the Windows release archive, verifies its SHA-256 checksum, installs `xt.exe` into `%USERPROFILE%\.local\bin` using rename-and-replace (safe while wires and MCP servers are running), and refreshes hooks in the current repository if present.
+
+Or download `xt.exe` manually from [releases](https://github.com/a-small-pika/crosstalk/releases), or build from source with a recent stable Rust:
 
 ```powershell
 cargo install --locked --git https://github.com/a-small-pika/crosstalk xt
@@ -100,6 +106,14 @@ Check that it is found:
 ```powershell
 xt --version
 ```
+
+`xt status` and `xt doctor` automatically check GitHub releases in the background (at most once every 6 hours, non-blocking, opt-out via `XT_NO_UPDATE_CHECK=1`) and report when a newer version is available. Upgrade any existing installation in place—updating `xt.exe`, repository hooks, `AGENTS.md`, and every existing wire without deleting work—with:
+
+```powershell
+xt update
+```
+
+Use `xt update --check` to check GitHub immediately without installing, or `xt update --tag v0.15.0` to install or roll back to a specific GitHub release tag.
 
 ## Quickstart
 

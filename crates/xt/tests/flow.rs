@@ -69,6 +69,9 @@ impl Lab {
             .env_remove("CI")
             // Run from Claude Code, the tests would be signed with its session.
             .env_remove("CLAUDE_CODE_SESSION_ID")
+            // Keep tests network-free and isolated from the user's update cache.
+            .env("XT_NO_UPDATE_CHECK", "1")
+            .env("XT_UPDATE_CACHE", self.root.join("update-check.json"))
             .envs(self.env.iter().copied())
             .args(args)
             .output()
@@ -4341,4 +4344,87 @@ fn wire_creation_seeds_identity_and_whoami_env_and_wire_scope_precedence_work() 
     let who_main = xt_with(&lab.repo, &["whoami"], &[]);
     let who_main_txt = text(&who_main);
     assert!(who_main_txt.contains("model parent-model") && who_main_txt.contains("session sess-parent"), "{who_main_txt}");
+}
+
+#[test]
+fn update_notice_and_in_place_wire_hook_refresh_preserve_work() {
+    let lab = Lab::new("inplace-update-and-notice");
+    lab.ok(&lab.repo, &["init"]);
+    lab.ok(&lab.repo, &["agents", "install", "--instructions"]);
+    let wire = lab.wire("active-work");
+
+    // Leave uncommitted work in the wire to prove in-place upgrade never touches it.
+    let work_file = wire.join("src").join("lib.txt");
+    fs::write(&work_file, "uncommitted-wire-edit\n").unwrap();
+
+    // Simulate an older wire stuck with an old xt path, missing SubagentStart,
+    // plus a custom user hook that must be preserved.
+    let wire_settings = wire.join(".claude").join("settings.local.json");
+    fs::create_dir_all(wire_settings.parent().unwrap()).unwrap();
+    fs::write(
+        &wire_settings,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "hooks": {
+                "SessionStart": [
+                    { "matcher": "*", "hooks": [{ "type": "command", "command": "\"C:/old/xt.exe\" hook session-start" }] },
+                    { "matcher": "*", "hooks": [{ "type": "command", "command": "echo keep-my-custom-hook" }] }
+                ]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Seed the isolated update cache with a newer release and verify both
+    // `xt status` and `xt doctor` surface the notice AND `xt doctor` flags the stale wire.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let cache = lab.root.join("update-check.json");
+    fs::write(
+        &cache,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "checked_unix": now,
+            "latest_tag": "v9.9.9",
+            "latest_version": "9.9.9",
+            "url": "https://github.com/a-small-pika/crosstalk/releases/tag/v9.9.9"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let st = lab.ok(&lab.repo, &["status"]);
+    assert!(st.contains("Update: Crosstalk 9.9.9 is available") && st.contains("xt update"), "{st}");
+
+    let doc = lab.ok(&lab.repo, &["doctor"]);
+    assert!(doc.contains("9.9.9 available"), "{doc}");
+    assert!(doc.contains("active-work") && doc.contains("settings.local.json"), "{doc}");
+
+    // Run `xt update --from` using a copied binary inside the repo: replaces in place
+    // and refreshes hooks in main and in every existing wire without touching wire work.
+    let bin_a = lab.root.join(if cfg!(windows) { "xt-live.exe" } else { "xt-live" });
+    let bin_b = lab.root.join(if cfg!(windows) { "xt-new.exe" } else { "xt-new" });
+    fs::copy(env!("CARGO_BIN_EXE_xt"), &bin_a).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_xt"), &bin_b).unwrap();
+    let upd = Command::new(&bin_a)
+        .current_dir(&lab.repo)
+        .env("XT_NO_UPDATE_CHECK", "1")
+        .env("XT_UPDATE_CACHE", &cache)
+        .args(["update", "--from", bin_b.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let upd_out = text(&upd);
+    assert!(upd.status.success() && upd_out.contains("in place"), "{upd_out}");
+    assert!(upd_out.contains("Refreshed"), "{upd_out}");
+
+    // Existing wire now has SubagentStart, points to the updated binary, kept its custom hook,
+    // AND still holds its uncommitted work untouched!
+    let refreshed = fs::read_to_string(&wire_settings).unwrap();
+    assert!(refreshed.contains("subagent-start"), "{refreshed}");
+    assert!(refreshed.contains("keep-my-custom-hook"), "{refreshed}");
+    assert!(!refreshed.contains("C:/old/xt.exe"), "{refreshed}");
+    assert_eq!(fs::read_to_string(&work_file).unwrap(), "uncommitted-wire-edit\n");
+
+    // `xt agents install --refresh` with the main test binary also clears doctor's stale-wire note.
+    lab.ok(&lab.repo, &["agents", "install", "--refresh"]);
+    let doc_after = lab.ok(&lab.repo, &["doctor"]);
+    assert!(!doc_after.contains("have out-of-date `.claude/settings.local.json` hooks"), "{doc_after}");
 }

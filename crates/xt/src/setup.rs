@@ -187,22 +187,13 @@ fn write_json(path: &Path, value: &Value) -> Result<()> {
 pub const ANTIGRAVITY_MANIFEST: &str = ".agents/plugins/crosstalk/plugin.json";
 pub const ANTIGRAVITY_MCP: &str = ".agents/plugins/crosstalk/mcp_config.json";
 
-/// Connect Claude Code (hooks and MCP), Antigravity (MCP) and any AGENTS.md
-/// reader to Crosstalk. Returns the files written.
-pub fn install_agents(
-    repo: &Repo,
-    shared: bool,
-    mcp_entry: bool,
-    antigravity: bool,
-    instructions: bool,
-) -> Result<Vec<String>> {
-    let mut written = Vec::new();
-    let exe = std::env::current_exe()?.to_string_lossy().replace('\\', "/");
-
-    // 1. Claude Code hooks.
-    let settings_path = repo.main.join(".claude").join(if shared { "settings.json" } else { "settings.local.json" });
-    let mut settings = read_json(&settings_path)?;
-    let wanted = hook::hooks_json(&exe);
+/// Merge Crosstalk's current hooks for `exe` into a Claude Code settings file,
+/// replacing earlier Crosstalk hook entries while preserving all other hooks.
+/// Returns `true` when the file was created or changed.
+fn sync_hooks_file(path: &Path, exe: &str) -> Result<bool> {
+    let before = fs::read_to_string(path).ok();
+    let mut settings = read_json(path)?;
+    let wanted = hook::hooks_json(exe);
     let hooks = settings
         .as_object_mut()
         .context("settings file is not a JSON object")?
@@ -217,10 +208,54 @@ pub fn install_agents(
         let list = list.as_array_mut().context("a hook list is not an array")?;
         // Replace earlier Crosstalk entries, also those of an xt that has
         // moved since; leave everyone else's alone.
-        list.retain(|e| !e.to_string().contains(&exe) && !hook::is_xt_hook_entry(e));
+        list.retain(|e| !e.to_string().contains(exe) && !hook::is_xt_hook_entry(e));
         list.extend(entries.as_array().unwrap().iter().cloned());
     }
-    write_json(&settings_path, &settings)?;
+    let rendered = serde_json::to_string_pretty(&settings)? + "\n";
+    if before.as_deref() == Some(rendered.as_str()) {
+        return Ok(false);
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    crate::repo::atomic_write(path, rendered)?;
+    Ok(true)
+}
+
+/// Whether `path` holds Crosstalk's exact current hooks for `exe`.
+fn hooks_file_matches(path: &Path, exe: &str) -> bool {
+    let Ok(before) = fs::read_to_string(path) else { return false };
+    let Ok(mut settings) = serde_json::from_str::<Value>(&before) else { return false };
+    let wanted = hook::hooks_json(exe);
+    let Some(hooks) = settings.as_object_mut().and_then(|o| o.get_mut("hooks")).and_then(|h| h.as_object_mut()) else {
+        return false;
+    };
+    for (event, entries) in wanted.as_object().unwrap() {
+        let Some(list) = hooks.get_mut(event).and_then(|v| v.as_array_mut()) else { return false };
+        let expected = entries.as_array().unwrap();
+        let xt_entries: Vec<&Value> = list.iter().filter(|e| e.to_string().contains(exe) || hook::is_xt_hook_entry(e)).collect();
+        if xt_entries.len() != expected.len() || xt_entries.iter().zip(expected).any(|(a, b)| *a != b) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Connect Claude Code (hooks and MCP), Antigravity (MCP) and any AGENTS.md
+/// reader to Crosstalk. Returns the files written.
+pub fn install_agents(
+    repo: &Repo,
+    shared: bool,
+    mcp_entry: bool,
+    antigravity: bool,
+    instructions: bool,
+) -> Result<Vec<String>> {
+    let mut written = Vec::new();
+    let exe = std::env::current_exe()?.to_string_lossy().replace('\\', "/");
+
+    // 1. Claude Code hooks.
+    let settings_path = repo.main.join(".claude").join(if shared { "settings.json" } else { "settings.local.json" });
+    sync_hooks_file(&settings_path, &exe)?;
     written.push(settings_path.display().to_string());
     if !shared {
         // Local settings must never show up as an uncommitted file in a wire.
@@ -240,16 +275,16 @@ pub fn install_agents(
     // 2. MCP server.
     let mcp_path = repo.main.join(".mcp.json");
     if mcp_entry {
-    let mut mcp = read_json(&mcp_path)?;
-    mcp.as_object_mut()
-        .context(".mcp.json is not a JSON object")?
-        .entry("mcpServers")
-        .or_insert_with(|| json!({}))
-        .as_object_mut()
-        .context("`mcpServers` is not a JSON object")?
-        .insert("crosstalk".into(), json!({ "command": exe, "args": ["mcp"] }));
-    write_json(&mcp_path, &mcp)?;
-    written.push(mcp_path.display().to_string());
+        let mut mcp = read_json(&mcp_path)?;
+        mcp.as_object_mut()
+            .context(".mcp.json is not a JSON object")?
+            .entry("mcpServers")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .context("`mcpServers` is not a JSON object")?
+            .insert("crosstalk".into(), json!({ "command": exe, "args": ["mcp"] }));
+        write_json(&mcp_path, &mcp)?;
+        written.push(mcp_path.display().to_string());
     }
     // 2b. Antigravity's plugin. Added only when asked for; once it is there,
     //     every install brings it up to date. Antigravity does not say which
@@ -282,15 +317,80 @@ pub fn install_agents(
         }
     }
 
-    // 4. Wires that already exist get the files as they now are.
+    // 4. Wires that already exist get the updated agent files and local Claude
+    //    Code hooks in place, so no existing wire stays stuck on an old version
+    //    of xt or misses newly added hooks. Tracked files are never touched.
     for rec in repo.records() {
         if rec.path.is_dir() {
             for rel in crate::wire::carry_agent_files(repo, &rec.path, true)? {
                 written.push(rec.path.join(rel).display().to_string());
             }
+            if !shared {
+                let rel = ".claude/settings.local.json";
+                let tracked = crate::git::git_ok(&rec.path, ["ls-files", "--error-unmatch", "--", rel]);
+                if !tracked {
+                    let wire_settings = rec.path.join(".claude").join("settings.local.json");
+                    if sync_hooks_file(&wire_settings, &exe)? {
+                        written.push(wire_settings.display().to_string());
+                    }
+                }
+            }
         }
     }
+    // 5. Keep the Rust compile-cache wrapper pointed at this xt executable.
+    crate::rustcache::ensure(repo);
     Ok(written)
+}
+
+/// Refresh only the agent integrations already installed in `repo` (local or
+/// shared hooks, `.mcp.json`, Antigravity plugin, `AGENTS.md` section, and
+/// Rust cache wrapper) and propagate updates to every existing wire in place,
+/// without turning on integrations the owner never asked for or touching work.
+pub fn refresh_installed(repo: &Repo) -> Result<Vec<String>> {
+    let local_hooks = repo.main.join(".claude").join("settings.local.json");
+    let shared_hooks = repo.main.join(".claude").join("settings.json");
+    let has_local = local_hooks.is_file();
+    let has_shared = !has_local
+        && fs::read_to_string(&shared_hooks)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .is_some_and(|v| v.to_string().contains("hook "));
+    let mcp_path = repo.main.join(".mcp.json");
+    let has_mcp = fs::read_to_string(&mcp_path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .is_some_and(|v| v["mcpServers"]["crosstalk"].is_object());
+    let has_antigravity = repo.main.join(ANTIGRAVITY_MCP).is_file();
+    let existing_agents = fs::read_to_string(repo.main.join("AGENTS.md")).unwrap_or_default();
+    let has_instructions = section_range(&existing_agents).is_some();
+
+    if !has_local && !has_shared && !has_mcp && !has_antigravity && !has_instructions {
+        crate::rustcache::ensure(repo);
+        return Ok(Vec::new());
+    }
+    install_agents(repo, has_shared, has_mcp, has_antigravity, has_instructions)
+}
+
+/// Names of existing wires whose `.claude/settings.local.json` hooks do not
+/// match the running `xt` executable (e.g. missing newly added hooks or still
+/// pointing at an older `xt` location).
+pub fn stale_wire_hooks(repo: &Repo) -> Vec<String> {
+    if !repo.main.join(".claude").join("settings.local.json").is_file() {
+        return Vec::new();
+    }
+    let Ok(exe) = std::env::current_exe() else { return Vec::new() };
+    let exe = exe.to_string_lossy().replace('\\', "/");
+    let mut stale = Vec::new();
+    for rec in repo.records() {
+        if !rec.path.is_dir() {
+            continue;
+        }
+        let wire_settings = rec.path.join(".claude").join("settings.local.json");
+        if !hooks_file_matches(&wire_settings, &exe) {
+            stale.push(rec.name);
+        }
+    }
+    stale
 }
 
 /// Where the section `xt` wrote sits in an AGENTS.md: from its heading to the

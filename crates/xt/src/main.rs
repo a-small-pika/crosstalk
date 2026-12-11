@@ -529,15 +529,27 @@ enum Cmd {
         #[arg(long)]
         landed: bool,
     },
-    /// Check for a newer Crosstalk release or safely replace this `xt` binary
-    /// without disrupting running MCP servers.
+    /// Check GitHub releases/tags for a newer Crosstalk version or upgrade
+    /// `xt` and existing wires in place without disrupting work or running MCP
+    /// servers.
     Update {
         /// Only check GitHub for a newer release; change nothing.
-        #[arg(long, conflicts_with = "from")]
+        #[arg(long, conflicts_with_all = ["from", "tag"])]
         check: bool,
+        /// Install a specific GitHub release tag (such as `v0.15.0`), allowing
+        /// pinning or rolling back to an earlier release.
+        #[arg(long, value_name = "TAG", conflicts_with = "from")]
+        tag: Option<String>,
         /// Install from a local `xt` executable instead of downloading from GitHub.
         #[arg(long, value_name = "FILE")]
         from: Option<PathBuf>,
+        /// Replace `xt` only; do not refresh hooks, MCP configs, or existing
+        /// wires in the current repository.
+        #[arg(long)]
+        no_sync: bool,
+        /// Silent background cache refresh spawned by `xt status` and `xt doctor`.
+        #[arg(long, hide = true)]
+        check_background: bool,
     },
     /// Clone one folder into another and report how (for experiments).
     #[command(hide = true)]
@@ -962,6 +974,11 @@ enum AgentsCmd {
         /// section is there, every install brings it up to date.
         #[arg(long)]
         instructions: bool,
+        /// Refresh only the integrations already installed in this repository
+        /// and propagate updated hooks and agent files into every existing wire
+        /// in place.
+        #[arg(long)]
+        refresh: bool,
     },
     /// Print the settings instead of writing them.
     Print,
@@ -1695,41 +1712,64 @@ fn run() -> Result<i32> {
                 println!("About {} of files removed.", human(r.bytes));
             }
         }
-        Cmd::Update { check, from } => {
+        Cmd::Update { check, tag, from, no_sync, check_background } => {
+            if check_background {
+                update::check_background();
+                return Ok(0);
+            }
             if check {
                 let current = env!("CARGO_PKG_VERSION");
                 let rel = update::latest_release()?;
+                update::record_check(&rel);
                 match update::compare_versions(current, &rel.version) {
                     Some(std::cmp::Ordering::Less) => {
                         println!("Crosstalk {current} -> {} available ({}).", rel.version, rel.url);
-                        println!("Run `xt update` to download, verify SHA-256, and install safely.");
+                        println!("Run `xt update` to download, verify SHA-256, and upgrade in place.");
                     }
                     _ => println!("Crosstalk {current} is up to date (latest on GitHub: {}).", rel.tag),
                 }
                 return Ok(0);
             }
-            if let Some(src) = from {
+            let (from_ver, to_ver, target, old_in_use, changed) = if let Some(src) = from {
                 let src = if src.is_absolute() { src } else { cwd.join(src) };
-                let current = env!("CARGO_PKG_VERSION");
+                let current = env!("CARGO_PKG_VERSION").to_string();
                 let new_ver = update::probe_version(&src)?;
                 let target = std::env::current_exe().context("locating the current xt executable")?;
-                update::replace_exe(&target, &src)?;
-                println!(
-                    "Updated {} from {current} to {new_ver}. Run `xt agents install` in each repository if hooks \
-                     changed; running MCP servers pick up the new binary on restart.",
-                    target.display()
-                );
+                let replaced = update::replace_exe(&target, &src)?;
+                update::record_installed(&new_ver);
+                (current, new_ver, target, replaced.old_in_use, true)
+            } else {
+                let done = update::install_release(tag.as_deref())?;
+                (done.from, done.to, done.target, done.old_in_use, done.changed)
+            };
+            if !changed {
+                println!("Crosstalk {from_ver} is already at {to_ver}.");
                 return Ok(0);
             }
-            let (current, latest, target) = update::install_latest()?;
-            if update::compare_versions(&current, &latest) == Some(std::cmp::Ordering::Less) {
+            println!("Updated {} from {from_ver} to {to_ver} in place.", target.display());
+            if !no_sync {
+                match update::refresh_repo_with(&target, &cwd) {
+                    Some(Ok(files)) if !files.is_empty() => {
+                        println!("Refreshed {} hook/config file(s) across the repository and existing wires:", files.len());
+                        for f in &files {
+                            println!("  {f}");
+                        }
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(e)) => {
+                        eprintln!("crosstalk: binary updated, but refreshing hooks in this repository failed: {e:#}");
+                        eprintln!("crosstalk: run `xt agents install --refresh` to update hooks and existing wires.");
+                    }
+                    None => {}
+                }
+            }
+            if old_in_use {
                 println!(
-                    "Updated {} from {current} to {latest}. Run `xt agents install` in each repository if hooks \
-                     changed; running MCP servers pick up the new binary on restart.",
-                    target.display()
+                    "Running MCP servers keep working on the previous binary until restarted; CLI commands, hooks, and \
+                     existing wires use {to_ver} immediately."
                 );
             } else {
-                println!("Crosstalk {current} is already up to date (latest: {latest}).");
+                println!("CLI commands, hooks, and existing wires use {to_ver} immediately; no work was modified.");
             }
         }
         Cmd::Doctor => doctor::run(&Repo::discover(&cwd)?)?,
@@ -2779,12 +2819,21 @@ fn run() -> Result<i32> {
             println!("New wires start from it. The gate lane keeps the output its own checks built.");
         }
         Cmd::Agents { cmd } => match cmd {
-            AgentsCmd::Install { shared, mcp, antigravity, instructions } => {
+            AgentsCmd::Install { shared, mcp, antigravity, instructions, refresh } => {
                 let repo = Repo::open(&cwd)?;
-                for file in setup::install_agents(&repo, shared, mcp, antigravity, instructions)? {
+                let files = if refresh {
+                    setup::refresh_installed(&repo)?
+                } else {
+                    setup::install_agents(&repo, shared, mcp, antigravity, instructions)?
+                };
+                for file in &files {
                     println!("wrote {file}");
                 }
-                println!("Agents are connected. Start Claude Code with `claude -w` to work in a wire.");
+                if refresh {
+                    println!("Refreshed existing agent integrations across the repository and existing wires.");
+                } else {
+                    println!("Agents are connected. Start Claude Code with `claude -w` to work in a wire.");
+                }
             }
             AgentsCmd::Print => println!("{}", hook::settings_snippet()?),
             AgentsCmd::Instructions => print!("{}", hook::agents_md_for(Repo::open(&cwd).ok().as_ref())),

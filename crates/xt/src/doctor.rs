@@ -36,7 +36,16 @@ fn describe(label: &str, path: &Path) {
 }
 
 pub fn run(repo: &Repo) -> Result<()> {
+    let update_notice = crate::update::available();
     println!("Repository   {}", repo.main.display());
+    println!(
+        "Version      xt {}{}",
+        env!("CARGO_PKG_VERSION"),
+        match &update_notice {
+            Some(u) => format!("  [{} available; run `xt update`]", u.latest),
+            None => String::new(),
+        }
+    );
     println!("Set up       {}", if repo.initialised { "yes" } else { "no (run `xt init`)" });
     println!("Tools        {} | claude {}", tool_version("git"), tool_version("claude"));
     if repo.initialised {
@@ -390,8 +399,22 @@ pub fn run(repo: &Repo) -> Result<()> {
             named.join("; ")
         ));
     }
+    if let Some(u) = &update_notice {
+        let link = if u.url.is_empty() { String::new() } else { format!(" ({})", u.url) };
+        notes.push(format!(
+            "Crosstalk {} is available (running {}){link}. Run `xt update` to upgrade in place without losing work or leaving wires on an older version.",
+            u.latest, u.current
+        ));
+    }
     if crate::setup::instructions_are_stale(repo) {
         notes.push("The Crosstalk section of AGENTS.md was written by an earlier xt; `xt agents install` brings it up to date.".into());
+    }
+    let stale_hooks = crate::setup::stale_wire_hooks(repo);
+    if !stale_hooks.is_empty() {
+        notes.push(format!(
+            "Wire(s) {} have out-of-date `.claude/settings.local.json` hooks; `xt agents install --refresh` updates every existing wire in place without touching work.",
+            crate::checks::name_some(&stale_hooks, 5)
+        ));
     }
     if !notes.is_empty() {
         println!("Notes");

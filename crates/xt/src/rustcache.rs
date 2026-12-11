@@ -1553,15 +1553,15 @@ pub fn install(repo: &crate::repo::Repo, on: bool) -> Result<Vec<String>> {
     Ok(said)
 }
 
-/// Write the settings if the cache is on and they are missing or name a
-/// program that is gone: the cache is on by default, with nobody to run
-/// `xt init --rust-cache on`.
+/// Write the settings if the cache is on and they are missing, name a program
+/// that is gone, or point to an older `xt` executable at another path.
 pub fn ensure(repo: &crate::repo::Repo) {
     if !repo.rust_cache_on() {
         return;
     }
+    let current = std::env::current_exe().ok();
     let stale = installed(repo).iter().any(|(file, named)| match named {
-        Some(exe) => !exe.is_file(),
+        Some(exe) => !exe.is_file() || current.as_ref().is_some_and(|cur| !crate::repo::same_path(exe, cur)),
         None => !file.exists(),
     });
     if stale {

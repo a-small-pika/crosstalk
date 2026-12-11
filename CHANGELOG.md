@@ -3,6 +3,15 @@
 Crosstalk is a preview. Versions before 1.0 may change commands and the layout of
 `.git\crosstalk` between minor versions; the notes below say when one does.
 
+## 0.16.0
+
+Automatic GitHub release detection, in-place upgrades that keep every existing wire current without touching work, version-tag pinning/rollback, and a one-line PowerShell installer.
+
+- **Automatic GitHub release/tag update detection:** `xt status` and `xt doctor` now check a per-user cache (`update-check.json`, refreshed silently in the background at most once every 6 hours, zero added latency, offline-safe, opt-out via `XT_NO_UPDATE_CHECK=1`) against GitHub releases (picking the highest non-draft semver release, including pre-1.0 prereleases) and display a one-line update notice when a newer version is available.
+- **In-place upgrades across the repository and every existing wire (`xt update`):** after replacing `xt.exe` safely via rename-and-replace, `xt update` automatically runs the newly installed binary's `xt agents install --refresh` when invoked inside a Crosstalk repository (`--no-sync` to skip). It also supports `--tag <vX.Y.Z>` to install, pin, or roll back to any specific GitHub release tag, and reports clearly when a running MCP server still holds the previous binary until restart.
+- **Existing wires no longer stick to old hooks or old `xt` paths:** `xt agents install` (and `--refresh`) now updates `.claude/settings.local.json` in place across every existing wire (merging Crosstalk's hook entries while preserving user-defined hooks and never touching Git-tracked or uncommitted files) alongside `AGENTS.md`, `.mcp.json`, the Antigravity plugin, and the Rust compile-cache `RUSTC_WRAPPER` config (`rustcache::ensure`). `xt doctor` detects and reports any existing wire whose hooks are out of date.
+- **In-place PowerShell installer (`install.ps1`):** downloads the latest (or `-Tag`) GitHub release, verifies SHA-256, installs or upgrades `xt.exe` in `%USERPROFILE%\.local\bin` via rename-and-replace without interrupting active wires or MCP servers, adds it to the user `PATH`, and refreshes existing wires when run inside a Crosstalk repository.
+
 ## 0.15.0
 
 Upfront editable paths on wire creation, gate-lane seed visibility and failure diagnostics, quieter soft disk warnings in `xt status`, and seamless identity propagation for non-hook subagents.

@@ -158,6 +158,9 @@ pub struct Report {
     /// The seed list and what it last found, when there is one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seed: Option<String>,
+    /// A newer Crosstalk release detected from GitHub releases/tags (cached).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update_available: Option<crate::update::UpdateNotice>,
 }
 
 /// Gather status for every wire. With `quick`, skips untracked-file walks,
@@ -358,6 +361,7 @@ pub fn gather(repo: &Repo, cwd: &Path, quick: bool) -> Result<Report> {
         largest_measured_unix,
         largest,
         seed: (!repo.cfg.seed.is_empty()).then(|| crate::seed::describe_state(repo, seed_state.as_ref())),
+        update_available: crate::update::available(),
     })
 }
 
@@ -572,6 +576,13 @@ pub fn render(report: &Report, all: bool) -> String {
                 }
             }
         }
+    }
+    if let Some(u) = &report.update_available {
+        let link = if u.url.is_empty() { String::new() } else { format!("; {}", u.url) };
+        out.push_str(&format!(
+            "Update: Crosstalk {} is available (running {}{link}). Run `xt update` to upgrade in place.\n",
+            u.latest, u.current
+        ));
     }
     if report.open_tasks == Some(0) {
         out.push_str(

@@ -58,7 +58,13 @@ Built:
   `du` (owned bytes per wire from ReFS reference counts, `fsclone::footprint`; on a
   volume of its own, where all the used space goes, with shared blocks counted once
   by `fsclone::Shared` and other folders found by `beside`),
-  `doctor`, `gc`, `update` (`--check`, `--from`, SHA-256 verified Windows rename-and-replace).
+  `doctor` (shows installed version, cached GitHub update notice, and detects wires with
+  stale `.claude/settings.local.json` hooks), `gc`, `update` (`--check`, `--tag <vX.Y.Z>`,
+  `--from <file>`, `--no-sync`, highest-semver non-draft GitHub release detection,
+  6-hour cached background update notice in `status`/`doctor`, SHA-256 verified Windows
+  rename-and-replace, and automatic in-place `agents install --refresh` across the repo
+  and every existing wire without touching work; `install.ps1` for fresh or in-place
+  PowerShell installs).
 - **Merging:** `xt plug` (the queue, checks with a time limit, checks limited to
   paths with `--check-when`, a record of what each plug ran in `checks.rs`, trunk at
   `refs/crosstalk/trunk` standing for one recorded branch, which follows it, as

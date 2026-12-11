@@ -14,10 +14,16 @@ version and a quickstart.
 
 ## Step by step
 
-### 1. Install `xt`
+### 1. Install or upgrade `xt`
 
-Download `xt.exe` from the latest release and put it in a folder on your `PATH`, such
-as `%USERPROFILE%\.local\bin`. Or build it from a clone with a recent stable Rust:
+Install (or upgrade in place) from the latest GitHub release with PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/a-small-pika/crosstalk/main/install.ps1 | iex
+```
+
+Or download `xt.exe` from the latest release into a folder on your `PATH` (such as
+`%USERPROFILE%\.local\bin`), or build it from a clone with a recent stable Rust:
 
 ```powershell
 cargo build --release
@@ -27,10 +33,23 @@ cargo build --release
 Copy-Item target\release\xt.exe $HOME\.local\bin\xt.exe
 ```
 
-`xt --version` checks it is found. To upgrade, run `xt update` (or `xt update --from
-target\release\xt.exe` from a local build — it verifies the binary and replaces `xt.exe`
-safely without disrupting running MCP servers), then run `xt agents install` again in
-each repository (see step 4). `xt update --check` checks GitHub without installing.
+`xt --version` checks it is found. `xt status` and `xt doctor` automatically check
+GitHub releases in the background (cached for 6 hours, non-blocking, opt-out with
+`XT_NO_UPDATE_CHECK=1`) and let you know when a newer release is available.
+
+To upgrade in place without losing work or leaving existing wires on an older version:
+
+```powershell
+xt update
+```
+
+`xt update` downloads the newest GitHub release (or a specific release tag with
+`--tag vX.Y.Z`, or a local build with `--from target\release\xt.exe`), verifies its
+SHA-256 checksum, replaces `xt.exe` via rename-and-replace so running MCP servers are
+never interrupted, and automatically refreshes hooks, MCP configs, `AGENTS.md`, the Rust
+cache wrapper, and every existing wire's `.claude/settings.local.json` in place
+(`--no-sync` skips the repository refresh). `xt update --check` checks GitHub without
+installing.
 
 ### 2. Create the shared volume (Windows, once per machine)
 
@@ -96,13 +115,17 @@ them without writing anything. Options:
 You do not have to commit `AGENTS.md`, `.mcp.json` or the Antigravity plugin for wires
 to have them. When the main folder holds one and Git does not track it, every new wire
 gets a copy,
-and `xt agents install` brings the copies in existing wires up to date. So that a copy
+and `xt agents install` (and `xt agents install --refresh`) brings the copies and
+`.claude/settings.local.json` hooks in every existing wire up to date in place without
+touching tracked or uncommitted work. So that a copy
 never shows up as uncommitted work, the file's name is added to the repository's
 `.git/info/exclude`, which also hides it from `git status` in the main folder. To
 commit one later, use `git add -f`; a tracked file is left to Git.
 
-After upgrading `xt`, run `xt agents install` again and restart running agent sessions,
-so that hooks, instructions and MCP tools all match the new version.
+`xt update` replaces `xt.exe` in place and runs `xt agents install --refresh`
+automatically when invoked inside a Crosstalk repository, so existing wires pick up new
+hooks and instructions immediately; restart any long-running MCP servers so they pick up
+the new binary too.
 
 ### 5. Work
 
@@ -1429,7 +1452,7 @@ and letter works with the existing settings; bases are rebuilt when next needed.
 | Command | What it does |
 |---|---|
 | `xt init [options]` | Sets up a repository, or changes its settings. `--check`, `--check-when`, `--add-check`, `--add-check-when`, `--remove-check <n or command>`, `--check-order fastest\|given`, `--own`, `--add-own`, `--remove-own`, `--keep`, `--keep-limit-gb`, `--seed`, `--cache-dir <folder or none>`, `--feedback on\|off`; `--show` prints the setup as one command |
-| `xt agents install` / `print` / `instructions` / `guide` | Connects agents, shows the hook settings, prints the `AGENTS.md` section, or prints the details for agents. `--mcp`, `--antigravity`, `--instructions`, `--shared` |
+| `xt agents install` / `print` / `instructions` / `guide` | Connects agents, shows the hook settings, prints the `AGENTS.md` section, or prints the details for agents. `--mcp`, `--antigravity`, `--instructions`, `--shared`, `--refresh` (refreshes existing integrations and every existing wire in place) |
 | `xt wire new <name>` | Creates a wire. `--description "<8 to 32 words>"`, `--from <wire, branch or commit>`, `--carry <path>`, `--own <path>`, `--verify`, `--full`, `--no-build-output` |
 | `xt wire describe "<words>"` | Says what a wire is for. `--wire <name>` |
 | `xt wire seed` | Brings the seed list's files into a wire that lacks some; files it has stay. `--wire <name>`, `--all` (all wires, idle slots, and gate lane) |
@@ -1463,6 +1486,7 @@ and letter works with the existing settings; bases are rebuilt when next needed.
 | `xt doctor` | Explains the storage mode, the checks, the saved build output, and anything limiting them |
 | `xt gc` | Removes leftovers, trims idle wires and the build slots, removes old kept files and kept compiles no wire can use. `--landed` also removes finished wires |
 | `xt unlock <folder>` | Lifts the write protection of the bases under a folder so it can be deleted by hand. `--force` |
+| `xt update` | Checks GitHub releases/tags (`--check`) or upgrades `xt` and existing wires in place (`--tag <vX.Y.Z>`, `--from <file>`, `--no-sync`) |
 | `xt volume create` / `status` / `grow` / `compact` / `remove` | Makes, inspects, enlarges, compacts or deletes the shared volume |
 | `xt mcp` | Runs the MCP server. `--repo <folder>` |
 
