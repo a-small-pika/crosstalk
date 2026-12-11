@@ -147,6 +147,10 @@ pub struct Report {
     /// When `xt du` last measured the wires.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub measured_unix: Option<u64>,
+    /// When `xt du` last measured whatever appears in `largest` (wires or
+    /// Crosstalk's own folders).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub largest_measured_unix: Option<u64>,
     /// When the volume is short: what holds most of it, as last measured,
     /// largest first.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -315,6 +319,12 @@ pub fn gather(repo: &Repo, cwd: &Path, quick: bool) -> Result<Report> {
     let last_plug = landings.last().cloned();
     let last_trunk_check = crate::trunkcheck::records(repo).pop();
     let measured_unix = sizes.wires.iter().map(|(_, _, when)| *when).min();
+    let largest_measured_unix = sizes
+        .wires
+        .iter()
+        .map(|(_, _, when)| *when)
+        .chain(sizes.folders.iter().map(|(_, _, when)| *when))
+        .min();
     let largest = match volume.as_ref().is_some_and(|v| v.short()) {
         false => Vec::new(),
         true => {
@@ -345,6 +355,7 @@ pub fn gather(repo: &Repo, cwd: &Path, quick: bool) -> Result<Report> {
         volume,
         open_tasks,
         measured_unix,
+        largest_measured_unix,
         largest,
         seed: (!repo.cfg.seed.is_empty()).then(|| crate::seed::describe_state(repo, seed_state.as_ref())),
     })
@@ -529,21 +540,36 @@ pub fn render(report: &Report, all: bool) -> String {
         (None, false) => {}
     }
     if let Some(space) = &report.volume {
-        for line in crate::volume::advice(space) {
+        for line in crate::volume::status_advice(space) {
             out.push_str(&format!("Disk: {line}\n"));
         }
-        if space.short() {
+        let now = now_unix();
+        let fresh_du = report.largest_measured_unix.is_some_and(|t| now.saturating_sub(t) < 86_400);
+        if space.needs_room() || (space.short() && fresh_du && !report.largest.is_empty()) {
             match report.largest.is_empty() {
                 true => out.push_str("Disk: `xt du` measures what each wire and Crosstalk folder holds; status then names the largest.\n"),
-                false => out.push_str(&format!(
-                    "Disk: largest, as last measured: {}.\n",
-                    report
-                        .largest
-                        .iter()
-                        .map(|(what, b)| format!("{what} {}", crate::repo::human(*b)))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )),
+                false => {
+                    let when = match report.largest_measured_unix {
+                        Some(t) => {
+                            let age = now.saturating_sub(t);
+                            let ago = crate::checks::ago(age);
+                            match age >= 86_400 {
+                                true => format!(" (measured {ago} ago; `xt du` refreshes)"),
+                                false => format!(" (measured {ago} ago)"),
+                            }
+                        }
+                        None => String::new(),
+                    };
+                    out.push_str(&format!(
+                        "Disk: largest{when}: {}.\n",
+                        report
+                            .largest
+                            .iter()
+                            .map(|(what, b)| format!("{what} {}", crate::repo::human(*b)))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
             }
         }
     }

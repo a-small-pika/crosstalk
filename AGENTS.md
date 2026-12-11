@@ -36,7 +36,9 @@ Built:
   also surface unseeded `node_modules` and ignored paths in a `--from` source wire),
   `wire new|describe|list|drop|trim|migrate|checks|seed` (each wire has an 8-to-32-word
   description, accepted up to 48 with a note; `--from <wire> --carry <path>` block-clones
-  ignored files or folders from the source wire; `wire seed --all` seeds all existing
+  ignored files or folders from the source wire; `--own <path>` makes read-only linked or
+  hard-linked paths editable upfront, and both CLI and MCP `wire_new` list remaining
+  read-only linked and hard-linked folders; `wire seed --all` seeds all existing
   wires, idle slots and gate lane; new fills in Git LFS pointer files where it can, as does each new base,
   and names any left; drop takes several names, `--group` for a wire and its lanes,
   names each process using a wire, found
@@ -110,13 +112,13 @@ Built:
   `xt search` and `xt index` (SQLite index of words, declared names, paths and
   compressed text across trunk, every wire and the notes). Every wire, note entry,
   task change and plug is signed with the wire, model, session id and transcript
-  path (`ident.rs`, `xt whoami`, `--model`/`--session`/`--transcript`, `XT_*`,
+  path (`ident.rs`, `xt whoami`, `--env`, `--model`/`--session`/`--transcript`, `XT_*`,
   Claude Code's `CLAUDE_CODE_SESSION_ID`; what `xt whoami` is told is kept for the
-  program running the commands, found by `procs::agent`, and a different model or
-  transcript told inside a wire without `--session` is scoped to that wire so subagents
-  do not overwrite the parent session; hooks prefer `agent_transcript_path` and
-  `XT_AGENT_ID`/`CLAUDE_AGENT_ID` resolves subagent transcripts; the MCP server keeps
-  what a connection said once).
+  program running the commands, found by `procs::agent`, wire creation seeds the wire's
+  identity for fresh shells inside it, and a wire-scoped identity takes precedence over
+  the parent process's saved identity in that wire while inheriting missing fields;
+  hooks prefer `agent_transcript_path` and `XT_AGENT_ID`/`CLAUDE_AGENT_ID` resolves
+  subagent transcripts; the MCP server keeps what a connection said once).
 - **Agents:** `xt agents install|print|instructions|guide`, Claude Code hooks (`xt hook`;
   for Bash and PowerShell, one refuses what breaks other wires (`git stash`, deleting a
   wire by hand, owner commands, stopping another live session's process, undescribed

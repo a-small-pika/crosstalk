@@ -3,6 +3,15 @@
 Crosstalk is a preview. Versions before 1.0 may change commands and the layout of
 `.git\crosstalk` between minor versions; the notes below say when one does.
 
+## 0.15.0
+
+Upfront editable paths on wire creation, gate-lane seed visibility and failure diagnostics, quieter soft disk warnings in `xt status`, and seamless identity propagation for non-hook subagents.
+
+- **Claim read-only paths upfront on wire creation (`xt wire new --own <path>`):** repeatable `--own <path>` (and `own` on MCP `wire_new`) makes relative files or folders editable during wire creation (deeply for folders, or shallowly for a new file in an existing parent folder), eliminating permission-error retry turns for agents without pre-write hooks. MCP `wire_new` now also lists remaining read-only hard-linked top-level folders alongside directory links, matching the CLI.
+- **Gate-lane seed visibility and missing-input diagnostics:** `xt plug --dry-run` now notes when the existing gate lane does not yet hold seeded paths (reassuring that `xt plug` clones the seed list into it before running checks) and warns when the wire holds Git-ignored input paths not on the seed list. When a check fails in the gate lane and the wire holds Git-ignored paths the gate lane lacks, `xt plug` appends a note naming them with `xt init --add-seed` guidance.
+- **Quieter `xt status` disk warnings and snapshot age:** when free space is below the soft warning threshold (`min_free_gb`) but above the auto-trim threshold (`act`) with healthy host disk space, `xt status` now prints one concise line instead of a 6-line warning block and omits stale (>24 h) `xt du` breakdowns; urgent warnings still show full advice and include the measurement age (e.g. `measured 3d ago; xt du refreshes`). `xt doctor` and `xt du` continue to show full disk details and growth commands.
+- **Better subagent identity propagation without hooks:** creating a wire with a known identity now seeds that wire's saved identity (`by-wire`) so fresh shells inside it inherit model, session, and transcript automatically. Fixed a precedence bug where a parent process's `by-agent` identity shadowed a subagent's wire-scoped `xt whoami` in non-hook shells; wire-scoped identity now takes precedence inside its wire while inheriting any missing fields from the parent process or session. Added `xt whoami --env` to print `XT_MODEL`, `XT_SESSION`, and `XT_TRANSCRIPT` assignments for spawning subshells or workers.
+
 ## 0.14.0
 
 Faster diagnostics on large repositories, bulk-seeding, carrying build outputs across stacked wires, opt-in main-folder edit protection, MCP build queue inspection, and safe in-place self-updates.

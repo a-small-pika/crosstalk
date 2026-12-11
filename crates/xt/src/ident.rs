@@ -194,31 +194,40 @@ impl Author {
                 found_transcript = t;
             }
         }
-        let (wire_kept, kept) = match session.as_deref() {
+        let (wire_kept, agent_kept, kept) = match session.as_deref() {
             Some(s) => {
                 // A wire-scoped identity set by a subagent sharing this session
                 // applies in its own wire without overwriting the session's.
                 let wire_kept = saved_in_wire(repo, wire).filter(|w| w.session == s);
-                (wire_kept, saved(repo, s))
+                (wire_kept, None, saved(repo, s))
             }
-            // No session given at all: what the agent process that ran this
-            // said last, else whoever last said who they are in this wire.
+            // No session given at all (non-hook agents): wire-scoped identity
+            // takes precedence inside its wire so a subagent's own model or
+            // transcript is not shadowed by the parent process's saved identity,
+            // while still inheriting any missing fields from the parent process
+            // or session.
             None => {
-                let k = saved_by_agent(repo)
-                    .filter(|k| !k.model.starts_with(NOT_GIVEN) || k.session != NOT_GIVEN)
-                    .or_else(|| saved_in_wire(repo, wire))
-                    .inspect(|k| session = clean(Some(k.session.clone())));
-                (None, k)
+                let wire_kept = saved_in_wire(repo, wire);
+                let agent_kept = saved_by_agent(repo)
+                    .filter(|k| !k.model.starts_with(NOT_GIVEN) || k.session != NOT_GIVEN);
+                session = wire_kept
+                    .as_ref()
+                    .and_then(|k| clean(Some(k.session.clone())))
+                    .or_else(|| agent_kept.as_ref().and_then(|k| clean(Some(k.session.clone()))));
+                let session_kept = session.as_deref().and_then(|s| saved(repo, s));
+                (wire_kept, agent_kept, session_kept)
             }
         };
         let model = clean(given.model.clone())
             .or_else(|| var("XT_MODEL"))
             .or_else(|| wire_kept.as_ref().and_then(|k| clean(Some(k.model.clone()))))
+            .or_else(|| agent_kept.as_ref().and_then(|k| clean(Some(k.model.clone()))))
             .or_else(|| kept.as_ref().and_then(|k| clean(Some(k.model.clone()))))
             .or_else(|| clean(given.fallback_model.clone()).map(|f| format!("{NOT_GIVEN} ({f})")));
         let mut transcript = clean(given.transcript.clone())
             .or_else(|| wire_kept.as_ref().and_then(|k| clean(Some(k.transcript.clone()))))
             .or_else(|| var("XT_TRANSCRIPT"))
+            .or_else(|| agent_kept.as_ref().and_then(|k| clean(Some(k.transcript.clone()))))
             .or_else(|| kept.as_ref().and_then(|k| clean(Some(k.transcript.clone()))))
             .or(found_transcript);
         if given.transcript.is_none() {
@@ -239,6 +248,47 @@ impl Author {
     /// Crosstalk itself, as when `xt check` writes a note.
     pub fn tool(name: &str) -> Author {
         Author { wire: name.to_string(), model: "none: written by xt".into(), session: "none".into(), transcript: String::new() }
+    }
+
+    /// Whether at least one real field (model, session, or transcript) is set.
+    pub fn has_identity(&self) -> bool {
+        !self.model.starts_with(NOT_GIVEN) || self.session != NOT_GIVEN || !self.transcript.is_empty()
+    }
+
+    /// Record this author as the default identity for `wire` so fresh shells
+    /// started inside it inherit model, session, and transcript automatically.
+    pub fn seed_wire(&self, repo: &Repo, wire: &str) {
+        if wire == "main" || wire.is_empty() || !self.has_identity() {
+            return;
+        }
+        let mut me = self.clone();
+        me.wire = wire.to_string();
+        if me.model.starts_with(NOT_GIVEN) {
+            me.model = NOT_GIVEN.to_string();
+        }
+        let file = wire_file(repo, wire);
+        if let Some(dir) = file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(body) = serde_json::to_vec_pretty(&me) {
+            let _ = crate::repo::atomic_write(&file, &body);
+        }
+    }
+
+    /// `KEY=VALUE` environment assignments for the known fields, for passing
+    /// identity into spawned subshells or worker processes (`xt whoami --env`).
+    pub fn env_lines(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if !self.model.starts_with(NOT_GIVEN) && !self.model.is_empty() {
+            out.push(format!("XT_MODEL={}", self.model));
+        }
+        if self.session != NOT_GIVEN && !self.session.is_empty() {
+            out.push(format!("XT_SESSION={}", self.session));
+        }
+        if !self.transcript.is_empty() {
+            out.push(format!("XT_TRANSCRIPT={}", self.transcript));
+        }
+        out
     }
 
     /// The parts nobody gave.

@@ -91,7 +91,8 @@ fn base_tools() -> Value {
                 "from": { "type": "string", "description": "What to start from instead of trunk: another wire's name (to stack on its unlanded work), a branch or a commit" },
                 "full": { "type": "boolean", "description": "Make every folder a real, writable copy instead of linking any to the shared base. Slower" },
                 "no_build_output": { "type": "boolean", "description": "Leave out the saved build output, for work that builds nothing, such as documentation: quicker, and takes no room" },
-                "carry": { "type": "array", "items": { "type": "string" }, "description": "With `from` naming an existing wire: block-clone these ignored files or folders (such as a built binary or bundle) from that wire into the new one" }
+                "carry": { "type": "array", "items": { "type": "string" }, "description": "With `from` naming an existing wire: block-clone these ignored files or folders (such as a built binary or bundle) from that wire into the new one" },
+                "own": { "type": "array", "items": { "type": "string" }, "description": "Relative files or folders inside the new wire to make editable upfront (deep for folders) instead of leaving read-only linked to the base" }
             })) }
         },
         {
@@ -423,6 +424,9 @@ fn call(name: &str, args: &Value, cwd: &Path) -> Result<String> {
                 (None, false) => anyhow::bail!("`carry` requires `from` naming an existing wire"),
                 _ => Vec::new(),
             };
+            let own_list = strings(&args["own"]);
+            let owned = wire::own_paths(&made.record.path, &own_list)?;
+            let owned_names: Vec<String> = owned.iter().map(|(p, _)| p.clone()).collect();
             let s = made.record.stats.clone().unwrap_or_default();
             let mut text = format!(
                 "Wire {} is ready at {}\nbranch {}, {} files in {} ms",
@@ -432,11 +436,34 @@ fn call(name: &str, args: &Value, cwd: &Path) -> Result<String> {
                 s.files,
                 made.record.create_ms.unwrap_or(0)
             );
-            if !made.record.linked.is_empty() {
+            for (rel, done) in &owned {
+                match (done.folders.len(), done.files) {
+                    (0, 0) => text.push_str(&format!("\nOwned `{rel}` (already editable).")),
+                    (d, f) => text.push_str(&format!("\nOwned `{rel}` (editable: {d} linked folder(s) split, {f} file(s) privatised).")),
+                }
+            }
+            let still_linked: Vec<String> = made
+                .record
+                .linked
+                .iter()
+                .filter(|d| crate::links::is_link(&made.record.path.join(d)))
+                .cloned()
+                .collect();
+            let hard = wire::hard_linked_dirs(&repo, &made.record.path, &still_linked, full, &owned_names);
+            if !still_linked.is_empty() {
                 text.push_str(&format!(
-                    "\nRead-only linked folders: {}. Call `own` before a shell command writes there.",
-                    made.record.linked.join(", ")
+                    "\nRead-only linked folders: {}.",
+                    still_linked.join(", ")
                 ));
+            }
+            if !hard.is_empty() {
+                text.push_str(&format!(
+                    "\nRead-only hard-linked folders: {}.",
+                    hard.join(", ")
+                ));
+            }
+            if !still_linked.is_empty() || !hard.is_empty() {
+                text.push_str(" Call `own` (or pass `own` on `wire_new`) before editing or running tools that write there.");
             }
             if let Some(c) = made.cargo {
                 text.push_str(&format!(

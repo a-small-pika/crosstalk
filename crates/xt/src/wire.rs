@@ -566,6 +566,9 @@ pub fn create(repo: &Repo, name: &str, from: Option<&str>, verify: bool, full: b
         seeded: None,
     };
     crate::seed::mark(&mut record, &seeded);
+    if let Some(author) = &record.author {
+        author.seed_wire(repo, name);
+    }
     repo.save_record(&record)?;
     let _ = crate::web::write(repo);
     Ok(Created { record, base_built: made.base_built, cargo: made.cargo, seeded, lfs_pointers })
@@ -1259,6 +1262,70 @@ pub fn own(root: &Path, rel: &Path, deep: bool) -> Result<Owned> {
     Ok(out)
 }
 
+/// Make each relative path in `paths` editable inside `root` (deeply when the
+/// path exists, or shallowly for a not-yet-created file inside an existing
+/// parent folder). Used by `xt wire new --own <path>` and MCP `wire_new`.
+pub fn own_paths(root: &Path, paths: &[String]) -> Result<Vec<(String, Owned)>> {
+    let mut out = Vec::new();
+    for raw in paths {
+        let rel = slashes(raw);
+        let rel_path = Path::new(&rel);
+        if rel.is_empty()
+            || rel_path.is_absolute()
+            || rel_path.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir | std::path::Component::Prefix(_) | std::path::Component::RootDir
+                )
+            })
+        {
+            bail!("--own path `{raw}` must be a relative path inside the wire");
+        }
+        let target = root.join(&rel);
+        let exists = fs::metadata(&target).is_ok();
+        let deep = if exists {
+            true
+        } else {
+            let parent_ok = rel_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .is_some_and(|p| fs::metadata(root.join(p)).is_ok());
+            if !parent_ok {
+                bail!("--own `{rel}` does not exist in the wire");
+            }
+            false
+        };
+        let done = own(root, rel_path, deep).with_context(|| format!("making `{rel}` editable"))?;
+        out.push((rel, done));
+    }
+    Ok(out)
+}
+
+/// Top-level folders in `root` whose files are hard-linked (read-only in place)
+/// to the shared base, excluding linked folders, `real` folders, and any
+/// top-level folder already made editable via `--own`.
+pub fn hard_linked_dirs(repo: &Repo, root: &Path, linked: &[String], full: bool, owned_paths: &[String]) -> Vec<String> {
+    if !repo.cfg.hard || full {
+        return Vec::new();
+    }
+    let mut dirs: Vec<String> = fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()) && !links::is_link(&e.path()))
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| {
+            !n.starts_with('.')
+                && n != "target"
+                && !linked.contains(n)
+                && !repo.cfg.real.iter().any(|r| r.trim_matches('/') == n)
+                && !owned_paths.iter().any(|p| p == n)
+        })
+        .collect();
+    dirs.sort();
+    dirs
+}
+
 /// The paths in the worktree at `root` that `pattern` names: a `*` or `?` in
 /// a part stands for every folder there whose name fits. A folder that is
 /// still a link is listed through the link.
@@ -1610,6 +1677,9 @@ pub fn migrate(repo: &Repo, name: &str, keep: &[String], dry_run: bool) -> Resul
         seeded: rec.seeded.clone(),
     };
     crate::seed::mark(&mut record, &seeded);
+    if let Some(author) = &record.author {
+        author.seed_wire(repo, name);
+    }
     repo.save_record(&record)?;
     out.old_left = remove_worktree(repo, &w.path).err().map(|e| format!("{e:#}"));
     Ok(out)

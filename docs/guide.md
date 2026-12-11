@@ -263,7 +263,12 @@ conversation's transcript is, so that a reader can go back to the conversation.
 - A subagent sharing its parent's session id does not overwrite the parent's model or
   transcript: when `xt whoami` is run inside a wire with a different model or
   transcript than the session already keeps (without passing `--session`), it keeps the
-  override for that wire alone. Claude Code hooks prefer `agent_transcript_path` when
+  override for that wire alone, and subsequent commands in that wire prefer its
+  wire-scoped identity over the parent process's saved identity while still inheriting
+  any missing fields. Creating a wire with a known identity also seeds that wire for
+  fresh shells started inside it, and `xt whoami --env` prints `XT_MODEL=...`,
+  `XT_SESSION=...`, and `XT_TRANSCRIPT=...` lines for spawning subshells or workers.
+  Claude Code hooks prefer `agent_transcript_path` when
   present, and `XT_AGENT_ID` / `CLAUDE_AGENT_ID` resolves a subagent transcript under
   `<session>/subagents/` beside the parent transcript when present.
 - MCP tools that write take `model`, `session` and `transcript`; the client's own
@@ -297,7 +302,9 @@ copied, because sharing them costs more than it saves.
 ### Making files editable: `xt own`
 
 `xt own <path>` turns a protected path into a private, writable one. `--deep` does a
-whole folder. `xt own --for <ref>` prepares everything a merge, cherry-pick, rebase or
+whole folder. When you already know which read-only path a new wire will edit, pass
+`--own <path>` (repeatable) on `xt wire new` (or `own` on MCP `wire_new`) to make it
+editable upfront. `xt own --for <ref>` prepares everything a merge, cherry-pick, rebase or
 checkout of `<ref>` would write. A refused edit, "Permission denied" or "Access is
 denied" inside a wire means `xt own` is needed. In Claude Code, the hook does this
 before a `git cherry-pick`, `merge`, `rebase`, `revert`, `checkout`, `switch`, `reset`
@@ -421,11 +428,14 @@ them as the wire's own. `xt wire checks` lists them, and `--remove <command>` or
 
 `xt plug --dry-run` says what a plug would do, and changes nothing: whether the wire
 merges or which files conflict, which checks would run and which would be left out,
-and the changed files that no check limited to paths covers. For those files it also
-names checks that earlier plugs added for themselves when they changed files in the
-same folders (the first two folders of each path), newest first. It exits with 2 on a
-conflict and with 1 when the wire has changes that are not committed, as the plug
-itself would refuse them. `--check` works with it, to see the list with that check in.
+the changed files that no check limited to paths covers, any seeded paths the existing
+gate lane does not have yet (which `xt plug` clones automatically before checks run),
+and any Git-ignored input paths present in the wire that are not on the seed list. For
+uncovered files it also names checks that earlier plugs added for themselves when they
+changed files in the same folders (the first two folders of each path), newest first. It
+exits with 2 on a conflict and with 1 when the wire has changes that are not committed,
+as the plug itself would refuse them. `--check` works with it, to see the list with that
+check in.
 
 ```powershell
 xt plug --dry-run
@@ -1245,8 +1255,8 @@ say which folder it starts servers in.
 
 | Tool | Same as | Arguments |
 |---|---|---|
-| `status` | `xt status` plus the session's rules | `all` |
-| `wire_new` | `xt wire new` | `name`, `description`, `from`, `full` |
+| `status` | `xt status` plus the session's rules | `all`, `quick` |
+| `wire_new` | `xt wire new` | `name`, `description`, `from`, `full`, `no_build_output`, `carry`, `own` |
 | `wire_describe` | `xt wire describe` | `description`, `wire` |
 | `wire_ready` | `xt wire ready` | `note`, `clear`, `wire` |
 | `wire_seed` | `xt wire seed` | `wire` |
@@ -1420,7 +1430,7 @@ and letter works with the existing settings; bases are rebuilt when next needed.
 |---|---|
 | `xt init [options]` | Sets up a repository, or changes its settings. `--check`, `--check-when`, `--add-check`, `--add-check-when`, `--remove-check <n or command>`, `--check-order fastest\|given`, `--own`, `--add-own`, `--remove-own`, `--keep`, `--keep-limit-gb`, `--seed`, `--cache-dir <folder or none>`, `--feedback on\|off`; `--show` prints the setup as one command |
 | `xt agents install` / `print` / `instructions` / `guide` | Connects agents, shows the hook settings, prints the `AGENTS.md` section, or prints the details for agents. `--mcp`, `--antigravity`, `--instructions`, `--shared` |
-| `xt wire new <name>` | Creates a wire. `--description "<8 to 32 words>"`, `--from <wire, branch or commit>`, `--verify`, `--full`, `--no-build-output` |
+| `xt wire new <name>` | Creates a wire. `--description "<8 to 32 words>"`, `--from <wire, branch or commit>`, `--carry <path>`, `--own <path>`, `--verify`, `--full`, `--no-build-output` |
 | `xt wire describe "<words>"` | Says what a wire is for. `--wire <name>` |
 | `xt wire seed` | Brings the seed list's files into a wire that lacks some; files it has stay. `--wire <name>`, `--all` (all wires, idle slots, and gate lane) |
 | `xt wire list` | Lists every worktree of the repository, with what each wire is for |
@@ -1434,7 +1444,7 @@ and letter works with the existing settings; bases are rebuilt when next needed.
 | `xt evidence add <file>...` / `list` | Keeps files, or a note (`--note "<text>"`), with a landing as evidence, or lists them. In a wire they wait with it and go with its landing. `--landing <last, commit or wire>`, `--all` |
 | `xt check` | Runs the trunk checks against trunk. `--if-due` |
 | `xt cache` | What the shared Rust compile cache holds, and how often it saved a compile. `--trim` removes what no wire can use (and the least recently used when the volume is short); `--clear` |
-| `xt whoami` | Shows, or with `--model`, `--session`, `--transcript` keeps, who is recorded as writing |
+| `xt whoami` | Shows, or with `--model`, `--session`, `--transcript` keeps, who is recorded as writing. `--env` prints `XT_*` lines |
 | `xt sync` | Merges the latest trunk into the wire. `--from <wire, branch or commit>` merges that instead |
 | `xt own <path>...` | Makes protected paths editable. `--deep`, `--for <ref>` |
 | `xt build -- <command>` | Runs a command in a build slot, in the order asked; with warm builds on, `cargo` from a wire runs in the slot's warm folder, and `--take <path>[=<where>]` copies a built file into the wire. Ends with a line saying how the command ended and naming the files copied back into the wire. `--queue` shows the line with time estimates; `--exclusive` takes every slot and reports other processes' load; `--max-hold <time>` stops a command that runs too long; `--here`, `--warm`, `--warm-up`; `--trim` and `--trim-all` trim the slots' warm folders; `--repo <folder>` from outside the repository |

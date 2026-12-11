@@ -321,7 +321,12 @@ enum Cmd {
     /// Say who is writing: the model, the conversation's session id and its
     /// transcript, recorded with every note, task change and wire. Given
     /// once with the session id, they are kept for the session.
-    Whoami,
+    Whoami {
+        /// Print `XT_MODEL=...`, `XT_SESSION=...`, `XT_TRANSCRIPT=...` lines
+        /// for passing identity into spawned subshells or worker processes.
+        #[arg(long)]
+        env: bool,
+    },
     /// Run the trunk checks against trunk now: slower checks, such as a
     /// release build, that plugs do not run.
     Check {
@@ -569,6 +574,11 @@ enum WireCmd {
         /// the new wire (repeatable).
         #[arg(long, requires = "from", value_name = "PATH")]
         carry: Vec<String>,
+        /// Make this relative file or folder editable upfront instead of
+        /// leaving it read-only linked to the base (repeatable; deep for
+        /// folders).
+        #[arg(long, value_name = "PATH")]
+        own: Vec<String>,
     },
     /// List every worktree of the repository.
     List,
@@ -1727,7 +1737,7 @@ fn run() -> Result<i32> {
         Cmd::Wire { cmd } => {
             let repo = Repo::open(&cwd)?;
             match cmd {
-                WireCmd::New { name, description, from, verify, full, no_build_output, carry } => {
+                WireCmd::New { name, description, from, verify, full, no_build_output, carry, own } => {
                     // Landed wires that were waiting for their session to end.
                     for gone in landed::sweep(&repo) {
                         eprintln!("crosstalk: removed landed wire {gone}, which nothing uses any more");
@@ -1739,6 +1749,8 @@ fn run() -> Result<i32> {
                         (Some(src), false) => wire::carry_from(&repo, src, &made.record.path, &carry)?,
                         _ => Vec::new(),
                     };
+                    let owned = wire::own_paths(&made.record.path, &own)?;
+                    let owned_names: Vec<String> = owned.iter().map(|(p, _)| p.clone()).collect();
                     if description.is_none() {
                         eprintln!(
                             "crosstalk: wire {name} has no description. Say what it is for in 8 to 32 words: \
@@ -1758,35 +1770,34 @@ fn run() -> Result<i32> {
                         made.record.create_ms.unwrap_or(0),
                         if made.base_built { " (including a new base)" } else { "" }
                     );
-                    if !made.record.linked.is_empty() {
-                        println!("  linked to the base: {}", made.record.linked.join(", "));
+                    for (rel, done) in &owned {
+                        match (done.folders.len(), done.files) {
+                            (0, 0) => println!("  owned `{rel}` (already editable)"),
+                            (d, f) => println!("  owned `{rel}` (editable: {d} linked folder(s) split, {f} file(s) privatised)"),
+                        }
+                    }
+                    let still_linked: Vec<String> = made
+                        .record
+                        .linked
+                        .iter()
+                        .filter(|d| links::is_link(&made.record.path.join(d)))
+                        .cloned()
+                        .collect();
+                    if !still_linked.is_empty() {
+                        println!("  linked to the base: {}", still_linked.join(", "));
                     }
                     // Files hard-linked to the base are read-only in place
                     // too: an editor that writes into a file is refused.
-                    let hard: Vec<String> = match repo.cfg.hard && !full {
-                        false => Vec::new(),
-                        true => std::fs::read_dir(&made.record.path)
-                            .into_iter()
-                            .flatten()
-                            .flatten()
-                            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()) && !links::is_link(&e.path()))
-                            .map(|e| e.file_name().to_string_lossy().into_owned())
-                            .filter(|n| {
-                                !n.starts_with('.')
-                                    && n != "target"
-                                    && !made.record.linked.contains(n)
-                                    && !repo.cfg.real.iter().any(|r| r.trim_matches('/') == n)
-                            })
-                            .collect(),
-                    };
+                    let hard = wire::hard_linked_dirs(&repo, &made.record.path, &still_linked, full, &owned_names);
                     if !hard.is_empty() {
                         println!("  files hard-linked to the base: those in {}", hard.join(", "));
                     }
-                    if !made.record.linked.is_empty() || !hard.is_empty() {
+                    if !still_linked.is_empty() || !hard.is_empty() {
                         println!(
-                            "  These are read-only until made the wire's own: `xt own <path>` (`--deep` for a folder) \
-                             before editing. Claude Code's edits do it themselves; a tool that writes in place, a \
-                             recursive copy without dereferencing links, or a test that rejects links needs `xt own --deep <folder>`."
+                            "  These are read-only until made the wire's own: `xt own <path>` (`--deep` for a folder), \
+                             or pass `--own <path>` on `xt wire new`. Claude Code's edits do it themselves; a tool that \
+                             writes in place, a recursive copy without dereferencing links, or a test that rejects links \
+                             needs `xt own --deep <folder>`."
                         );
                     }
                     if let Some(line) = seed::describe(&made.seeded) {
@@ -2146,14 +2157,24 @@ fn run() -> Result<i32> {
                 }
             }
         }
-        Cmd::Whoami => {
+        Cmd::Whoami { env } => {
             let repo = Repo::discover(&cwd)?;
             let place = here(&repo, &cwd).map(|(_, n)| n).unwrap_or_else(|_| "main".into());
             let me = ident::Author::here(Some(&repo), &place);
             let told = cli.model.is_some() || cli.session.is_some() || cli.transcript.is_some();
             if told && repo.initialised {
                 let kept = me.save_with(&repo, cli.session.is_some())?;
-                println!("Kept for {}.", kept.join(", for "));
+                if env {
+                    eprintln!("crosstalk: kept for {}.", kept.join(", for "));
+                } else {
+                    println!("Kept for {}.", kept.join(", for "));
+                }
+            }
+            if env {
+                for line in me.env_lines() {
+                    println!("{line}");
+                }
+                return Ok(0);
             }
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&me)?);

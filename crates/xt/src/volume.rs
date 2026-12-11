@@ -407,6 +407,27 @@ pub fn advice(s: &Space) -> Vec<String> {
     out
 }
 
+/// Concise disk advice for `xt status`: a single line when the volume is
+/// merely below the soft warning threshold (above `act` and host disk fine),
+/// and the full urgent advice once auto-trimming or host-disk limits apply.
+pub fn status_advice(s: &Space) -> Vec<String> {
+    if !s.short() {
+        return Vec::new();
+    }
+    if s.needs_room() {
+        return advice(s);
+    }
+    use crate::repo::human;
+    vec![format!(
+        "{} has {} free of {} (warns below {}; auto-trims below {}). Run `xt du` or `xt doctor` for breakdown and growth options.",
+        s.root.display(),
+        human(s.free),
+        human(s.total),
+        human(s.minimum),
+        human(s.act),
+    )]
+}
+
 /// Refuse while anything uses the volume: it is detached for a moment.
 fn must_be_idle(root: &Path) -> Result<()> {
     let mut busy = Vec::new();
@@ -571,5 +592,30 @@ mod tests {
         let full = script.find("Optimize-VHD -Path 'C:\\Crosstalk\\volume.vhdx' -Mode Full").unwrap();
         assert!(retrim < detach && detach < full, "{script}");
         assert!(!script.contains("-Mode Quick"));
+    }
+
+    #[test]
+    fn status_advice_is_one_line_for_soft_warning_and_full_when_urgent() {
+        let base = Space {
+            root: PathBuf::from(r"X:\"),
+            free: 20 * GB,
+            total: 150 * GB,
+            minimum: 22 * GB,
+            low: true,
+            act: 11 * GB,
+            file: None,
+            file_bytes: None,
+            host_free: None,
+            host_low: false,
+        };
+        let soft = status_advice(&base);
+        assert_eq!(soft.len(), 1, "{soft:?}");
+        assert!(soft[0].contains("auto-trims below"), "{soft:?}");
+
+        let urgent = status_advice(&Space { free: 9 * GB, ..base.clone() });
+        assert!(urgent.len() >= 3, "{urgent:?}");
+
+        let healthy = status_advice(&Space { free: 50 * GB, low: false, ..base });
+        assert!(healthy.is_empty(), "{healthy:?}");
     }
 }

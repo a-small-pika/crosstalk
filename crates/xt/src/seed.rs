@@ -413,6 +413,19 @@ pub fn describe(s: &Seeded) -> Option<String> {
     Some(line)
 }
 
+/// Whether `rel` (a repository-relative path) is covered by the repository's
+/// seed list.
+pub fn covers(repo: &Repo, rel: &str) -> bool {
+    let clean = rel.trim_end_matches('/');
+    repo.cfg.seed.iter().any(|p| {
+        let pat = p.trim_end_matches('/');
+        crate::checks::matches(p, clean)
+            || crate::wire::could_hold(p, clean)
+            || clean == pat
+            || clean.starts_with(&format!("{pat}/"))
+    })
+}
+
 /// The seed list's paths a wire does not have, by what was last found.
 pub fn missing(state: &State, wire: &Path) -> Vec<String> {
     state

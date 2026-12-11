@@ -4182,3 +4182,163 @@ fn status_quick_build_queue_mcp_and_local_update_work() {
     assert!(updated.status.success() && out.contains("Updated "), "{out}");
     assert!(Command::new(&copy_a).arg("--version").output().unwrap().status.success());
 }
+
+#[test]
+fn wire_new_own_makes_linked_and_hardlinked_paths_editable_and_mcp_lists_hardlinked_dirs() {
+    use serde_json::json;
+    let lab = Lab::new("wire-new-own");
+    fs::create_dir_all(lab.repo.join("docs")).unwrap();
+    fs::write(lab.repo.join("docs").join("guide.txt"), "v1\n").unwrap();
+    fs::create_dir_all(lab.repo.join("runtime").join("js")).unwrap();
+    fs::write(lab.repo.join("runtime").join("js").join("app.js"), "console.log(1);\n").unwrap();
+    lab.commit_all(&lab.repo, "add docs and runtime");
+
+    lab.ok(&lab.repo, &["init", "--link", "docs", "--hardlink", "--real", "src"]);
+
+    // CLI `--own` makes both a linked folder (`docs`) and a hard-linked subfolder (`runtime/js`) writable upfront.
+    let created = lab.ok(
+        &lab.repo,
+        &[
+            "wire", "new", "edit-upfront",
+            "--description", "Verify upfront ownership makes linked and hardlinked folders writable immediately",
+            "--own", "docs",
+            "--own", "runtime/js",
+        ],
+    );
+    assert!(created.contains("owned `docs`"), "{created}");
+    assert!(created.contains("owned `runtime/js`"), "{created}");
+    assert!(!created.contains("linked to the base: docs"), "{created}");
+
+    let wire_path = lab.repo.join(".claude").join("worktrees").join("edit-upfront");
+    fs::write(wire_path.join("docs").join("guide.txt"), "v2\n").unwrap();
+    fs::write(wire_path.join("runtime").join("js").join("app.js"), "console.log(2);\n").unwrap();
+
+    // Path traversal or missing top-level path in `--own` is refused.
+    let bad = lab.xt(
+        &lab.repo,
+        &[
+            "wire", "new", "bad-own",
+            "--description", "Verify traversal in wire new own flag is rejected cleanly",
+            "--own", "../escape",
+        ],
+    );
+    assert!(!bad.status.success() && text(&bad).contains("relative path inside the wire"), "{}", text(&bad));
+
+    // MCP `wire_new` lists hard-linked folders alongside linked folders and supports `own`.
+    let reply = mcp_session(
+        &lab.repo,
+        &[
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "wire_new",
+                    "arguments": {
+                        "name": "via-mcp-own",
+                        "description": "Verify MCP wire_new lists hardlinked folders and supports upfront own",
+                        "own": ["docs"]
+                    }
+                }
+            }),
+        ],
+    );
+    let msg = reply[1]["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(msg.contains("Owned `docs`"), "{msg}");
+    assert!(msg.contains("Read-only hard-linked folders:") && msg.contains("runtime"), "{msg}");
+    fs::write(lab.repo.join(".claude").join("worktrees").join("via-mcp-own").join("docs").join("guide.txt"), "v3\n").unwrap();
+}
+
+#[test]
+fn plug_dry_run_and_failed_check_report_gate_lane_seed_and_unseeded_wire_paths() {
+    let lab = Lab::new("plug-gate-seed");
+    fs::write(lab.repo.join(".gitignore"), "deps/\nlocal_out/\n").unwrap();
+    lab.commit_all(&lab.repo, "ignore deps and local_out");
+    fs::create_dir_all(lab.repo.join("deps")).unwrap();
+    fs::write(lab.repo.join("deps").join("lib.txt"), "seeded-lib\n").unwrap();
+
+    lab.ok(&lab.repo, &["init", "--add-seed", "deps"]);
+
+    let wire = lab.wire("check-seed");
+    assert!(wire.join("deps").join("lib.txt").is_file(), "wire should receive seeded deps");
+    // Add an unseeded ignored input in the wire.
+    fs::create_dir_all(wire.join("local_out")).unwrap();
+    fs::write(wire.join("local_out").join("bundle.js"), "export default 1;\n").unwrap();
+    fs::write(wire.join("src").join("lib.txt"), "changed\n").unwrap();
+    lab.commit_all(&wire, "change lib");
+
+    // `plug --dry-run --check` warns about the unseeded ignored input in the wire.
+    let dry = lab.ok(&wire, &["plug", "--dry-run", "--check", "exit 0"]);
+    assert!(dry.contains("local_out") && dry.contains("not on the seed list"), "{dry}");
+
+    // A failing `--check` that looks for `local_out` gets the missing-ignored-input note.
+    let fail_cmd = if cfg!(windows) {
+        "if exist local_out\\bundle.js (exit 0) else (exit 1)"
+    } else {
+        "test -f local_out/bundle.js"
+    };
+    let failed = lab.xt(&wire, &["plug", "--check", fail_cmd]);
+    let fail_out = text(&failed);
+    assert!(!failed.status.success(), "{fail_out}");
+    assert!(fail_out.contains("local_out") && fail_out.contains("xt init --add-seed"), "{fail_out}");
+
+    // Meanwhile, a check needing the seeded `deps/lib.txt` passes in the gate lane and lands cleanly!
+    let pass_cmd = if cfg!(windows) {
+        "if exist deps\\lib.txt (exit 0) else (exit 1)"
+    } else {
+        "test -f deps/lib.txt"
+    };
+    let landed = lab.ok(&wire, &["plug", "--check", pass_cmd]);
+    assert!(landed.contains("Landed on trunk"), "{landed}");
+}
+
+#[test]
+fn wire_creation_seeds_identity_and_whoami_env_and_wire_scope_precedence_work() {
+    let lab = Lab::new("subagent-identity-env");
+    lab.ok(&lab.repo, &["init"]);
+
+    // Set parent identity in main without passing XT_SESSION to later commands (simulating non-hook IDE).
+    let set_parent = xt_with(
+        &lab.repo,
+        &["whoami", "--model", "parent-model", "--session", "sess-parent", "--transcript", "T-parent.jsonl"],
+        &[],
+    );
+    assert!(set_parent.status.success(), "{}", text(&set_parent));
+
+    // `xt whoami --env` outputs clean XT_* lines for spawning subshells/workers.
+    let env_out = xt_with(&lab.repo, &["whoami", "--env"], &[]);
+    let env_txt = text(&env_out);
+    assert!(env_out.status.success(), "{env_txt}");
+    assert!(env_txt.contains("XT_MODEL=parent-model"), "{env_txt}");
+    assert!(env_txt.contains("XT_SESSION=sess-parent"), "{env_txt}");
+    assert!(env_txt.contains("XT_TRANSCRIPT=T-parent.jsonl"), "{env_txt}");
+
+    // Creating a wire with explicit identity seeds that wire's by-wire identity.
+    let mk = xt_with(
+        &lab.repo,
+        &[
+            "wire", "new", "worker-a",
+            "--description", "Verify wire creation seeds wire-scoped identity for fresh non-hook shells",
+            "--model", "worker-model",
+            "--session", "sess-worker",
+            "--transcript", "T-worker.jsonl",
+        ],
+        &[],
+    );
+    assert!(mk.status.success(), "{}", text(&mk));
+    let worker_a = lab.repo.join(".claude").join("worktrees").join("worker-a");
+
+    // A fresh shell in `worker-a` with NO env vars reads `worker-a`'s seeded identity,
+    // NOT the parent process's `by-agent` identity!
+    let who_a = xt_with(&worker_a, &["whoami"], &[]);
+    let who_a_txt = text(&who_a);
+    assert!(who_a_txt.contains("model worker-model"), "{who_a_txt}");
+    assert!(who_a_txt.contains("session sess-worker"), "{who_a_txt}");
+    assert!(who_a_txt.contains("transcript T-worker.jsonl"), "{who_a_txt}");
+
+    // Meanwhile, main still keeps the parent identity untouched!
+    let who_main = xt_with(&lab.repo, &["whoami"], &[]);
+    let who_main_txt = text(&who_main);
+    assert!(who_main_txt.contains("model parent-model") && who_main_txt.contains("session sess-parent"), "{who_main_txt}");
+}

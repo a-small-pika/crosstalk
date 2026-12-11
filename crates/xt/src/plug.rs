@@ -344,6 +344,15 @@ pub struct Preview {
     /// ignores them, so they do not land, and the wire is kept after landing.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub seed_changes: Vec<String>,
+    /// Seeded paths the existing gate lane does not have yet (cloned into it
+    /// automatically before checks run).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub lane_seed_missing: Vec<String>,
+    /// Git-ignored input paths present in this wire that are not on the seed
+    /// list and absent from the gate lane: checks running in the gate lane
+    /// will not see them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unseeded_in_wire: Vec<String>,
     /// Other wires merged onto trunk first (`--with`), as if they had
     /// landed before this one.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -451,6 +460,8 @@ pub fn preview(repo: &Repo, root: &Path, name: &str, extra: &[String], with: &[S
         uncovered: Vec::new(),
         suggested: Vec::new(),
         seed_changes: repo.record(name).map(|r| crate::seed::changed(repo, &r)).unwrap_or_default(),
+        lane_seed_missing: Vec::new(),
+        unseeded_in_wire: Vec::new(),
         together: None,
         overlaps: Vec::new(),
         merged: None,
@@ -524,6 +535,28 @@ pub fn preview(repo: &Repo, root: &Path, name: &str, extra: &[String], with: &[S
     // is, every changed file, since nothing says what tests what.
     let basis = if limited { &preview.uncovered } else { &preview.changed };
     preview.suggested = suggestions(repo, basis, &all);
+    if !preview.would_run.is_empty() {
+        let lane = cargo::lane_path(repo);
+        let lane_exists = lane.is_dir();
+        if lane_exists && !repo.cfg.seed.is_empty() {
+            preview.lane_seed_missing = match crate::seed::state(repo) {
+                Some(state) => crate::seed::missing(&state, &lane),
+                None => repo
+                    .cfg
+                    .seed
+                    .iter()
+                    .map(|p| p.trim_end_matches('/').to_string())
+                    .filter(|p| !p.contains(['*', '?', '[']) && fs::symlink_metadata(repo.main.join(p)).is_ok())
+                    .filter(|p| fs::symlink_metadata(lane.join(p)).is_err())
+                    .collect(),
+            };
+        }
+        preview.unseeded_in_wire = crate::seed::ignored_inputs_in(root)
+            .into_iter()
+            .filter(|rel| !crate::seed::covers(repo, rel))
+            .filter(|rel| !lane_exists || fs::symlink_metadata(lane.join(rel)).is_err())
+            .collect();
+    }
     Ok(preview)
 }
 
@@ -692,6 +725,19 @@ pub fn describe_preview(p: &Preview) -> String {
                 s.near.join(", ")
             ));
         }
+    }
+    if !p.lane_seed_missing.is_empty() {
+        out.push_str(&format!(
+            "  Gate lane does not yet have seeded path(s): {} (`xt plug` clones the seed list into it before running checks).\n",
+            checks::name_some(&p.lane_seed_missing, 4)
+        ));
+    }
+    if !p.unseeded_in_wire.is_empty() {
+        out.push_str(&format!(
+            "  Wire has Git-ignored path(s) not on the seed list: {}. The gate lane gets tracked files and the seed list only \
+             (ask the owner for `xt init --add-seed` if checks need them).\n",
+            checks::name_some(&p.unseeded_in_wire, 4)
+        ));
     }
     out
 }
@@ -1207,7 +1253,30 @@ fn in_lane(job: &Job, lane: &Path, commit: Option<&str>, made: Option<&wire::Mat
                 (true, false) => format!("\nIt failed all {runs} runs on the same merged result.{history}"),
                 _ => history,
             };
-            return Ok(Outcome::Failed { check: check.run.clone(), tail: tail_of(&log, 25) + &note + &flaky, log, volume_full });
+            let missing_note = match volume_full {
+                true => String::new(),
+                false => {
+                    let missing: Vec<String> = crate::seed::ignored_inputs_in(job.root)
+                        .into_iter()
+                        .filter(|rel| fs::symlink_metadata(lane.join(rel)).is_err())
+                        .collect();
+                    match missing.is_empty() {
+                        true => String::new(),
+                        false => format!(
+                            "\nNote: this wire has Git-ignored path(s) the gate lane lacks ({}). The gate lane gets tracked \
+                             files and the repository's seed list only; if this check needs them, ask the owner to run \
+                             `xt init --add-seed \"<path>\"`.",
+                            checks::name_some(&missing, 4)
+                        ),
+                    }
+                }
+            };
+            return Ok(Outcome::Failed {
+                check: check.run.clone(),
+                tail: tail_of(&log, 25) + &note + &flaky + &missing_note,
+                log,
+                volume_full,
+            });
         }
     }
     // What this plug's builds left that no build will read again goes before

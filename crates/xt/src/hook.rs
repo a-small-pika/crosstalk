@@ -1475,7 +1475,8 @@ that shares disk space with the others. Finished work reaches trunk only through
 - To build on another wire's work before it has landed, start from it:
   `xt wire new <name> --from <other-wire>`. Pass `--carry <path>` (repeatable) to
   block-clone ignored build output or dependencies from `<other-wire>` into the new
-  wire. A branch or commit works too.
+  wire. Pass `--own <path>` (repeatable) to make read-only linked or hard-linked
+  paths editable upfront. A branch or commit works too.
 - `xt status` says where you are, how every wire stands and which are in use (`--quick`
   skips untracked-file and handle-table scans in large repositories).
 - Start every shell, watcher and long-running command from your own wire's folder,
@@ -1533,7 +1534,9 @@ that shares disk space with the others. Finished work reaches trunk only through
   transcript: pass `--model <id>` and `--transcript <path>` (its own file under the
   session's `subagents/` folder, when known) on its commands, or run `xt whoami` inside
   its own wire, which keeps a different model or transcript for that wire alone without
-  changing what is saved for the parent session.
+  changing what is saved for the parent session. Creating a wire with an identity seeds
+  that wire's saved identity for fresh shells inside it, and `xt whoami --env` prints
+  `XT_MODEL`, `XT_SESSION`, and `XT_TRANSCRIPT` lines for spawning subshells or workers.
 
 ### Land the work
 
