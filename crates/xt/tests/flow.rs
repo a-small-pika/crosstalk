@@ -4581,6 +4581,10 @@ fn safety_wire_creation_validates_before_reserving_and_claims_require_handoff() 
 #[test]
 fn safety_refresh_preserves_divergent_and_unmanaged_files() {
     let lab = Lab::new("safe-refresh");
+    // No global Claude settings exclusions, as on a clean Windows runner.
+    let excludes = lab.root.join("empty-excludes");
+    fs::write(&excludes, "").unwrap();
+    lab.git(&lab.repo, &["config", "core.excludesFile", excludes.to_str().unwrap()]);
     lab.ok(&lab.repo, &["init"]);
     fs::create_dir_all(lab.repo.join(".claude")).unwrap();
     let local = lab.repo.join(".claude/settings.local.json");
@@ -4589,6 +4593,7 @@ fn safety_refresh_preserves_divergent_and_unmanaged_files() {
     lab.ok(&lab.repo, &["agents","install","--refresh"]);
     assert_eq!(fs::read_to_string(&local).unwrap(), settings);
     let a = lab.wire("alpha");
+    assert!(!a.join(".claude/settings.local.json").exists());
     fs::write(a.join("AGENTS.md"), "wire draft").unwrap();
     lab.ok(&lab.repo, &["agents","install","--instructions","--mcp"]);
     assert_eq!(fs::read_to_string(a.join("AGENTS.md")).unwrap(), "wire draft");
@@ -4628,4 +4633,32 @@ fn safety_tasks_follow_the_checked_work_only() {
     assert!(lab.ok(&a, &["task","show","t1"]).contains("status doing"));
     lab.ok(&a, &["plug","--keep-wire"]);
     assert!(lab.ok(&a, &["task","show","t1"]).contains("status done"));
+}
+
+#[test]
+fn refresh_migrates_exact_legacy_instructions_past_an_interrupted_removal() {
+    let lab = Lab::new("legacy-refresh");
+    lab.ok(&lab.repo, &["init"]);
+    let old = "## Working in this repository (Crosstalk)\n\nOld instructions.\n";
+    fs::write(lab.repo.join("AGENTS.md"), old).unwrap();
+    let a = lab.wire("alpha");
+    let b = lab.wire("beta");
+    for w in [&a, &b] {
+        let git_dir = PathBuf::from(lab.git(w, &["rev-parse", "--absolute-git-dir"]));
+        fs::remove_file(git_dir.join("xt-agent-files.json")).unwrap();
+    }
+    append(&b.join("AGENTS.md"), "additional wire rules\n").unwrap();
+    let state = lab.repo.join(".git/crosstalk/wires");
+    let mut gone: serde_json::Value = serde_json::from_slice(&fs::read(state.join("alpha.json")).unwrap()).unwrap();
+    let leftover = lab.root.join("abandoned");
+    fs::create_dir(&leftover).unwrap();
+    gone["name"] = "abandoned".into();
+    gone["path"] = serde_json::json!(leftover);
+    gone["removing"] = lab.git(&a, &["rev-parse", "HEAD"]).into();
+    fs::write(state.join("abandoned.json"), gone.to_string()).unwrap();
+    lab.ok(&lab.repo, &["agents", "install", "--refresh"]);
+    assert_eq!(fs::read(a.join("AGENTS.md")).unwrap(), fs::read(lab.repo.join("AGENTS.md")).unwrap());
+    assert!(fs::read_to_string(a.join("AGENTS.md")).unwrap().contains("--takeover"));
+    assert!(fs::read_to_string(b.join("AGENTS.md")).unwrap().contains("additional wire rules"));
+    assert_eq!(fs::read_dir(leftover).unwrap().count(), 0);
 }

@@ -119,8 +119,11 @@ and `xt agents install` (and `xt agents install --refresh`) brings the copies an
 `.claude/settings.local.json` hooks in every existing wire up to date in place without
 touching tracked or uncommitted work. Each wire keeps hashes of installed copies
 in its private Git directory. Refresh preserves and reports a differing file if the
-wire edited it or its previous contents are unknown. An existing Claude settings
-file alone does not enable Crosstalk hooks on refresh. So that a copy
+wire edited it or its previous contents are unknown. For older wires without hashes,
+an exact match with the previous managed instructions also permits the upgrade.
+Refresh skips wires being removed. An existing Claude settings file alone does
+not enable Crosstalk hooks on refresh. New wires copy local settings only when
+Git ignores that path in the wire. So that a copy
 never shows up as uncommitted work, the file's name is added to the repository's
 `.git/info/exclude`, which also hides it from `git status` in the main folder. To
 commit one later, use `git add -f`; a tracked file is left to Git.

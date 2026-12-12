@@ -3,7 +3,9 @@
 Crosstalk is a preview. Versions before 1.0 may change commands and the layout of
 `.git\crosstalk` between minor versions; the notes below say when one does.
 
-## 0.17.0
+## 0.17.1
+
+- New wires skip local Claude settings that Git would report as untracked. Refresh skips wires being removed and upgrades older instruction copies only when they match the previous managed file exactly.
 
 - Wire removal stops when Git cannot verify work or count outstanding commits. Plugs and removal include untracked work even when Git hides it by default.
 - The first plug checks direct changes since setup. Without a baseline it runs all configured checks.
@@ -12,6 +14,10 @@ Crosstalk is a preview. Versions before 1.0 may change commands and the layout o
 - `xt task claim` and `xt task update` require `--takeover` to replace another wire's open assignment. MCP uses `takeover: true`. Plugs leave later task changes and tasks on an advancing wire alone.
 - MCP results include `structuredContent.state`. Plug previews require explicit `dry_run: true` for `with` or `run_checks: true`. Failed previews now set `isError`. Landings record the caller's identity and unknown wire names no longer fall back to main.
 - Wire creation validates carry inputs and relative paths before reserving a name. Errors during subsequent setup identify the existing wire for recovery.
+
+## 0.17.0
+
+This tag failed Windows release tests before publication. Its changes shipped in 0.17.1.
 
 ## 0.16.1
 

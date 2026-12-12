@@ -1065,7 +1065,7 @@ fn tracked_among(at: &Path, names: &[&str]) -> Result<Vec<String>> {
 
 /// Store hashes in the worktree's private Git directory. A refresh can
 /// replace an installed copy only while the wire has left it alone.
-pub fn carry_agent_files(repo: &Repo, wire: &Path, refresh: bool) -> Result<Vec<String>> {
+pub fn carry_agent_files(repo: &Repo, wire: &Path, refresh: bool, previous_instructions: Option<&[u8]>) -> Result<Vec<String>> {
     use sha2::{Digest, Sha256};
     let present: Vec<&str> = AGENT_FILES.into_iter().filter(|rel| repo.main.join(rel).is_file()).collect();
     if present.is_empty() {
@@ -1093,7 +1093,11 @@ pub fn carry_agent_files(repo: &Repo, wire: &Path, refresh: bool) -> Result<Vec<
                 installed.insert(rel.to_string(), hash(&bytes));
                 continue;
             }
-            if installed.get(rel) != Some(&hash(&current)) {
+            // Wires made before hashes were recorded can still be recognized
+            // by an exact match with the managed file just replaced in main.
+            let legacy_copy = rel == "AGENTS.md" && !installed.contains_key(rel)
+                && previous_instructions == Some(current.as_slice());
+            if !legacy_copy && installed.get(rel) != Some(&hash(&current)) {
                 eprintln!("crosstalk: preserved {} because it differs from the last installed copy or is unmanaged", to.display());
                 continue;
             }
@@ -1190,13 +1194,16 @@ pub fn status(root: &Path, extra: &[&str]) -> Result<String> {
 
 /// Copy the gitignored files that `.worktreeinclude` lists, as Claude Code does.
 fn copy_worktreeinclude(repo: &Repo, wire: &Path) -> Result<()> {
-    carry_agent_files(repo, wire, false)?;
+    carry_agent_files(repo, wire, false, None)?;
     // Claude Code keeps local settings per worktree on Windows, so the hooks
     // installed in the main folder have to travel with the wire.
-    let local = Path::new(".claude").join("settings.local.json");
-    if repo.main.join(&local).is_file() && !wire.join(&local).exists() {
+    // Unmanaged, unignored settings would dirty a newly verified worktree.
+    let local = ".claude/settings.local.json";
+    if repo.main.join(local).is_file() && !wire.join(local).exists()
+        && git_ok(wire, ["check-ignore", "-q", "--", local])
+    {
         fs::create_dir_all(wire.join(".claude"))?;
-        fs::copy(repo.main.join(&local), wire.join(&local))?;
+        fs::copy(repo.main.join(local), wire.join(local))?;
     }
     let list = repo.main.join(".worktreeinclude");
     if !list.is_file() {

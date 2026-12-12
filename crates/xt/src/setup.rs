@@ -319,7 +319,8 @@ fn install_integrations(
     //    section is there, every install brings it up to date.
     let agents_path = repo.main.join("AGENTS.md");
     let existing = fs::read_to_string(&agents_path).unwrap_or_default();
-    if instructions || section_range(&existing).is_some() {
+    let previous = section_range(&existing).map(|_| existing.as_bytes());
+    if instructions || previous.is_some() {
         let text = with_section(&existing, &hook::agents_md_for(Some(repo)));
         if text != existing {
             crate::repo::atomic_write(&agents_path, text)?;
@@ -331,8 +332,8 @@ fn install_integrations(
     //    Code hooks in place, so no existing wire stays stuck on an old version
     //    of xt or misses newly added hooks. Tracked files are never touched.
     for rec in repo.records() {
-        if rec.path.is_dir() {
-            for rel in crate::wire::carry_agent_files(repo, &rec.path, true)? {
+        if rec.removing.is_none() && rec.path.is_dir() {
+            for rel in crate::wire::carry_agent_files(repo, &rec.path, true, previous)? {
                 written.push(rec.path.join(rel).display().to_string());
             }
             if local {
@@ -395,7 +396,7 @@ pub fn stale_wire_hooks(repo: &Repo) -> Vec<String> {
     let exe = exe.to_string_lossy().replace('\\', "/");
     let mut stale = Vec::new();
     for rec in repo.records() {
-        if !rec.path.is_dir() {
+        if rec.removing.is_some() || !rec.path.is_dir() {
             continue;
         }
         let wire_settings = rec.path.join(".claude").join("settings.local.json");
