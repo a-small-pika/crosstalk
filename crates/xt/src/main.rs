@@ -731,9 +731,17 @@ enum TaskCmd {
         /// Who is working on it. An empty value clears it.
         #[arg(long)]
         owner: Option<String>,
+        /// Allow replacing another wire's active assignment.
+        #[arg(long)]
+        takeover: bool,
     },
     /// Take a task: you become its owner and it is marked as being worked on.
-    Claim { id: String },
+    Claim {
+        id: String,
+        /// Explicitly take an active task from another wire.
+        #[arg(long)]
+        takeover: bool,
+    },
     /// Mark a task finished.
     Done {
         id: String,
@@ -1315,7 +1323,7 @@ fn run() -> Result<i32> {
                 repo.save_config()?;
                 own = Vec::new();
             }
-            init(&cwd, wires_root, xt_dir, link, link_all, link_auto, hardlink, real, checks, own, keep, build_slots, trunk_branch, default_cache)?;
+            init(&cwd, wires_root, xt_dir, link, link_all, link_auto, hardlink, real, checks, own, keep, build_slots, trunk_branch, default_cache, first)?;
             if warm_builds.as_deref() == Some("off") {
                 let repo = Repo::discover(&cwd)?;
                 let removed = warm::remove_all(&repo);
@@ -1480,7 +1488,7 @@ fn run() -> Result<i32> {
                 true => author_here(&repo),
                 false => ident::Author::here(Some(&repo), &me),
             };
-            let none = tasks::Change { status: None, progress: None, note: None, owner: None };
+            let none = tasks::Change { status: None, progress: None, note: None, owner: None, takeover: false };
             match cmd {
                 TaskCmd::Add { title, note } => {
                     let t = tasks::add(&repo, &title, note.as_deref(), &author)?;
@@ -1509,17 +1517,18 @@ fn run() -> Result<i32> {
                         print!("{}", tasks::render_one(&t));
                     }
                 }
-                TaskCmd::Update { id, status, progress, note, owner } => {
+                TaskCmd::Update { id, status, progress, note, owner, takeover } => {
                     let change = tasks::Change {
                         status: status.as_deref(),
                         progress,
                         note: note.as_deref(),
                         owner: owner.as_deref(),
+                        takeover,
                     };
                     print!("{}", tasks::render_one(&tasks::update(&repo, &id, &change, &author)?));
                 }
-                TaskCmd::Claim { id } => {
-                    let change = tasks::Change { status: Some("doing"), owner: Some(&me), ..none };
+                TaskCmd::Claim { id, takeover } => {
+                    let change = tasks::Change { status: Some("doing"), takeover, ..none };
                     print!("{}", tasks::render_one(&tasks::update(&repo, &id, &change, &author)?));
                 }
                 TaskCmd::Done { id, note } => {
@@ -1778,6 +1787,7 @@ fn run() -> Result<i32> {
             let repo = Repo::open(&cwd)?;
             match cmd {
                 WireCmd::New { name, description, from, verify, full, no_build_output, carry, own } => {
+                    let inputs = wire::Inputs::validate(&repo, from.as_deref(), &carry, &own)?;
                     // Landed wires that were waiting for their session to end.
                     for gone in landed::sweep(&repo) {
                         eprintln!("crosstalk: removed landed wire {gone}, which nothing uses any more");
@@ -1785,11 +1795,7 @@ fn run() -> Result<i32> {
                     let purpose =
                         wire::Purpose { description: description.clone(), author: Some(author_here(&repo)), no_build_output };
                     let made = wire::create(&repo, &name, from.as_deref(), verify, full, purpose)?;
-                    let carried = match (from.as_deref(), carry.is_empty()) {
-                        (Some(src), false) => wire::carry_from(&repo, src, &made.record.path, &carry)?,
-                        _ => Vec::new(),
-                    };
-                    let owned = wire::own_paths(&made.record.path, &own)?;
+                    let (carried, owned) = inputs.apply(&made.record)?;
                     let owned_names: Vec<String> = owned.iter().map(|(p, _)| p.clone()).collect();
                     if description.is_none() {
                         eprintln!(
@@ -2256,7 +2262,7 @@ fn run() -> Result<i32> {
                 if run_checks {
                     // Checks must not keep running if this process is killed.
                     let tie = procs::Tie::new();
-                    plug::try_checks(&repo, &mut preview, &name, &checks)?;
+                    plug::try_checks(&repo, &mut preview, &name)?;
                     tie.finished();
                 }
                 if cli.json {
@@ -2264,20 +2270,13 @@ fn run() -> Result<i32> {
                 } else {
                     print!("{}", plug::describe_preview(&preview));
                 }
-                // As the plug itself would end: 2 for a conflict, 1 for
-                // changes that are not committed.
-                let conflict = !preview.conflicts.is_empty()
-                    || preview.together.as_ref().is_some_and(|t| t.conflict.is_some());
-                let failed = preview.ran.iter().any(|t| !t.passed);
-                return Ok(match (conflict, preview.uncommitted.is_empty(), failed) {
-                    (true, _, _) => 2,
-                    (false, false, _) => 1,
-                    (false, true, true) => 3,
-                    (false, true, false) => 0,
-                });
+                return Ok(preview.verdict().1);
             }
             let evidence = evidence.into_iter().map(|p| if p.is_absolute() { p } else { cwd.join(p) }).collect();
-            let options = plug::PlugOptions { keep_wire, checks, retries, evidence, evidence_notes: evidence_note };
+            let options = plug::PlugOptions {
+                author: ident::Author::here(Some(&repo), &name),
+                keep_wire, checks, retries, evidence, evidence_notes: evidence_note,
+            };
             // Checks must not keep running if this process is killed.
             let tie = procs::Tie::new();
             let outcome = plug::plug(&repo, &root, &name, &options)?;
@@ -2580,6 +2579,7 @@ fn run() -> Result<i32> {
             // The limit is on holding the slots, so it starts once they are held.
             // Where the command ran, which is where `--take` reads from.
             let mut ran_in = cwd.clone();
+            let mut outputs = None;
             let mut came_back = String::new();
             // Where a warm build left its output, for the last line.
             let mut output_in: Option<(usize, PathBuf)> = None;
@@ -2593,12 +2593,13 @@ fn run() -> Result<i32> {
                          build may replace it: `--take <path>` copies a built file into this wire; `--here` builds in the wire.",
                         warm::folder(&repo, index).display()
                     );
-                    match warm::run(&repo, root, name, index, &command, limit, &extra_env) {
+                    match warm::run(&repo, root, name, index, &command, limit, &extra_env, !take.is_empty()) {
                         Ok((code, done)) => {
                             eprint!("{}", warm::describe(&done));
                             came_back = warm::summary(&done);
                             output_in = Some((index, done.folder.clone()));
                             ran_in = done.ran_in;
+                            outputs = Some(done.outputs);
                             code
                         }
                         // Nothing has run yet: the build is not lost to the slot.
@@ -2639,7 +2640,7 @@ fn run() -> Result<i32> {
                 match code {
                     0 => {
                         for spec in &take {
-                            match warm::take(&ran_in, &cwd, spec) {
+                            match warm::take(&ran_in, &cwd, spec, outputs.as_ref()) {
                                 Ok(done) => eprintln!("crosstalk: took {done}"),
                                 Err(e) => {
                                     eprintln!("crosstalk: could not take {spec}: {e:#}");
@@ -2983,9 +2984,13 @@ fn init(
     build_slots: Option<usize>,
     trunk_branch: String,
     default_cache: bool,
+    first: bool,
 ) -> Result<()> {
     let mut repo = Repo::discover(cwd)?;
     repo.cfg.trunk_branch = trunk_branch;
+    if first {
+        repo.cfg.initial_trunk = git::ref_commit(&repo.main, &format!("refs/heads/{}", repo.cfg.trunk_branch));
+    }
     if let Some(w) = wires_root {
         repo.cfg.wires_root = if w.is_absolute() { w } else { cwd.join(w) };
     }

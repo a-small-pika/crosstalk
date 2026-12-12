@@ -107,7 +107,7 @@ Check that it is found:
 xt --version
 ```
 
-`xt status` and `xt doctor` automatically check GitHub releases in the background (at most once every 6 hours, non-blocking, opt-out via `XT_NO_UPDATE_CHECK=1`) and report when a newer version is available. Upgrade any existing installation in place—updating `xt.exe`, repository hooks, `AGENTS.md`, and every existing wire without deleting work—with:
+`xt status` and `xt doctor` automatically check GitHub releases in the background (at most once every 6 hours, non-blocking, opt-out via `XT_NO_UPDATE_CHECK=1`) and report when a newer version is available. Upgrade any existing installation in place—updating `xt.exe`, installed integrations and unchanged copies in existing wires—with:
 
 ```powershell
 xt update
@@ -162,6 +162,7 @@ xt wire new fix-login --description "Fix the login form so a wrong password show
 | `xt build -- <command>` | Runs a heavy command in a build slot |
 | `xt note add <topic> "<text>"` | Leaves a note for other agents |
 | `xt task list` | Shows the shared tasks |
+| `xt task claim <id>` | Claims a task. Use `--takeover` only for an agreed handoff of an open assignment |
 | `xt search <words>` | Searches trunk, every wire and the notes |
 | `xt doctor` | Explains the set-up and anything limiting it |
 | `xt gc --landed` | Cleans up landed wires and leftovers |
@@ -169,6 +170,12 @@ xt wire new fix-login --description "Fix the login form so a wrong password show
 `xt plug` exits with 0 when the work landed, 2 on a merge conflict (run `xt sync`,
 resolve, commit, plug again) and 3 when a check failed (fix, commit, plug again). The
 [command reference](docs/guide.md#command-reference) lists every command and option.
+
+For MCP clients, set `dry_run: true` when previewing a plug with `with` or
+`run_checks`. Read `isError` and `structuredContent.state` before continuing.
+Only `landed` means that the call advanced trunk. A wire creation that reports
+`incomplete` returns the folder to inspect before retrying.
+See the [MCP result reference](docs/guide.md#mcp-server).
 
 ## Documentation
 

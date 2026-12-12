@@ -3122,6 +3122,11 @@ fn cargo_through_xt_build_runs_in_a_warm_folder_per_slot() {
     assert!(out.status.success() && text(&out).contains("warm folder"), "{}", text(&out));
     assert!(slot.join("target").is_dir() && !alpha.join("target").exists());
 
+    // A successful check in another wire does not produce alpha's executable.
+    let stale = if cfg!(windows) { "target/debug/tool.exe" } else { "target/debug/tool" };
+    let rejected = lab.xt(&beta, &["build", "--take", stale, "--", "cargo", "check", "--offline"]);
+    assert_eq!(rejected.status.code(), Some(1), "{}", text(&rejected));
+    assert!(text(&rejected).contains("was not built by this command") && !beta.join(stale).exists());
     // Another wire with the same files: Cargo finds it all built already.
     let out = lab.xt(&beta, &["build", "--", "cargo", "build", "--offline"]);
     assert!(out.status.success() && !text(&out).contains("Compiling tool"), "{}", text(&out));
@@ -3360,7 +3365,7 @@ fn a_dry_run_of_a_plug_names_its_checks_what_they_miss_and_what_others_ran() {
     assert!(text(&out).contains("CONFLICT with trunk in: README.md"), "{}", text(&out));
     // The MCP tool says the same.
     let said = mcp_calls(&lab.repo, &[("plug", serde_json::json!({ "wire": "second", "dry_run": true }))]);
-    assert!(!said[0].1 && said[0].0.contains("CONFLICT with trunk in: README.md"), "{}", said[0].0);
+    assert!(said[0].1 && said[0].0.contains("CONFLICT with trunk in: README.md"), "{}", said[0].0);
 }
 
 #[test]
@@ -4427,4 +4432,200 @@ fn update_notice_and_in_place_wire_hook_refresh_preserve_work() {
     lab.ok(&lab.repo, &["agents", "install", "--refresh"]);
     let doc_after = lab.ok(&lab.repo, &["doctor"]);
     assert!(!doc_after.contains("have out-of-date `.claude/settings.local.json` hooks"), "{doc_after}");
+}
+
+#[test]
+fn safety_drop_inspects_untracked_files_and_stops_on_git_errors() {
+    let lab = Lab::new("drop-inspection");
+    lab.ok(&lab.repo, &["init"]);
+    let a = lab.wire("alpha");
+    lab.git(&a, &["config", "status.showUntrackedFiles", "no"]);
+    fs::write(a.join("new.txt"), "work").unwrap();
+    let drop = || lab.xt(&lab.repo, &["wire", "drop", "alpha"]);
+    assert!(!lab.xt(&a, &["plug"]).status.success());
+    assert!(!drop().status.success());
+    assert!(a.join("new.txt").is_file());
+    fs::remove_file(a.join("new.txt")).unwrap();
+    fs::write(a.join("README.md"), "edited").unwrap();
+    assert!(!drop().status.success());
+    assert_eq!(fs::read_to_string(a.join("README.md")).unwrap(), "edited");
+    let index = PathBuf::from(lab.git(&a, &["rev-parse", "--absolute-git-dir"])).join("index");
+    fs::write(index, "invalid git index").unwrap();
+    for flag in ["--dry-run", "--force"] {
+        let out = lab.xt(&lab.repo, &["wire", "drop", "alpha", flag]);
+        assert!(!out.status.success() && text(&out).contains("could not verify"), "{}", text(&out));
+        assert!(a.join("README.md").is_file());
+    }
+}
+
+#[test]
+fn safety_first_plug_checks_direct_edits_even_after_reconfiguration() {
+    let lab = Lab::new("first-direct");
+    lab.ok(&lab.repo, &["init", "--check-when", "README.md", "exit 1"]);
+    let a = lab.wire("alpha");
+    append(&lab.repo.join("README.md"), "direct\n").unwrap();
+    lab.commit_all(&lab.repo, "direct");
+    let tip = lab.git(&lab.repo, &["rev-parse", "HEAD"]);
+    lab.ok(&lab.repo, &["init", "--build-slots", "1"]);
+    append(&a.join("src/lib.txt"), "wire\n").unwrap();
+    lab.commit_all(&a, "wire");
+    for args in [&["plug", "--dry-run", "--run-checks"][..], &["plug"]] {
+        let out = lab.xt(&a, args);
+        assert_eq!(out.status.code(), Some(3), "{}", text(&out));
+        assert_eq!(lab.git(&lab.repo, &["rev-parse", "HEAD"]), tip);
+        assert!(lab.git(&lab.repo, &["for-each-ref", "refs/crosstalk/trunk"]).is_empty());
+    }
+    // A repository from before the initial baseline was recorded must still check.
+    let config = lab.repo.join(".git/crosstalk/config.json");
+    let mut old: serde_json::Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    old.as_object_mut().unwrap().remove("initial_trunk");
+    fs::write(config, old.to_string()).unwrap();
+    let preview = lab.xt(&a, &["plug", "--dry-run", "--run-checks"]);
+    assert_eq!(preview.status.code(), Some(3), "{}", text(&preview));
+}
+
+fn tool_request(name: &str, arguments: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{"name":name, "arguments":arguments}})
+}
+
+#[test]
+fn safety_mcp_plug_requires_explicit_preview_and_reports_the_caller() {
+    use serde_json::json;
+    let lab = Lab::new("mcp-verdict");
+    lab.ok(&lab.repo, &["init"]);
+    let a = lab.wire("alpha");
+    append(&a.join("README.md"), "alpha\n").unwrap();
+    lab.commit_all(&a, "alpha");
+    let replies = mcp_session(&lab.repo, &[
+        tool_request("plug", json!({"wire":"alpha","with":["beta"]})),
+        tool_request("plug", json!({"wire":"alpha","run_checks":true,"dry_run":false})),
+        tool_request("plug", json!({"wire":"alpha","dry_run":"true"})),
+        tool_request("plug", json!({"wire":"alpha","dry_run":true})),
+        tool_request("plug", json!({"wire":"alpha","dry_run":true,"run_checks":true,"checks":["exit 1"]})),
+        tool_request("plug", json!({"wire":"alpha","dry_run":true,"run_checks":true,"checks":["git --version"]})),
+    ]);
+    assert_eq!(replies.len(), 6);
+    for (reply, state) in replies.iter().zip(["error","error","error","ready","failed","passed"]) {
+        assert_eq!(reply["result"]["structuredContent"]["state"], state, "{reply}");
+        assert_eq!(reply["result"]["isError"], matches!(state, "error" | "failed"), "{reply}");
+    }
+    assert!(lab.git(&lab.repo, &["for-each-ref", "refs/crosstalk/trunk"]).is_empty());
+    assert!(a.is_dir());
+    let reply = mcp_session(&lab.repo, &[
+        tool_request("plug", json!({"wire":"alpha","model":"Reviewer","session":"s2","transcript":"review.jsonl","keep_wire":true})),
+        tool_request("plug", json!({"wire":"alpha"})),
+    ]);
+    assert_eq!(reply[0]["result"]["structuredContent"]["state"], "landed");
+    assert_eq!(reply[1]["result"]["structuredContent"]["state"], "up_to_date");
+    let record: serde_json::Value = serde_json::from_slice(&fs::read(lab.repo.join(".git/crosstalk/landings.jsonl")).unwrap()).unwrap();
+    assert_eq!(record["author"]["model"], "Reviewer");
+    assert_eq!(record["author"]["session"], "s2");
+    assert_eq!(record["author"]["transcript"], "review.jsonl");
+}
+
+#[test]
+fn safety_wire_creation_validates_before_reserving_and_claims_require_handoff() {
+    use serde_json::json;
+    let lab = Lab::new("claim-retry");
+    lab.ok(&lab.repo, &["init"]);
+    let a = lab.wire("alpha");
+    let desc = "Confirm a failed wire creation allows a corrected retry";
+    for bad in [json!({"carry":["missing"]}), json!({"from":"alpha","carry":["missing"]}), json!({"own":["../outside"]})] {
+        let mut request = bad;
+        request["name"] = json!("beta");
+        request["description"] = json!(desc);
+        assert!(mcp_calls(&lab.repo, &[("wire_new", request)])[0].1);
+        assert!(!a.with_file_name("beta").exists());
+        assert!(lab.git(&lab.repo, &["for-each-ref", "refs/heads/wire/beta"]).is_empty());
+    }
+    let b = lab.wire("beta");
+    let partial = mcp_session(&lab.repo, &[
+        tool_request("wire_new", json!({"name":"partial","description":desc,"own":["absent/path"]})),
+    ]);
+    assert_eq!(partial[0]["result"]["structuredContent"]["state"], "incomplete");
+    assert!(partial[0]["result"]["isError"].as_bool().unwrap());
+    assert!(a.with_file_name("partial").is_dir());
+    // Both processes read and write the shared notes ref. Exactly one gets the task.
+    lab.ok(&lab.repo, &["task","add","Ownership"]);
+    lab.ok(&lab.repo, &["task","add","Concurrent claim"]);
+    let gate = std::sync::Barrier::new(2);
+    let claim = |wire: &Path| {
+        gate.wait();
+        lab.xt(wire, &["task", "claim", "t2"])
+    };
+    let (first, second) = std::thread::scope(|scope| {
+        let contender = scope.spawn(|| claim(&a));
+        (claim(&b), contender.join().unwrap())
+    });
+    assert_ne!(first.status.success(), second.status.success(), "{} {}", text(&first), text(&second));
+    let denied = if first.status.success() { second } else { first };
+    assert!(text(&denied).contains("--takeover"), "{}", text(&denied));
+    lab.ok(&a, &["task","claim","t1"]);
+    let denied = lab.xt(&b, &["task","claim","t1"]);
+    assert!(!denied.status.success() && text(&denied).contains("--takeover"), "{}", text(&denied));
+    let conflict = mcp_session(&lab.repo, &[
+        tool_request("task_update",json!({"wire":"beta","id":"t1","status":"doing"})),
+    ]);
+    assert_eq!(conflict[0]["result"]["structuredContent"], json!({"state":"owned","id":"t1","owner":"alpha"}));
+    let replies = mcp_calls(&lab.repo, &[
+        ("task_update",json!({"wire":"betta","id":"t1","note":"wrong wire"})),
+        ("task_update",json!({"wire":"beta","id":"t1","status":"doing"})),
+        ("task_update",json!({"wire":"beta","id":"t1","status":"doing","takeover":true})),
+    ]);
+    assert!(replies[0].1 && replies[1].1 && !replies[2].1, "{replies:?}");
+    assert!(replies[2].0.contains("owner beta") && !replies[2].0.contains("wrong wire"));
+    let taken = lab.ok(&a, &["task","claim","t1","--takeover"]);
+    assert!(taken.contains("owner alpha") && taken.contains("taken over from beta"), "{taken}");
+}
+
+#[test]
+fn safety_refresh_preserves_divergent_and_unmanaged_files() {
+    let lab = Lab::new("safe-refresh");
+    lab.ok(&lab.repo, &["init"]);
+    fs::create_dir_all(lab.repo.join(".claude")).unwrap();
+    let local = lab.repo.join(".claude/settings.local.json");
+    let settings = r#"{"permissions":{"allow":[]}}"#;
+    fs::write(&local, settings).unwrap();
+    lab.ok(&lab.repo, &["agents","install","--refresh"]);
+    assert_eq!(fs::read_to_string(&local).unwrap(), settings);
+    let a = lab.wire("alpha");
+    fs::write(a.join("AGENTS.md"), "wire draft").unwrap();
+    lab.ok(&lab.repo, &["agents","install","--instructions","--mcp"]);
+    assert_eq!(fs::read_to_string(a.join("AGENTS.md")).unwrap(), "wire draft");
+    let b = lab.wire("beta");
+    for file in ["AGENTS.md", ".mcp.json"] {
+        fs::write(b.join(file), "my customization").unwrap();
+    }
+    lab.ok(&lab.repo, &["agents","install","--refresh"]);
+    for file in ["AGENTS.md", ".mcp.json"] {
+        assert_eq!(fs::read_to_string(b.join(file)).unwrap(), "my customization");
+    }
+}
+
+#[test]
+fn safety_tasks_follow_the_checked_work_only() {
+    let lab = Lab::new("task-inflight");
+    lab.ok(&lab.repo, &["init"]);
+    let a = lab.wire("alpha");
+    lab.ok(&a, &["task","add","Already assigned"]);
+    lab.ok(&a, &["task","claim","t1"]);
+    lab.ok(&a, &["task","add","Future work"]);
+    // Put the quoted paths in a script, so cmd /C does not re-quote them.
+    let cd = if cfg!(windows) { "cd /d" } else { "cd" };
+    let xt = env!("CARGO_BIN_EXE_xt");
+    let check = if cfg!(windows) { "during.cmd" } else { "sh during.cmd" };
+    let script = a.join("during.cmd");
+    fs::write(&script, format!(r#"{cd} "{}" && "{xt}" task update t1 --progress 100 && "{xt}" task claim t2"#, a.display())).unwrap();
+    lab.commit_all(&a, "first");
+    lab.ok(&a, &["plug","--keep-wire","--check",check]);
+    for id in ["t1","t2"] {
+        let status = lab.ok(&a, &["task","show",id]);
+        assert!(status.contains("status doing"), "{status}");
+    }
+    fs::write(&script, format!(r#"{cd} "{}" && git commit --allow-empty -qm third"#, a.display())).unwrap();
+    lab.commit_all(&a, "second");
+    lab.ok(&a, &["plug","--keep-wire","--check",check]);
+    assert!(lab.ok(&a, &["task","show","t1"]).contains("status doing"));
+    lab.ok(&a, &["plug","--keep-wire"]);
+    assert!(lab.ok(&a, &["task","show","t1"]).contains("status done"));
 }

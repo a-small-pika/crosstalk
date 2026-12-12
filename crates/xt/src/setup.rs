@@ -250,14 +250,24 @@ pub fn install_agents(
     antigravity: bool,
     instructions: bool,
 ) -> Result<Vec<String>> {
+    install_integrations(repo, !shared, shared, mcp_entry, antigravity, instructions)
+}
+
+fn install_integrations(
+    repo: &Repo, local: bool, shared: bool, mcp_entry: bool, antigravity: bool, instructions: bool,
+) -> Result<Vec<String>> {
     let mut written = Vec::new();
     let exe = std::env::current_exe()?.to_string_lossy().replace('\\', "/");
 
     // 1. Claude Code hooks.
-    let settings_path = repo.main.join(".claude").join(if shared { "settings.json" } else { "settings.local.json" });
-    sync_hooks_file(&settings_path, &exe)?;
-    written.push(settings_path.display().to_string());
-    if !shared {
+    for (enabled, file) in [(local, "settings.local.json"), (shared, "settings.json")] {
+        if enabled {
+            let settings_path = repo.main.join(".claude").join(file);
+            sync_hooks_file(&settings_path, &exe)?;
+            written.push(settings_path.display().to_string());
+        }
+    }
+    if local {
         // Local settings must never show up as an uncommitted file in a wire.
         let probe = ".claude/settings.local.json";
         if !crate::git::git_ok(&repo.main, ["check-ignore", "-q", "--", probe]) {
@@ -325,9 +335,9 @@ pub fn install_agents(
             for rel in crate::wire::carry_agent_files(repo, &rec.path, true)? {
                 written.push(rec.path.join(rel).display().to_string());
             }
-            if !shared {
+            if local {
                 let rel = ".claude/settings.local.json";
-                let tracked = crate::git::git_ok(&rec.path, ["ls-files", "--error-unmatch", "--", rel]);
+                let tracked = !git(&rec.path, ["ls-files", "--", rel])?.is_empty();
                 if !tracked {
                     let wire_settings = rec.path.join(".claude").join("settings.local.json");
                     if sync_hooks_file(&wire_settings, &exe)? {
@@ -349,12 +359,8 @@ pub fn install_agents(
 pub fn refresh_installed(repo: &Repo) -> Result<Vec<String>> {
     let local_hooks = repo.main.join(".claude").join("settings.local.json");
     let shared_hooks = repo.main.join(".claude").join("settings.json");
-    let has_local = local_hooks.is_file();
-    let has_shared = !has_local
-        && fs::read_to_string(&shared_hooks)
-            .ok()
-            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-            .is_some_and(|v| v.to_string().contains("hook "));
+    let has_local = has_xt_hooks(&local_hooks);
+    let has_shared = has_xt_hooks(&shared_hooks);
     let mcp_path = repo.main.join(".mcp.json");
     let has_mcp = fs::read_to_string(&mcp_path)
         .ok()
@@ -368,14 +374,21 @@ pub fn refresh_installed(repo: &Repo) -> Result<Vec<String>> {
         crate::rustcache::ensure(repo);
         return Ok(Vec::new());
     }
-    install_agents(repo, has_shared, has_mcp, has_antigravity, has_instructions)
+    install_integrations(repo, has_local, has_shared, has_mcp, has_antigravity, has_instructions)
+}
+
+fn has_xt_hooks(path: &Path) -> bool {
+    let Ok(settings) = read_json(path) else { return false };
+    settings["hooks"].as_object().is_some_and(|hooks| {
+        hooks.values().filter_map(Value::as_array).flatten().any(hook::is_xt_hook_entry)
+    })
 }
 
 /// Names of existing wires whose `.claude/settings.local.json` hooks do not
 /// match the running `xt` executable (e.g. missing newly added hooks or still
 /// pointing at an older `xt` location).
 pub fn stale_wire_hooks(repo: &Repo) -> Vec<String> {
-    if !repo.main.join(".claude").join("settings.local.json").is_file() {
+    if !has_xt_hooks(&repo.main.join(".claude").join("settings.local.json")) {
         return Vec::new();
     }
     let Ok(exe) = std::env::current_exe() else { return Vec::new() };
@@ -462,7 +475,7 @@ mod tests {
         // An older copy is replaced; text before and after it is kept.
         let old = "# Project\n\n## Working in this repository (Crosstalk)\n\n- an old rule\n\n## Style\n\nTabs.\n";
         let new = with_section(old, section);
-        assert!(!new.contains("an old rule") && new.contains("`xt task`"));
+        assert!(!new.contains("an old rule") && new.contains(section.trim_end()));
         assert!(new.starts_with("# Project\n\n## Working") && new.ends_with("\n\n## Style\n\nTabs.\n"), "{new}");
         assert_eq!(new.matches("(Crosstalk)").count(), 1);
         assert_eq!(with_section(&new, section), new);

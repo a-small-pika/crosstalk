@@ -71,6 +71,10 @@ pub struct Config {
     /// a configuration written before this was recorded.
     #[serde(default)]
     pub trunk_branch: String,
+    /// Branch tip when the repository was first set up. Until a plug has
+    /// landed, this is the baseline for path-limited checks.
+    #[serde(default)]
+    pub initial_trunk: Option<String>,
     /// Where package caches and temporary files go for the commands Crosstalk
     /// runs and for agent sessions: a folder on the volume, so builds use it
     /// for everything. `None` leaves them where the machine has them.
@@ -506,6 +510,7 @@ impl Repo {
             check_timeout_secs: 0,
             volume_file: None,
             trunk_branch: String::new(),
+            initial_trunk: None,
             cache_dir: None,
             drop_after_plug: true,
             keep_goldens: 0,

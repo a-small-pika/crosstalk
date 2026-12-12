@@ -234,7 +234,8 @@ fn all_checks(repo: &Repo, own: &[Check]) -> Vec<Check> {
 /// stands, so that commits made directly on the trunk branch count as part
 /// of what is being checked. `None` when Git could not say.
 fn changed_by(repo: &Repo, from: &Start, merged: &str) -> Option<Vec<String>> {
-    let since = if from.trunk.is_empty() { &from.onto } else { &from.trunk };
+    // A legacy repository may lack both baselines. In that case run all checks.
+    let since = if from.trunk.is_empty() { repo.cfg.initial_trunk.as_deref()? } else { &from.trunk };
     let out = git(&repo.main, ["diff", "--name-only", "--no-renames", "-z", since, merged]).ok()?;
     Some(out.split('\0').filter(|f| !f.is_empty()).map(String::from).collect())
 }
@@ -333,6 +334,8 @@ pub struct Preview {
     pub changed: Vec<String>,
     /// The checks that would run on the merged result.
     pub would_run: Vec<String>,
+    #[serde(skip)]
+    selected: Vec<Check>,
     /// Checks left out because the merge changes nothing they cover.
     pub skipped: Vec<String>,
     /// Changed files that no check limited to paths covers.
@@ -368,6 +371,26 @@ pub struct Preview {
     /// The checks run on the merged result (`--run-checks`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ran: Vec<Tried>,
+}
+
+impl Preview {
+    pub fn verdict(&self) -> (&'static str, i32) {
+        if !self.conflicts.is_empty() || self.together.as_ref().is_some_and(|t| t.conflict.is_some()) {
+            ("conflict", 2)
+        } else if !self.uncommitted.is_empty() {
+            ("uncommitted", 1)
+        } else if self.ran.iter().any(|t| !t.passed) {
+            ("failed", 3)
+        } else if self.commits == 0 {
+            ("up_to_date", 0)
+        } else if self.merged.is_none() {
+            ("unknown", 1)
+        } else if self.ran.is_empty() {
+            ("ready", 0)
+        } else {
+            ("passed", 0)
+        }
+    }
 }
 
 /// Other wires a dry run merges first: `xt plug --dry-run --with <wire>`.
@@ -456,6 +479,7 @@ pub fn preview(repo: &Repo, root: &Path, name: &str, extra: &[String], with: &[S
         conflicts: Vec::new(),
         changed: Vec::new(),
         would_run: Vec::new(),
+        selected: Vec::new(),
         skipped: Vec::new(),
         uncovered: Vec::new(),
         suggested: Vec::new(),
@@ -529,6 +553,7 @@ pub fn preview(repo: &Repo, root: &Path, name: &str, extra: &[String], with: &[S
     let mut run = cov.run.clone();
     checks::order(repo, &mut run);
     preview.would_run = run.iter().map(Check::describe).collect();
+    preview.selected = run;
     preview.skipped = cov.skipped;
     preview.uncovered = cov.uncovered;
     // Where checks are limited to paths, the files they miss; where none
@@ -563,10 +588,9 @@ pub fn preview(repo: &Repo, root: &Path, name: &str, extra: &[String], with: &[S
 /// Run the checks a plug would run on a dry run's merged result, in a build
 /// slot's folder, so that nothing is landed or changed: `xt plug --dry-run
 /// --run-checks`. Every check runs, whether or not one before it failed.
-pub fn try_checks(repo: &Repo, p: &mut Preview, who: &str, extra: &[String]) -> Result<()> {
+pub fn try_checks(repo: &Repo, p: &mut Preview, who: &str) -> Result<()> {
     let Some(commit) = p.merged.clone() else { return Ok(()) };
-    let mut run = cover(all_checks(repo, &own_checks(repo, &p.wire, extra)), &p.changed).run;
-    checks::order(repo, &mut run);
+    let run = &p.selected;
     if run.is_empty() {
         return Ok(());
     }
@@ -745,6 +769,7 @@ pub fn describe_preview(p: &Preview) -> String {
 /// How a plug is asked to run, beyond the repository's settings.
 #[derive(Default, Clone)]
 pub struct PlugOptions {
+    pub author: crate::ident::Author,
     pub keep_wire: bool,
     /// Checks for this plug only, beside the repository's and the wire's.
     pub checks: Vec<String>,
@@ -761,6 +786,8 @@ struct Job<'a> {
     repo: &'a Repo,
     /// The wire's folder.
     root: &'a Path,
+    author: &'a crate::ident::Author,
+    tasks: Vec<crate::tasks::Task>,
     /// The plug queue, which this plug holds.
     queue: &'a slots::Named,
     /// The wire's name.
@@ -822,7 +849,7 @@ impl Job<'_> {
                     .record(self.name)
                     .map(|r| r.about())
                     .unwrap_or_default(),
-                author: Some(crate::ident::Author::here(Some(self.repo), self.name)),
+                author: Some(self.author.clone()),
             },
         );
     }
@@ -862,7 +889,10 @@ impl Job<'_> {
         };
         // Tasks this wire is working on get a line saying so, which is what
         // tells a later reader that "doing" may mean "landed".
-        crate::tasks::note_landing(repo, self.name, commit, &from.onto);
+        if !self.tasks.is_empty() {
+            let advanced = !wire_followed && !git(self.root, ["rev-parse", "HEAD"]).is_ok_and(|h| h == self.head);
+            crate::tasks::note_landing(repo, self.author, commit, &from.onto, &self.tasks, advanced);
+        }
         Ok(Outcome::Landed {
             commit: commit.to_string(),
             main_followed,
@@ -996,6 +1026,8 @@ fn plug_in_queue(repo: &Repo, root: &Path, name: &str, options: &PlugOptions) ->
     if !uncommitted.trim().is_empty() {
         bail!("{}", uncommitted_refusal(&uncommitted));
     }
+    // A later claim or progress update belongs to the next plug.
+    let tasks = crate::tasks::list(repo).unwrap_or_default();
     let head = git(root, ["rev-parse", "HEAD"])?;
 
     // One plug at a time, across every agent.
@@ -1007,6 +1039,8 @@ fn plug_in_queue(repo: &Repo, root: &Path, name: &str, options: &PlugOptions) ->
         repo,
         root,
         queue: &queue,
+        author: &options.author,
+        tasks,
         name,
         head: &head,
         from: &from,

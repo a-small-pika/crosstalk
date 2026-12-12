@@ -993,7 +993,7 @@ pub fn context_for(cwd: &Path, model_known: bool) -> Option<String> {
                  wire is removed: start the next piece in a new one. Heavy builds and tests: `xt build -- <command>`, \
                  with nothing piped after it (its last line says how it ended). \
                  Uncommitted work: `xt checkpoint`, not `git stash`. If the shell refuses an `xt` command, the \
-                 `crosstalk` MCP tool of the same name does the same.",
+                 `crosstalk` MCP tool of the same name does the same. For previews set dry_run to true and read structuredContent.state.",
                 rec.name, rec.branch
             ),
         };
@@ -1110,7 +1110,7 @@ pub fn context_for(cwd: &Path, model_known: bool) -> Option<String> {
             }
             if !abandoned.is_empty() {
                 parts.push(format!(
-                    "Tasks that look abandoned (their wire is gone, idle or landed): {}. Take one over with `xt task claim <id>`, \
+                    "Tasks that look abandoned (their wire is gone, idle or landed): {}. After confirming a handoff, use `xt task claim <id> --takeover`, \
                      or close it with `xt task done <id>` if its work is on trunk.",
                     abandoned.join("; ")
                 ));
@@ -1122,7 +1122,7 @@ pub fn context_for(cwd: &Path, model_known: bool) -> Option<String> {
                 parts.push(format!("{rest} other open task(s): `xt task list` shows them."));
             }
             text.push_str(&format!(
-                " {} Take a task that matches your work with `xt task claim <id>`; `xt task update <id> --progress \
+                " {} Claim with `xt task claim <id>` (only use --takeover for an agreed handoff). Report progress with `xt task update <id> --progress \
                  <0-100>` and `xt task done <id>` follow it.",
                 parts.join(" ")
             ));
@@ -1445,7 +1445,9 @@ its own branch that shares disk space with the others. Work reaches trunk only t
 - Find code, declared names and notes anywhere, linked folders and other wires included,
   with `xt search <words>`. Leave findings with `xt note add <topic> "<text>"` (an entry
   naming files is marked `Possibly stale` once trunk changes them); track work with
-  `xt task`.
+  `xt task claim <id>`. Use `xt task claim <id> --takeover` only for an agreed handoff.
+- MCP previews require `dry_run: true`. Check `isError` and `structuredContent.state`.
+  If wire setup reports `incomplete`, inspect the returned folder before retrying.
 - If `xt whoami` shows no model, say yours once: `xt whoami --model <model-id>`.
 - A wire is for one piece of work; it is removed after it lands. Work that is finished
   and waits for the owner: `xt wire ready`, and the next piece goes in a new wire.
@@ -1529,7 +1531,10 @@ that shares disk space with the others. Finished work reaches trunk only through
   says so: in full once, then in one line.
 - Through the MCP tools, pass `model`, `session` and `transcript` to the first tool
   that writes (`wire_new`, `wire_describe`, `note_add`, `task_add`, `task_update`): the
-  server keeps them for the rest of the connection.
+  server keeps them for the rest of the connection. Check `isError` and
+  `structuredContent.state`. A preview with `dry_run: true` can be `ready` without
+  running checks. Only `landed` means the plug advanced trunk. If `wire_new` reports
+  `incomplete`, inspect its returned folder before retrying.
 - A subagent sharing its parent's session id should not overwrite the parent's model or
   transcript: pass `--model <id>` and `--transcript <path>` (its own file under the
   session's `subagents/` folder, when known) on its commands, or run `xt whoami` inside
@@ -1636,7 +1641,8 @@ that shares disk space with the others. Finished work reaches trunk only through
   copied back into your wire. `xt build --here -- <command>` builds in your wire itself.
 - To use a built program outside `xt build`, have the build copy it into your wire
   while the slot is still yours: `xt build --take target/debug/app.exe -- cargo build`
-  (`--take <path>=<where>` puts it elsewhere; repeatable). Never copy files out of a
+  (`--take <path>=<where>` puts it elsewhere; repeatable). The command must write
+  the file or Cargo must report it as an artifact of this build. Never copy files out of a
   slot's folder by hand: the next build there, yours or another agent's, replaces
   them, and a failed build leaves an older program in place.
 - When the repository's Rust compile cache is on (`xt doctor` says), `cargo` in a wire
@@ -1688,13 +1694,17 @@ that shares disk space with the others. Finished work reaches trunk only through
 - Track work as a task: `xt task add "<title>"`, `xt task claim <id>`,
   `xt task update <id> --progress 50 --note "<what changed>"` and `xt task done <id>`.
   `xt task list` shows the open tasks of every agent; `xt task show <id>` shows one
-  with its log.
-- A plug moves the tasks its wire is working on to `landed`, and so the tasks of wires
+  with its log. Another wire's open assignment blocks a claim. For an agreed handoff,
+  use `xt task claim <id> --takeover` or `xt task update <id> --owner <wire> --takeover`.
+  In MCP use `task_update` with status `doing` and `takeover: true` for a handoff.
+- A plug leaves tasks claimed or edited while it ran for the next plug.
+  If the wire advances beyond the submitted commit, its own tasks stay open.
+  Otherwise a plug moves the tasks its wire is working on to `landed`, and so the tasks of wires
   whose commits it brings to trunk (lanes merged into the wire that plugs, kept or
   removed since). One already at 100% is closed. Close a landed one with
   `xt task done <id>` when that finished it, or `xt task claim <id>` to carry on. A task
   marked `[its wire landed ...]`, `[its wire is gone]` or `[... no commit for ...]` is
-  probably finished or abandoned: close it, or claim it. One marked
+  worth checking before closing it or taking it over. One marked
   `[its wire was removed ...; its commits are on ...]` lands with that wire.
 - To work to a written plan, file its pieces as tasks in one go:
   `xt task import <plan.md>` takes the rows of its tables and its open checklist items

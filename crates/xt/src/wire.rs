@@ -682,32 +682,63 @@ pub struct Carried {
     pub shared: bool,
 }
 
-/// Clone `paths` (ignored build outputs or dependencies) from the source wire
-/// named by `from` into `to_wire`, sharing blocks where the volume supports it.
-pub fn carry_from(repo: &Repo, from: &str, to_wire: &Path, paths: &[String]) -> Result<Vec<Carried>> {
-    if paths.is_empty() {
-        return Ok(Vec::new());
+/// Validate all inputs before reserving a wire name. The destination may
+/// include seeded files, so only the source can be inspected in advance.
+pub struct Inputs {
+    carry: Vec<(String, PathBuf)>,
+    own: Vec<String>,
+}
+
+fn input_path(raw: &str, option: &str) -> Result<String> {
+    use std::path::Component;
+    let path = raw.replace('\\', "/");
+    if path.is_empty() || path.split('/').any(|p| p.eq_ignore_ascii_case(".git"))
+        || Path::new(&path).components().any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+        || !Path::new(&path).components().any(|c| matches!(c, Component::Normal(_)))
+    {
+        bail!("--{option} path {raw} must be a relative path inside the wire");
     }
-    let clean_from = from.trim().strip_prefix("refs/heads/").unwrap_or(from.trim());
-    let from_name = clean_from.strip_prefix("wire/").unwrap_or(clean_from);
-    let src_rec = repo
-        .record(from_name)
-        .filter(|r| r.path.is_dir())
-        .with_context(|| format!("--carry requires `--from` to name an existing wire (`{from}` is not one)"))?;
+    Ok(path.trim_end_matches('/').to_string())
+}
+
+type OwnedPaths = Vec<(String, Owned)>;
+
+impl Inputs {
+    pub fn validate(repo: &Repo, from: Option<&str>, carry: &[String], own: &[String]) -> Result<Self> {
+        let own = own.iter().map(|p| input_path(p, "own")).collect::<Result<_>>()?;
+        let mut inputs = Self { carry: Vec::new(), own };
+        if !carry.is_empty() {
+            let from = from.context("--carry requires --from naming an existing wire")?.trim();
+            let branch = from.strip_prefix("refs/heads/").unwrap_or(from);
+            let name = branch.strip_prefix("wire/").unwrap_or(branch);
+            let source = record_named(repo, name).context("--carry requires --from naming an existing wire")?;
+            for raw in carry {
+                let rel = input_path(raw, "carry")?;
+                let src = source.path.join(&rel);
+                fs::symlink_metadata(&src).with_context(|| format!("--carry {rel} does not exist in wire {name}"))?;
+                inputs.carry.push((rel, src));
+            }
+        }
+        Ok(inputs)
+    }
+
+    pub fn apply(self, wire: &WireRecord) -> Result<(Vec<Carried>, OwnedPaths)> {
+        let prepare = || -> Result<_> {
+            let carried = carry_from(&wire.path, self.carry)?;
+            let owned = own_paths(&wire.path, &self.own)?;
+            Ok((carried, owned))
+        };
+        prepare().with_context(|| format!(
+            "wire {} was created at {} but setup was incomplete. Inspect it before retrying, or use xt wire drop {} to start over",
+            wire.name, wire.path.display(), wire.name
+        ))
+    }
+}
+
+fn carry_from(to_wire: &Path, paths: Vec<(String, PathBuf)>) -> Result<Vec<Carried>> {
     let mut out = Vec::new();
-    for raw in paths {
-        let rel = slashes(raw);
+    for (rel, src) in paths {
         let rel_path = Path::new(&rel);
-        if rel.is_empty()
-            || rel_path.is_absolute()
-            || rel_path.components().any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::Prefix(_) | std::path::Component::RootDir))
-        {
-            bail!("--carry path `{raw}` must be a relative path inside the wire");
-        }
-        let src = src_rec.path.join(&rel);
-        if fs::symlink_metadata(&src).is_err() {
-            bail!("--carry `{rel}` does not exist in wire `{}` ({})", src_rec.name, src.display());
-        }
         let dst = to_wire.join(&rel);
         if let Some(parent) = rel_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             own(to_wire, parent, false)?;
@@ -716,7 +747,7 @@ pub fn carry_from(repo: &Repo, from: &str, to_wire: &Path, paths: &[String]) -> 
         let cloner = Cloner::for_paths(&src, &dst);
         if src.is_dir() {
             let stats = fsclone::clone_tree(&src, &dst, &cloner, &|_, _| true)
-                .with_context(|| format!("carrying `{rel}` from wire `{}`", src_rec.name))?;
+                .with_context(|| format!("carrying {}", src.display()))?;
             out.push(Carried { path: rel, files: stats.files, bytes: stats.bytes, shared: stats.shared_files > 0 });
         } else {
             if dst.exists() {
@@ -724,7 +755,7 @@ pub fn carry_from(repo: &Repo, from: &str, to_wire: &Path, paths: &[String]) -> 
             }
             let how = cloner
                 .clone_file(&src, &dst)
-                .with_context(|| format!("carrying `{rel}` from wire `{}`", src_rec.name))?;
+                .with_context(|| format!("carrying {}", src.display()))?;
             let bytes = fs::metadata(&dst).map(|m| m.len()).unwrap_or(0);
             out.push(Carried { path: rel, files: 1, bytes, shared: matches!(how, fsclone::Method::Shared) });
         }
@@ -1026,39 +1057,54 @@ pub fn ignore_locally(repo: &Repo, rel: &str) -> Result<()> {
 }
 
 /// Which of `names` Git tracks in the worktree at `at`: one call for all.
-fn tracked_among(at: &Path, names: &[&str]) -> Vec<String> {
+fn tracked_among(at: &Path, names: &[&str]) -> Result<Vec<String>> {
     let mut args = vec!["ls-files", "--"];
     args.extend(names);
-    git(at, args).unwrap_or_default().lines().map(String::from).collect()
+    Ok(git(at, args)?.lines().map(String::from).collect())
 }
 
-/// Copy the main folder's untracked agent files into a wire. With `refresh`,
-/// a copy the wire already has is brought up to date; a file the wire's own
-/// branch tracks is never touched. Returns the files written.
+/// Store hashes in the worktree's private Git directory. A refresh can
+/// replace an installed copy only while the wire has left it alone.
 pub fn carry_agent_files(repo: &Repo, wire: &Path, refresh: bool) -> Result<Vec<String>> {
+    use sha2::{Digest, Sha256};
     let present: Vec<&str> = AGENT_FILES.into_iter().filter(|rel| repo.main.join(rel).is_file()).collect();
     if present.is_empty() {
         return Ok(Vec::new());
     }
-    let in_main = tracked_among(&repo.main, &present);
-    // A new wire holds only what its commit tracks, so a file already there
-    // is tracked. Only an existing wire has to be asked.
-    let in_wire = if refresh { tracked_among(wire, &present) } else { Vec::new() };
+    let in_main = tracked_among(&repo.main, &present)?;
+    let in_wire = if refresh { tracked_among(wire, &present)? } else { Vec::new() };
+    let manifest = git_dir(wire)?.join("xt-agent-files.json");
+    let mut installed: std::collections::BTreeMap<String, String> =
+        fs::read(&manifest).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+    let hash = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
     let mut written = Vec::new();
     for rel in present {
         let (from, to) = (repo.main.join(rel), wire.join(rel));
         if in_main.iter().any(|t| t == rel) || in_wire.iter().any(|t| t == rel) || (!refresh && to.exists()) {
             continue;
         }
-        ignore_locally(repo, rel)?;
-        let same = fs::read(&from).ok() == fs::read(&to).ok();
-        if (!to.exists() || (refresh && !same)) && !to.is_dir() {
-            if let Some(parent) = to.parent() {
-                fs::create_dir_all(parent)?;
+        let bytes = fs::read(&from)?;
+        if to.try_exists()? {
+            if !to.is_file() || links::is_link(&to) {
+                continue;
             }
-            fs::copy(&from, &to).with_context(|| format!("copying {rel} into the wire"))?;
-            written.push(rel.to_string());
+            let current = fs::read(&to)?;
+            if current == bytes {
+                installed.insert(rel.to_string(), hash(&bytes));
+                continue;
+            }
+            if installed.get(rel) != Some(&hash(&current)) {
+                eprintln!("crosstalk: preserved {} because it differs from the last installed copy or is unmanaged", to.display());
+                continue;
+            }
         }
+        ignore_locally(repo, rel)?;
+        crate::repo::atomic_write(&to, &bytes).with_context(|| format!("copying {rel} into the wire"))?;
+        installed.insert(rel.to_string(), hash(&bytes));
+        written.push(rel.to_string());
+    }
+    if !installed.is_empty() {
+        crate::repo::atomic_write(manifest, serde_json::to_vec(&installed)?)?;
     }
     Ok(written)
 }
@@ -1085,7 +1131,8 @@ pub fn git_dir(root: &Path) -> Result<PathBuf> {
 pub fn status(root: &Path, extra: &[&str]) -> Result<String> {
     let mut real: Vec<String> = Vec::new();
     let mut links_found = false;
-    for entry in fs::read_dir(root).with_context(|| format!("reading {}", root.display()))?.flatten() {
+    for entry in fs::read_dir(root).with_context(|| format!("reading {}", root.display()))? {
+        let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
         if name == ".git" {
             continue;
@@ -1098,7 +1145,7 @@ pub fn status(root: &Path, extra: &[&str]) -> Result<String> {
         }
     }
     let plain = || {
-        let mut args = vec!["status", "--porcelain"];
+        let mut args = vec!["status", "--porcelain", "--untracked-files=normal"];
         args.extend(extra);
         git(root, args)
     };
@@ -1111,7 +1158,7 @@ pub fn status(root: &Path, extra: &[&str]) -> Result<String> {
         if names.is_empty() {
             return Ok(String::new());
         }
-        let mut args: Vec<&str> = vec!["status", "--porcelain"];
+        let mut args: Vec<&str> = vec!["status", "--porcelain", "--untracked-files=normal"];
         args.extend(extra);
         args.push("--");
         args.extend(names.iter().map(String::as_str));
@@ -1120,12 +1167,12 @@ pub fn status(root: &Path, extra: &[&str]) -> Result<String> {
     // A tracked top-level entry that was deleted is not in the folder any
     // more, so it would not be named. The commit's own list catches it.
     let (listed, tracked) = std::thread::scope(|s| {
-        let tracked = s.spawn(|| git(root, ["ls-tree", "--name-only", "HEAD"]).unwrap_or_default());
-        (ask(&real), tracked.join().unwrap_or_default())
+        let tracked = s.spawn(|| git(root, ["ls-tree", "-z", "--name-only", "HEAD"]));
+        (ask(&real), tracked.join().expect("listing tracked paths"))
     });
     let mut out = listed?;
-    let gone: Vec<String> = tracked
-        .lines()
+    let gone: Vec<String> = tracked?
+        .split('\0')
         .filter(|n| !n.is_empty() && !real.iter().any(|r| r == n) && fs::symlink_metadata(root.join(n)).is_err())
         .map(String::from)
         .collect();
@@ -1265,23 +1312,11 @@ pub fn own(root: &Path, rel: &Path, deep: bool) -> Result<Owned> {
 /// Make each relative path in `paths` editable inside `root` (deeply when the
 /// path exists, or shallowly for a not-yet-created file inside an existing
 /// parent folder). Used by `xt wire new --own <path>` and MCP `wire_new`.
-pub fn own_paths(root: &Path, paths: &[String]) -> Result<Vec<(String, Owned)>> {
+fn own_paths(root: &Path, paths: &[String]) -> Result<OwnedPaths> {
     let mut out = Vec::new();
-    for raw in paths {
-        let rel = slashes(raw);
-        let rel_path = Path::new(&rel);
-        if rel.is_empty()
-            || rel_path.is_absolute()
-            || rel_path.components().any(|c| {
-                matches!(
-                    c,
-                    std::path::Component::ParentDir | std::path::Component::Prefix(_) | std::path::Component::RootDir
-                )
-            })
-        {
-            bail!("--own path `{raw}` must be a relative path inside the wire");
-        }
-        let target = root.join(&rel);
+    for rel in paths {
+        let rel_path = Path::new(rel);
+        let target = root.join(rel);
         let exists = fs::metadata(&target).is_ok();
         let deep = if exists {
             true
@@ -1296,7 +1331,7 @@ pub fn own_paths(root: &Path, paths: &[String]) -> Result<Vec<(String, Owned)>> 
             false
         };
         let done = own(root, rel_path, deep).with_context(|| format!("making `{rel}` editable"))?;
-        out.push((rel, done));
+        out.push((rel.clone(), done));
     }
     Ok(out)
 }
@@ -1586,7 +1621,7 @@ pub fn migrate(repo: &Repo, name: &str, keep: &[String], dry_run: bool) -> Resul
         bail!("{} already exists", to.display());
     }
     let options = DropOptions { keep: keep.to_vec(), scratch: Some(false), allow_large_keep: true, ..DropOptions::default() };
-    let plan = plan_for(repo, &w, &Some(rec.clone()), &options);
+    let plan = plan_for(repo, &w, &Some(rec.clone()), &options)?;
     let mut out = Migrated {
         from: w.path.clone(),
         to: to.clone(),
@@ -2705,10 +2740,11 @@ fn deleted_entry(line: &str) -> bool {
     code.contains('D') && !code.contains('?')
 }
 
-fn plan_for(repo: &Repo, w: &Worktree, rec: &Option<WireRecord>, options: &DropOptions) -> DropPlan {
+fn plan_for(repo: &Repo, w: &Worktree, rec: &Option<WireRecord>, options: &DropOptions) -> Result<DropPlan> {
     let keep = &options.keep;
-    let trunk = repo.trunk_commit().unwrap_or_default();
-    let status = status(&w.path, &["--ignored=matching"]).unwrap_or_default();
+    let trunk = repo.trunk_commit()?;
+    let status = status(&w.path, &["--ignored=matching"])
+        .context("could not verify uncommitted work, so nothing was removed")?;
     // A removal that stopped part way deleted these files itself: finishing
     // it is no reason to keep, or save, them.
     let resuming = rec.as_ref().and_then(|r| r.removing.as_deref()).is_some_and(|at| at == w.head);
@@ -2760,10 +2796,8 @@ fn plan_for(repo: &Repo, w: &Worktree, rec: &Option<WireRecord>, options: &DropO
     let orphans = in_use.holders.iter().filter(|h| h.stoppable).map(Holder::describe).collect();
     let in_use_by = (!in_use.why.is_empty()).then(|| in_use.describe());
     let in_use_why = (!in_use.why.is_empty()).then(|| in_use.why.clone());
-    let unlanded = git(&repo.main, ["rev-list", "--count", &format!("{trunk}..{}", w.head)])
-        .ok()
-        .and_then(|n| n.parse().ok())
-        .unwrap_or(0);
+    let unlanded = git(&repo.main, ["rev-list", "--count", &format!("{trunk}..{}", w.head)])?
+        .parse::<u64>().context("could not count commits outside trunk")?;
     let branch_also_on = match (&w.branch, unlanded) {
         (Some(branch), n) if n > 0 => also_on(repo, branch.trim_start_matches("refs/heads/"), &w.head),
         _ => None,
@@ -2785,7 +2819,7 @@ fn plan_for(repo: &Repo, w: &Worktree, rec: &Option<WireRecord>, options: &DropO
         })
         .collect();
     let scratch_undecided = options.scratch.is_none() && scratch.iter().any(|s| s.exists);
-    DropPlan {
+    Ok(DropPlan {
         keep_too_large: kept_bytes > keep_limit && !options.allow_large_keep,
         keep_limit,
         links,
@@ -2808,13 +2842,13 @@ fn plan_for(repo: &Repo, w: &Worktree, rec: &Option<WireRecord>, options: &DropO
         kept_bytes,
         orphans,
         branch_also_on,
-    }
+    })
 }
 
 /// What `drop_wire` would do. Changes nothing.
 pub fn drop_plan(repo: &Repo, name_or_path: &str, options: &DropOptions) -> Result<DropPlan> {
     let (w, rec) = find_worktree(repo, name_or_path)?;
-    Ok(plan_for(repo, &w, &rec, options))
+    plan_for(repo, &w, &rec, options)
 }
 
 pub fn describe_plan(p: &DropPlan, options: &DropOptions) -> String {
@@ -3086,7 +3120,7 @@ pub fn drop_wire_with(repo: &Repo, name_or_path: &str, options: &DropOptions) ->
 fn drop_wire_unturned(repo: &Repo, name_or_path: &str, options: &DropOptions) -> Result<Dropped> {
     let force = options.force;
     let (w, rec) = find_worktree(repo, name_or_path)?;
-    let mut plan = plan_for(repo, &w, &rec, options);
+    let mut plan = plan_for(repo, &w, &rec, options)?;
     if plan.keep_too_large {
         bail!(
             "{}'s keep list would move {} file(s), {}, more than the limit of {} (`xt init --keep-limit-gb`). Narrow the \

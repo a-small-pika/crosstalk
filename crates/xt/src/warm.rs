@@ -336,6 +336,7 @@ pub struct Warm {
     /// Where in that folder the command ran: the same place inside it as
     /// the command was started from in the wire.
     pub ran_in: PathBuf,
+    pub outputs: Outputs,
     /// Files copied back into the wire.
     pub copied: Vec<String>,
     /// Those of them the wire did not have before: test output or leftovers
@@ -394,6 +395,81 @@ impl std::fmt::Display for SlotFault {
 
 impl std::error::Error for SlotFault {}
 
+/// A warm folder retains artifacts of other builds. Cargo can confirm its
+/// outputs even when they were fresh and no file time changed.
+pub struct Outputs {
+    since: SystemTime,
+    artifacts: std::collections::HashSet<String>,
+}
+
+impl Outputs {
+    fn build(&mut self, repo: &Repo, command: &[String], opts: crate::slots::RunOptions<'_>) -> Result<i32> {
+        use std::io::{BufRead, BufReader, Write};
+        let end = command.iter().position(|a| a == "--").unwrap_or(command.len());
+        let args = &command[..end];
+        let cargo = Path::new(&command[0]).file_stem().is_some_and(|s| s.eq_ignore_ascii_case("cargo"));
+        let supported = args.iter().any(|a| matches!(a.as_str(),
+            "build" | "b" | "check" | "c" | "test" | "t" | "run" | "r" | "bench" | "rustc"));
+        if !cargo || !supported {
+            return crate::slots::run_with(repo, command, opts);
+        }
+        let mut cmd = command.to_vec();
+        let forward = args.iter().any(|a| a == "--message-format" || a.starts_with("--message-format="));
+        if !forward {
+            cmd.insert(end, "--message-format=json-render-diagnostics".into());
+        }
+        crate::slots::run_piped(repo, &cmd, opts, |stdout| {
+            let mut lines = BufReader::new(stdout);
+            let mut line = Vec::new();
+            let mut messages = true;
+            while lines.read_until(b'\n', &mut line)? > 0 {
+                let mut show = true;
+                if messages {
+                    if let Ok(msg) = serde_json::from_slice::<serde_json::Value>(&line) {
+                        match msg["reason"].as_str() {
+                            Some("compiler-artifact") => {
+                                for file in msg["filenames"].as_array().into_iter().flatten().chain([&msg["executable"]]) {
+                                    if let Some(path) = file.as_str() {
+                                        self.artifacts.insert(crate::procs::fold(Path::new(path)));
+                                    }
+                                }
+                                show = forward;
+                            }
+                            Some("build-finished") => {
+                                messages = false;
+                                show = forward;
+                            }
+                            Some("compiler-message" | "build-script-executed") => show = forward,
+                            _ => {}
+                        }
+                    }
+                }
+                if show {
+                    std::io::stdout().write_all(&line)?;
+                }
+                line.clear();
+            }
+            Ok(())
+        })
+    }
+
+    fn verify(&self, from: &Path) -> Result<()> {
+        for entry in walkdir::WalkDir::new(from).follow_root_links(false) {
+            let entry = entry?;
+            if entry.file_type().is_dir() {
+                continue;
+            }
+            let path = entry.path();
+            let fresh = modified(path).is_some_and(|t| t >= self.since && t <= SystemTime::now());
+            if !entry.file_type().is_file() || !(fresh || self.artifacts.contains(&crate::procs::fold(path))) {
+                anyhow::bail!("{} was not built by this command. It may belong to an earlier build in this slot", path.display());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     repo: &Repo,
     root: &Path,
@@ -402,6 +478,7 @@ pub fn run(
     command: &[String],
     limit: Option<std::time::Duration>,
     extra_env: &[(&str, &str)],
+    taking: bool,
 ) -> Result<(i32, Warm)> {
     // One look at the wire serves the snapshot and, through the times of its
     // uncommitted files, the copy back: a file the wire changed while the
@@ -433,11 +510,13 @@ pub fn run(
     // Compiles here keep their incremental state (see `rustcache`).
     std::env::set_var("XT_KEEP_INCREMENTAL", "1");
     let run_at = if run_at.is_dir() { run_at } else { at.clone() };
-    let code = crate::slots::run_with(
-        repo,
-        command,
-        crate::slots::RunOptions { limit, cwd: Some(&run_at), keep_target_dir: false, extra_env },
-    )?;
+    let opts = crate::slots::RunOptions { limit, cwd: Some(&run_at), keep_target_dir: false, extra_env };
+    let mut outputs = Outputs { since, artifacts: Default::default() };
+    let code = if taking {
+        outputs.build(repo, command, opts)?
+    } else {
+        crate::slots::run_with(repo, command, opts)?
+    };
     let (changed, held) = after_command(&at, &commit, since);
     keep_record(repo, index, held);
     // Back into the wire, unless the wire changed the file meanwhile: an
@@ -454,6 +533,7 @@ pub fn run(
     let mut warm = Warm {
         folder: at.clone(),
         ran_in: run_at,
+        outputs,
         copied: Vec::new(),
         new: Vec::new(),
         skipped: Vec::new(),
@@ -584,7 +664,7 @@ pub fn remove_all(repo: &Repo) -> usize {
 /// run from) or `<path>=<destination>`. Returns what was copied where, for
 /// people. Build output stays in the slot's folder, which the next build of
 /// any wire may overwrite, so this is how a built program is kept.
-pub fn take(from_dir: &Path, to_dir: &Path, spec: &str) -> Result<String> {
+pub fn take(from_dir: &Path, to_dir: &Path, spec: &str, outputs: Option<&Outputs>) -> Result<String> {
     let (what, dest) = match spec.split_once('=') {
         Some((what, dest)) if !what.is_empty() && !dest.is_empty() => (what, Some(dest)),
         _ => (spec, None),
@@ -592,6 +672,9 @@ pub fn take(from_dir: &Path, to_dir: &Path, spec: &str) -> Result<String> {
     let from = from_dir.join(what);
     if !from.exists() {
         anyhow::bail!("`{what}` was not built: {} does not exist", from.display());
+    }
+    if let Some(outputs) = outputs {
+        outputs.verify(&from)?;
     }
     let mut to = to_dir.join(dest.unwrap_or(what));
     // Into a folder, one that exists or one named with a closing slash,

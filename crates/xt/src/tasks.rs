@@ -14,7 +14,7 @@ use crate::repo::{now_unix, stamp, Repo};
 /// to say whether that finished the task (`done`) or not (`doing`).
 pub const STATES: [&str; 5] = ["todo", "doing", "blocked", "landed", "done"];
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Clone, PartialEq)]
 pub struct Task {
     /// `t1`, `t2`, ...
     pub id: String,
@@ -166,16 +166,35 @@ pub fn add(repo: &Repo, title: &str, note: Option<&str>, author: &Author) -> Res
     made.into_inner().context("the task was not saved")
 }
 
+#[derive(Debug)]
+pub struct ClaimConflict {
+    pub id: String,
+    pub owner: String,
+}
+
+impl std::fmt::Display for ClaimConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "task {} is owned by {}. For an agreed handoff use --takeover (MCP takeover: true).", self.id, self.owner)
+    }
+}
+
+impl std::error::Error for ClaimConflict {}
+
 pub struct Change<'a> {
     pub status: Option<&'a str>,
     pub progress: Option<u8>,
     pub note: Option<&'a str>,
     /// Set the owner; `Some("")` clears it.
     pub owner: Option<&'a str>,
+    pub takeover: bool,
 }
 
 /// Change a task's status, progress or owner, and record a log line.
 pub fn update(repo: &Repo, id: &str, change: &Change, author: &Author) -> Result<Task> {
+    update_if(repo, id, change, author, None)
+}
+
+fn update_if(repo: &Repo, id: &str, change: &Change, author: &Author, expected: Option<&Task>) -> Result<Task> {
     if let Some(s) = change.status {
         if !STATES.contains(&s) {
             bail!("status is one of: {}", STATES.join(", "));
@@ -192,7 +211,21 @@ pub fn update(repo: &Repo, id: &str, change: &Change, author: &Author) -> Result
     notes::transact(repo, &format!("task: {id} ({})", author.wire), &|snap| {
         let text = snap.read(&file_of(&id))?.with_context(|| format!("there is no task {id}"))?;
         let mut t = parse(&id, &text);
+        // Both checks must run under the notes transaction, including on retries.
+        if expected.is_some_and(|old| old != &t) {
+            bail!("task {id} changed while the plug ran");
+        }
         let mut said = Vec::new();
+        let owner = change.owner.or_else(|| (change.status == Some("doing")).then_some(author.wire.as_str()));
+        if let Some(next) = owner {
+            let release = next.is_empty() && t.owner == author.wire;
+            if !release && !t.owner.is_empty() && t.owner != next && t.is_open() {
+                if !change.takeover {
+                    return Err(ClaimConflict { id: id.clone(), owner: t.owner }.into());
+                }
+                said.push(format!("taken over from {}", t.owner));
+            }
+        }
         if let Some(s) = change.status {
             if t.status != s {
                 t.status = s.to_string();
@@ -200,10 +233,6 @@ pub fn update(repo: &Repo, id: &str, change: &Change, author: &Author) -> Result
             }
             if s == "done" {
                 t.progress = 100;
-            }
-            // Whoever starts a task owns it, unless it already has an owner.
-            if s == "doing" && t.owner.is_empty() && change.owner.is_none() {
-                t.owner = author.wire.clone();
             }
         }
         if let Some(p) = change.progress {
@@ -213,7 +242,7 @@ pub fn update(repo: &Repo, id: &str, change: &Change, author: &Author) -> Result
                 t.status = "doing".into();
             }
         }
-        if let Some(o) = change.owner {
+        if let Some(o) = owner {
             t.owner = o.to_string();
             said.push(if o.is_empty() { "unassigned".to_string() } else { format!("owner {o}") });
         }
@@ -371,17 +400,19 @@ fn tips_of(repo: &Repo, records: &[crate::repo::WireRecord], owner: &str) -> Vec
 /// task is for its owner or a coordinator to say (`done`, or `doing` again):
 /// a wire may land part of a task. A task its owner had already put at 100%
 /// is closed (`done`) at once. Never fails a plug.
-pub fn note_landing(repo: &Repo, name: &str, commit: &str, before: &str) {
-    let Ok(all) = list(repo) else { return };
+pub fn note_landing(repo: &Repo, author: &Author, commit: &str, before: &str, all: &[Task], advanced: bool) {
+    let name = author.wire.as_str();
     let short = &commit[..commit.len().min(10)];
-    let author = Author::here(Some(repo), name);
     let busy = |t: &&Task| t.status == "doing" || t.status == "blocked";
     let is_ancestor = |a: &str, b: &str| crate::git::git_ok(&repo.main, ["merge-base", "--is-ancestor", a, b]);
     // Other wires with work in progress that this landing brought.
     let records = repo.records();
-    let mut owners: Vec<(String, bool)> = vec![(name.to_string(), false)];
+    let mut owners = Vec::new();
+    if !advanced {
+        owners.push((name.to_string(), false));
+    }
     for t in all.iter().filter(busy) {
-        if owners.iter().any(|(o, _)| *o == t.owner) || t.owner.is_empty() || t.owner == "main" {
+        if t.owner == name || owners.iter().any(|(o, _)| *o == t.owner) || t.owner.is_empty() || t.owner == "main" {
             continue;
         }
         let brought = tips_of(repo, &records, &t.owner)
@@ -405,8 +436,10 @@ pub fn note_landing(repo: &Repo, name: &str, commit: &str, before: &str) {
             true => ("done", format!("{what}; closed, as it was at 100%")),
             false => ("landed", what),
         };
-        let change = Change { status: Some(status), progress: None, note: Some(&line), owner: None };
-        let _ = update(repo, &t.id, &change, &author);
+        let change = Change { status: Some(status), progress: None, note: Some(&line), owner: None, takeover: false };
+        if let Err(e) = update_if(repo, &t.id, &change, author, Some(t)) {
+            eprintln!("crosstalk: left {} unchanged: {e}", t.id);
+        }
     }
     // A removed wire whose work has landed needs remembering no longer.
     for (owner, _) in owners.iter().filter(|(_, removed)| *removed) {

@@ -848,6 +848,26 @@ pub fn run_in(repo: &Repo, command: &[String], limit: Option<Duration>, cwd: Opt
 /// As [`run_in`], with control over `CARGO_TARGET_DIR` and extra environment
 /// variables.
 pub fn run_with(repo: &Repo, command: &[String], opts: RunOptions<'_>) -> Result<i32> {
+    let child = start_command(repo, command, opts, false)?;
+    wait_command(child, &command[0], opts.limit)
+}
+
+/// Read a command's stdout while enforcing the same timeout as a normal build.
+pub fn run_piped(
+    repo: &Repo, command: &[String], opts: RunOptions<'_>,
+    read: impl FnOnce(std::process::ChildStdout) -> Result<()> + Send,
+) -> Result<i32> {
+    let mut child = start_command(repo, command, opts, true)?;
+    let stdout = child.stdout.take().context("missing command output pipe")?;
+    std::thread::scope(|scope| {
+        let reader = scope.spawn(move || read(stdout));
+        let code = wait_command(child, &command[0], opts.limit)?;
+        reader.join().expect("reading build output")?;
+        Ok(code)
+    })
+}
+
+fn start_command(repo: &Repo, command: &[String], opts: RunOptions<'_>, pipe: bool) -> Result<std::process::Child> {
     let (program, args) = command.split_first().context("no command given")?;
     let env = crate::cache::prepare(repo);
     let found = on_path(program);
@@ -861,6 +881,9 @@ pub fn run_with(repo: &Repo, command: &[String], opts: RunOptions<'_>) -> Result
         );
     }
     let apply_env = |c: &mut Command| {
+        if pipe {
+            c.stdout(std::process::Stdio::piped());
+        }
         crate::cache::apply_with(c, &env, opts.keep_target_dir);
         for (k, v) in opts.extra_env {
             c.env(k, v);
@@ -872,7 +895,7 @@ pub fn run_with(repo: &Repo, command: &[String], opts: RunOptions<'_>) -> Result
     if let Some(dir) = opts.cwd {
         cmd.current_dir(dir);
     }
-    let mut child = match cmd.spawn() {
+    let child = match cmd.spawn() {
         Ok(child) => child,
         Err(_) => {
             let mut sh = shell(&command.join(" "));
@@ -883,7 +906,11 @@ pub fn run_with(repo: &Repo, command: &[String], opts: RunOptions<'_>) -> Result
             sh.spawn().with_context(|| format!("could not run {program}"))?
         }
     };
-    let Some(limit) = opts.limit else {
+    Ok(child)
+}
+
+fn wait_command(mut child: std::process::Child, program: &str, limit: Option<Duration>) -> Result<i32> {
+    let Some(limit) = limit else {
         return Ok(child.wait()?.code().unwrap_or(1));
     };
     let began = std::time::Instant::now();

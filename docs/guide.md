@@ -117,7 +117,10 @@ to have them. When the main folder holds one and Git does not track it, every ne
 gets a copy,
 and `xt agents install` (and `xt agents install --refresh`) brings the copies and
 `.claude/settings.local.json` hooks in every existing wire up to date in place without
-touching tracked or uncommitted work. So that a copy
+touching tracked or uncommitted work. Each wire keeps hashes of installed copies
+in its private Git directory. Refresh preserves and reports a differing file if the
+wire edited it or its previous contents are unknown. An existing Claude settings
+file alone does not enable Crosstalk hooks on refresh. So that a copy
 never shows up as uncommitted work, the file's name is added to the repository's
 `.git/info/exclude`, which also hides it from `git status` in the main folder. To
 commit one later, use `git add -f`; a tracked file is left to Git.
@@ -185,6 +188,12 @@ A wire is a real Git worktree on its own branch (`wire/<name>`), so Git, editors
 Claude Code treat it normally. It is made from a **base**: a write-protected copy of
 trunk's files that Git itself wrote once, so line endings and Git LFS content are
 right. `xt wire new <name> --from <branch>` starts from another commit.
+
+Use `--from <wire> --carry <path>` to clone an ignored input from a source wire.
+Crosstalk validates the source, the requested inputs and relative path syntax before
+creating the new wire. If copying or making files editable fails later, the error
+names the existing wire. Inspect it before continuing or dropping it to start over.
+A corrected request can reuse the name after a validation failure.
 
 A wire is for one piece of work, and says what that is: `--description` with 8 to 32
 words at `xt wire new`, or `xt wire describe "<description>"` later. A description
@@ -399,7 +408,9 @@ plays no part:
   left alone. The trunk branch itself is moved to trunk, and the result says so.
 - **Commits made directly on the trunk branch** are not trusted either. They are
   merged with the wire and checked with it; trunk moves only if the checks pass. If
-  they fail, the result says how many such commits were in the merge.
+  they fail, the result reports direct commits since the previous landing.
+  On the first plug, path-limited checks include changes since the trunk branch
+  tip recorded at setup. Without a recorded baseline, all checks run.
 
 A set-up made before the trunk branch was recorded records it at its next plug, from
 the branch the main folder is on at that moment.
@@ -665,7 +676,12 @@ xt task done t1
 - `xt task list` prints the open tasks; `--all` includes finished ones.
 - `xt task show <id>` prints one task with its log of updates.
 - Status is one of `todo`, `doing`, `blocked`, `landed`, `done`. Claiming a task, or
-  setting it to `doing`, makes the current wire its owner.
+  setting it to `doing`, makes the current wire its owner by default.
+  A second wire cannot claim an open assignment without `--takeover`. The owner
+  check and the update happen in the same transaction. For an agreed handoff,
+  run `xt task claim t1 --takeover`. Reassigning with `xt task update t1 --owner
+  beta --takeover` records the previous owner too. The owner can release a task
+  with `--owner ""`. Anyone can pick up a landed task without a takeover.
 - Each task keeps when it was made and last changed, who made it, and who wrote each
   line of its log (see [Who wrote it](#who-wrote-it)).
 - `xt task import <plan.md>` files a written plan's pieces as tasks: the rows of its
@@ -678,7 +694,10 @@ xt task done t1
 - When a wire lands, each task it is working on moves to `landed`, with a log line
   naming the commit. Whether that finished it is for its owner or a coordinator to
   say: `xt task done <id>`, or `xt task claim <id>` to carry on. A task its owner had
-  already put at 100% is closed at once.
+  already put at 100% is closed at once. This applies to the tasks as they stood
+  at submission. Tasks created, claimed, reassigned or edited while waiting or
+  checking stay as they are. If new commits arrived in the submitted wire, its
+  own tasks wait for the next plug.
 - The tasks of other wires whose commits the landing brings to trunk move with it:
   lanes merged into an integration wire land when that wire plugs, and their log line
   names it. This holds for a lane removed after the merge too: removing a wire whose
@@ -906,7 +925,11 @@ path, which keeps its `target` from build to build, whichever wire asked:
   `--take target/debug/app.exe`. `--take <path>=<where>` puts it elsewhere (a `<where>`
   ending in `/` is a folder), and the option can be repeated. Nothing is taken from a
   build that failed, since what is there is from an earlier build, and a path the
-  build did not make fails the command. Do not copy files out of a slot's folder by
+  build did not make fails the command. In a warm slot each file must have been
+  written during this command or appear in Cargo's artifact messages for this
+  invocation. A fresh Cargo cache hit counts. A successful `cargo check` cannot
+  supply an older executable. For a custom command that reuses an existing file
+  without writing it, build in the wire with `--here`. Do not copy files out of a slot's folder by
   hand: the next build there, by any wire, replaces them.
 - `xt build --here -- ...` builds in the wire itself; `xt build --warm -- ...` uses
   the slot's folder for one command where the setting is off. Commands other than
@@ -1160,6 +1183,9 @@ none of the others:
   when that is not in any wire either, every wire linking that folder counts as in
   use until the process ends. A file merely held open through a linked folder is a
   file of the shared base and is not noticed; removing the wire does not disturb it.
+- Removal and plug checks include untracked files even if Git normally hides
+  them with `status.showUntrackedFiles=no`. If Git cannot inspect the work or
+  count unlanded commits, removal stops even with `--force`.
 - It refuses while the wire has uncommitted work. With `--force` that work is saved
   as a checkpoint commit first, and the command prints how to get a file back.
 - Files Git ignores (build output, local settings) are deleted with the wire and are
@@ -1295,7 +1321,7 @@ say which folder it starts servers in.
 | `search` | `xt search`, and `xt index --skipped` | `query`, `what`, `in`, `limit`, `skipped` |
 | `task_list` | `xt task list` and `show` | `all`, `id` |
 | `task_add` | `xt task add` | `title`, `note`, `wire` |
-| `task_update` | `xt task update`, `claim` and `done` | `id`, `status`, `progress`, `note`, `owner`, `wire` |
+| `task_update` | `xt task update`, `claim` and `done` | `id`, `status`, `progress`, `note`, `owner`, `takeover`, `wire` |
 | `wire_drop` | `xt wire drop` | `name`, `dry_run`, `force`, `stop_orphans`, `keep`, `allow_large_keep`, `scratch`, `group`, `when_free` |
 | `wire_checks` | `xt wire checks` | `add`, `remove`, `wire` |
 | `scratch_add` | `xt scratch add` | `path`, `wire` |
@@ -1304,12 +1330,22 @@ say which folder it starts servers in.
 A tool that acts on one wire uses the wire the server was started in. `wire` names
 another, so the tools also work when the session started in the main folder. The
 tools that write (`wire_new`, `wire_describe`, `note_add`, `task_add`,
-`task_update`) also take `model`, `session` and `transcript`, which are recorded with
+`task_update`, `plug`) also take `model`, `session` and `transcript`, which are recorded with
 what they write. Given once, they are kept for the rest of the connection, as
 `xt whoami` keeps them for a shell.
 
-A plug that did not land (a conflict, a failed check) and a sync that left conflicts
-come back as error results, as the commands report them with their exit codes.
+Every tool returns readable text, `isError` and `structuredContent.state`.
+The default states are `ok` and `error`. An explicit unknown wire is an error.
+Omit `wire` to sign notes and task changes from the current folder.
+
+| Tool | Reading the result |
+|---|---|
+| `plug` preview | Set `dry_run: true`. Both `with` and `run_checks: true` require it. `ready` means the merge is clean and no checks ran. `passed` means the requested checks ran successfully. `preview` holds file lists, planned checks and results. |
+| `plug` landing | Only `landed` advanced trunk. The result includes the commit, checks and disposition of the wire. `up_to_date` means there was nothing new to land. The landing records the calling agent's identity. |
+| `plug` failure | Conflicts and failed checks set `isError` with `conflict` or `failed`, including in previews. Preview also reports `uncommitted` or `unknown` if it cannot establish a clean merge. |
+| `wire_new` | `created` includes the wire, branch and path. `incomplete` is an error with the same details. Inspect the existing wire before retrying. |
+| `wire_drop` | A dry run reports `ready` or `blocked`. Check `blocked` and `errors` for the affected wires. An immediate successful removal reports `removed`. |
+| `task_list`, `task_add`, `task_update` | Read `tasks` for a list or `task` for an individual task. Claim with `status: "doing"`. An ownership conflict returns `owned` with the current `owner` and task `id`. Pass `takeover: true` only for an agreed handoff. |
 
 Not offered as tools, on purpose: `xt build` and `xt lock` run commands, so agents run
 them in a shell; set-up and housekeeping (`init`, `agents`, `volume`, `gc`, `golden`,
@@ -1475,7 +1511,7 @@ and letter works with the existing settings; bases are rebuilt when next needed.
 | `xt search <words>` | Finds words and declared names in trunk, every wire and the notes. `--what`, `--in`, `--limit` |
 | `xt index` | Brings the search index up to date and shows what it holds. `--rebuild`, `--skipped` |
 | `xt note add` / `list` / `show` / `search` | Shared notes |
-| `xt task add` / `list` / `show` / `update` / `claim` / `done` / `import` | Tasks with status, owner, progress, times and authors |
+| `xt task add` / `list` / `show` / `update` / `claim` / `done` / `import` | Tasks with status, owner, progress, times and authors. `claim` and `update` accept `--takeover` for handoffs |
 | `xt feedback guide` / `add` / `list` / `show` / `report` / `mark` | Feedback on Crosstalk from agents, where the owner has turned it on: how to write it, writing it (`--kind`, `--about`, `--same-as <id>`), the entries (`--all` includes resolved ones), the owner's Markdown report of new entries (`--out <file>`, `--all`), and marking entries `read`, `resolved` (`--in <version>`, `--note`) or `open` |
 | `xt web` | Writes the read-only page of tasks, wires and notes and prints its path. `--open` |
 | `xt checkpoint` | Saves uncommitted work. `--restore`, `--all` |
