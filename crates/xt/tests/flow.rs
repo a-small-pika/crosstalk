@@ -3671,7 +3671,9 @@ fn a_new_wire_says_what_it_is_doing_and_a_light_one_skips_the_seed_list() {
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{}", text(&out));
     assert!(said.contains("making wire alpha at") && !said.contains("(0.0 s)"), "{said}");
-    assert!(said.contains("seed list's files cloned ("), "{said}");
+    // A stage that takes no time is not timed, so on a quick machine only
+    // its start may show.
+    assert!(said.contains("cloning the seed list's files"), "{said}");
     assert!(!String::from_utf8_lossy(&out.stdout).contains("making wire"), "the summary stays on stdout");
 
     // A light wire gets neither the seed list's files nor build output;
