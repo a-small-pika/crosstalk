@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -3503,6 +3503,60 @@ fn a_flaky_check_is_told_from_a_failing_one_and_still_does_not_land() {
     assert!(again.contains("it also failed in this wire's last plug that ran it"), "{again}");
     assert!(!again.contains("likely on trunk"), "{again}");
     assert!(lab.ok(&lab.repo, &["doctor"]).contains("failed in 2 of the last 2 plugs"));
+}
+
+#[test]
+fn a_build_that_says_nothing_has_a_lease_and_a_killed_one_frees_its_slot() {
+    let lab = Lab::new("lease");
+    let set = lab.ok(&lab.repo, &["init", "--build-slots", "1", "--build-lease", "2s"]);
+    assert!(set.contains("Build lease: a build without `--max-hold` is stopped after"), "{set}");
+    let slow: &[&str] = if cfg!(windows) { &["ping", "-n", "30", "127.0.0.1"] } else { &["sleep", "30"] };
+    let last = |out: &Output| String::from_utf8_lossy(&out.stderr).trim_end().lines().last().unwrap_or_default().to_string();
+
+    // A command with no history gets the repository's lease, and is stopped
+    // at it with a word on how to give it longer.
+    let started = std::time::Instant::now();
+    let out = Command::new(env!("CARGO_BIN_EXE_xt")).current_dir(&lab.repo).arg("build").arg("--").args(slow).output().unwrap();
+    assert_eq!(out.status.code(), Some(124), "{}", text(&out));
+    assert!(last(&out).contains("xt build: STOPPED at its lease (exit 124)"), "{}", text(&out));
+    assert!(last(&out).contains("`--max-hold <time>`"), "{}", text(&out));
+    assert!(started.elapsed().as_secs() < 20, "the command was not stopped at its lease");
+    assert!(lab.ok(&lab.repo, &["build", "--queue"]).contains("all 1 free"));
+
+    // `--max-hold none` opts out.
+    let pause: &[&str] = if cfg!(windows) { &["ping", "-n", "4", "127.0.0.1"] } else { &["sleep", "3"] };
+    let out = Command::new(env!("CARGO_BIN_EXE_xt"))
+        .current_dir(&lab.repo)
+        .args(["build", "--max-hold", "none", "--"])
+        .args(pause)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+
+    // A build whose `xt build` is killed (its agent stopped, its terminal
+    // closed) frees the slot at once, and its command does not run on.
+    let mut held = Command::new(env!("CARGO_BIN_EXE_xt"))
+        .current_dir(&lab.repo)
+        .args(["build", "--max-hold", "none", "--"])
+        .args(slow)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let busy = (0..50).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        lab.ok(&lab.repo, &["build", "--queue"]).contains("1 of 1 in use")
+    });
+    assert!(busy, "the build never took its slot");
+    held.kill().unwrap();
+    let _ = held.wait();
+    let free = (0..25).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        lab.ok(&lab.repo, &["build", "--queue"]).contains("all 1 free")
+    });
+    assert!(free, "{}", lab.ok(&lab.repo, &["build", "--queue"]));
+    let quick = lab.xt(&lab.repo, &["build", "--", "git", "--version"]);
+    assert!(quick.status.success(), "{}", text(&quick));
 }
 
 #[cfg(windows)]

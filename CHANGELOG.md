@@ -3,6 +3,22 @@
 Crosstalk is a preview. Versions before 1.0 may change commands and the layout of
 `.git\crosstalk` between minor versions; the notes below say when one does.
 
+## 0.18.1
+
+No build holds a build slot for ever.
+
+- **A lease for every build.** A build without `--max-hold` may hold its slot for
+  three times its command's usual time and 10 minutes more (at least 30 minutes), or
+  2 hours for a command with no history of its own. One still running then is taken
+  to hang: it is stopped with everything it started, says `STOPPED at its lease (exit
+  124)` with how to give it longer, and its slot goes to the next in line.
+  `--max-hold <time>` sets its own limit as before, and `--max-hold none` asks for
+  none. `xt init --build-lease <time|off>` sets the lease for commands with no
+  history, or turns leases off.
+- `xt build --queue` and the wait lines name a lease as one, beside `--max-hold`.
+- A build that fails, ends on an error or is killed frees its slot as it ends, as
+  before; this is now tested, with the killed build's command stopped too.
+
 ## 0.18.0
 
 Quicker wires that say what they are doing, and build time estimates that hold up.

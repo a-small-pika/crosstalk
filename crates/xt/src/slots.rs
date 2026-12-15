@@ -49,6 +49,9 @@ pub struct Job {
     /// Maximum hold time (`--max-hold`), in seconds, when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_hold: Option<u64>,
+    /// `max_hold` is a lease Crosstalk gave, not one the build asked for.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lease: bool,
     /// The whole command, as a fingerprint: what its history is kept by.
     /// `what` is cut for reading, and two commands that start alike must
     /// not share a history.
@@ -69,7 +72,65 @@ impl Job {
         let key = key_of(what);
         let what: String = what.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(70).collect();
         let session = Some(crate::ident::Author::here(None, who).session).filter(|s| s != crate::ident::NOT_GIVEN);
-        Job { pid: std::process::id(), who: who.to_string(), what, since: now_unix(), exclusive: false, session, max_hold: None, key }
+        Job { pid: std::process::id(), who: who.to_string(), what, since: now_unix(), exclusive: false, session, max_hold: None, lease: false, key }
+    }
+
+    /// What its limit on holding a slot is called: the one it asked for, or
+    /// the lease it was given.
+    fn hold_word(&self) -> &'static str {
+        match self.lease {
+            true => "lease",
+            false => "max-hold",
+        }
+    }
+}
+
+/// Set once a build of this process is given a lease, not a limit it asked
+/// for: one `xt build` runs one command.
+static LEASED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn leased() -> bool {
+    LEASED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A lease when the repository sets none: for a command with no history.
+const LEASE_DEFAULT_SECS: u64 = 2 * 3600;
+/// The shortest lease a command with history gets.
+const LEASE_MIN_SECS: u64 = 30 * 60;
+
+/// How long a build of `what` may hold its slot when it does not say: three
+/// times its command's usual time and 10 minutes more, at least 30 minutes;
+/// for a command with no history of its own, the repository's lease (2 hours
+/// unless `xt init --build-lease` says otherwise). `None` when the repository
+/// turned leases off. A guess from similar commands is not history enough
+/// to stop a build by.
+pub fn lease_for(repo: &Repo, what: &str) -> Option<Duration> {
+    let secs = lease_secs(repo.cfg.build_lease_secs, usual(&history(repo), &Job::new("", what), 1))?;
+    LEASED.store(true, std::sync::atomic::Ordering::Relaxed);
+    Some(Duration::from_secs(secs))
+}
+
+fn lease_secs(configured: Option<u64>, usual: Option<Usual>) -> Option<u64> {
+    let ceiling = match configured {
+        Some(0) => return None,
+        Some(secs) => secs,
+        None => LEASE_DEFAULT_SECS,
+    };
+    Some(match usual {
+        Some(u) if !u.guess => (u.secs * 3 + 600).max(LEASE_MIN_SECS),
+        _ => ceiling,
+    })
+}
+
+/// The repository's lease, in words.
+pub fn describe_lease(repo: &Repo) -> String {
+    match repo.cfg.build_lease_secs {
+        Some(0) => "off: a build without `--max-hold` holds its slot for as long as it runs".to_string(),
+        secs => format!(
+            "a build without `--max-hold` is stopped after three times its usual time and 10 minutes more (at \
+             least 30 minutes), or after {} for a command with no history",
+            span(secs.unwrap_or(LEASE_DEFAULT_SECS))
+        ),
     }
 }
 
@@ -174,6 +235,12 @@ pub fn last_of(repo: &Repo, who: &str) -> Option<Past> {
 pub fn verdict(code: i32, seconds: u64, limited: bool) -> String {
     match code {
         0 => format!("crosstalk: xt build: passed (exit 0) after {}", span(seconds)),
+        124 if limited && leased() => format!(
+            "crosstalk: xt build: STOPPED at its lease (exit 124) after {}: far longer than this command takes, so it \
+             was taken to hang, and its slot is free for others. If it needs longer, give it `--max-hold <time>` \
+             (or `--max-hold none`)",
+            span(seconds)
+        ),
         124 if limited => format!("crosstalk: xt build: STOPPED at its --max-hold (exit 124) after {}", span(seconds)),
         code => format!("crosstalk: xt build: FAILED (exit {code}) after {}", span(seconds)),
     }
@@ -433,6 +500,7 @@ fn collapse_running(busy: &[Job]) -> Vec<(Job, usize)> {
             existing.exclusive |= job.exclusive;
             if existing.max_hold.is_none() {
                 existing.max_hold = job.max_hold;
+                existing.lease = job.lease;
             }
         } else {
             out.push((job.clone(), 1));
@@ -479,7 +547,7 @@ fn summarize_running(busy: &[Job], count: usize, skip_pid: Option<u32>) -> Strin
         .filter(|(j, _)| skip_pid != Some(j.pid))
         .map(|(j, slots)| {
             let cmd = short_cmd(&j.what, 50);
-            let hold = j.max_hold.map(|h| format!(", max-hold {}", span(h))).unwrap_or_default();
+            let hold = j.max_hold.map(|h| format!(", {} {}", j.hold_word(), span(h))).unwrap_or_default();
             if j.exclusive || slots > 1 {
                 let held = if slots >= count { format!("{slots} slots") } else { format!("{slots}/{count} slots") };
                 format!("{} (exclusive, {held}, {cmd}, {}{hold})", j.who, minutes(j.since))
@@ -560,7 +628,7 @@ fn estimate_wait(busy: &[Job], line: &[(String, Job)], ticket_name: &str, count:
                 return None;
             }
             return Some(match bounded_only || at_most {
-                true => format!("; starts within {}{}", span(secs), if bounded_only { " (max-hold)" } else { "" }),
+                true => format!("; starts within {}{}", span(secs), if bounded_only { " (by max-hold or lease)" } else { "" }),
                 false => format!("; starts in about {}", span(secs)),
             });
         }
@@ -590,7 +658,7 @@ pub fn describe(repo: &Repo) -> String {
     let details = |job: &Job| {
         let orphan = procs.iter().find(|p| p.pid == job.pid).is_some_and(|me| crate::procs::is_orphan(me, &procs));
         let session = job.session.as_ref().map(|s| format!(", session {}", short_session(s))).unwrap_or_default();
-        let hold = job.max_hold.map(|h| format!(", max-hold {}", span(h))).unwrap_or_default();
+        let hold = job.max_hold.map(|h| format!(", {} {}", job.hold_word(), span(h))).unwrap_or_default();
         format!(
             "(pid {}, {}{hold}{session}{})",
             job.pid,
@@ -610,9 +678,11 @@ pub fn describe(repo: &Repo) -> String {
         let about = if est.is_some_and(|u| u.guess) { "roughly" } else { "about" };
         match (est.map(|u| u.secs), job.max_hold) {
             (Some(u), _) if u > ran => format!("  [{about} {} left; usually {}]", span(u - ran), span(u)),
-            (Some(u), Some(h)) => format!("  [over its usual {}; up to {} left on max-hold]", span(u), span(h.saturating_sub(ran))),
+            (Some(u), Some(h)) => {
+                format!("  [over its usual {}; up to {} left on {}]", span(u), span(h.saturating_sub(ran)), job.hold_word())
+            }
             (Some(u), None) => format!("  [over its usual {}]", span(u)),
-            (None, Some(h)) => format!("  [up to {} left on max-hold]", span(h.saturating_sub(ran))),
+            (None, Some(h)) => format!("  [up to {} left on {}]", span(h.saturating_sub(ran)), job.hold_word()),
             (None, None) => String::new(),
         }
     };
@@ -695,6 +765,7 @@ pub fn acquire_all(repo: &Repo, who: &str, what: &str, max_hold: Option<Duration
     let mut job = Job::new(who, what);
     job.exclusive = true;
     job.max_hold = max_hold.map(|d| d.as_secs());
+    job.lease = job.max_hold.is_some() && leased();
     let also_mine = |j: &Job| j.exclusive && j.who == who && j.pid != job.pid;
     if running(repo).iter().any(also_mine) || waiting(repo).iter().any(|(_, j)| also_mine(j)) {
         bail!(
@@ -770,6 +841,7 @@ pub fn acquire_slot_with(
     let count = repo.build_slots();
     let mut job = Job::new(who, what);
     job.max_hold = max_hold.map(|d| d.as_secs());
+    job.lease = job.max_hold.is_some() && leased();
     let order: Vec<usize> = prefer.filter(|p| *p < count).into_iter().chain((0..count).filter(|i| Some(*i) != prefer)).collect();
     let take = |job: &Job| -> Result<Option<Slot>> {
         for &i in &order {
@@ -1118,7 +1190,8 @@ fn wait_command(mut child: std::process::Child, program: &str, limit: Option<Dur
         if began.elapsed() > limit {
             kill_tree(child.id());
             let _ = child.wait();
-            eprintln!("crosstalk: stopped `{program}`: it ran longer than {} seconds (--max-hold).", limit.as_secs());
+            let why = if leased() { "its lease on the build slot" } else { "--max-hold" };
+            eprintln!("crosstalk: stopped `{program}`: it ran longer than {} seconds ({why}).", limit.as_secs());
             return Ok(STOPPED);
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -1171,6 +1244,24 @@ mod tests {
     }
 
     #[test]
+    fn a_build_that_says_nothing_is_given_a_lease_by_its_history() {
+        let known = |secs| Some(Usual { secs, guess: false });
+        // Three times its usual time and 10 minutes more, at least 30 minutes.
+        assert_eq!(lease_secs(None, known(40 * 60)), Some(130 * 60));
+        assert_eq!(lease_secs(None, known(15)), Some(30 * 60));
+        // No history of its own, or only a guess from similar commands: the
+        // repository's lease, 2 hours unless it says otherwise.
+        assert_eq!(lease_secs(None, None), Some(2 * 3600));
+        assert_eq!(lease_secs(None, Some(Usual { secs: 10, guess: true })), Some(2 * 3600));
+        assert_eq!(lease_secs(Some(5400), None), Some(5400));
+        // History outweighs the repository's lease: a build known to take
+        // 2 hours is not stopped at 90 minutes.
+        assert_eq!(lease_secs(Some(5400), known(7200)), Some(22_200));
+        // Off.
+        assert_eq!(lease_secs(Some(0), known(60)), None);
+    }
+
+    #[test]
     fn wait_lines_collapse_exclusive_holds_and_estimate_from_max_hold() {
         let now = now_unix();
         let make = |pid, who: &str, what: &str, exclusive, max_hold| Job {
@@ -1181,6 +1272,7 @@ mod tests {
             exclusive,
             session: None,
             max_hold,
+            lease: false,
             key: String::new(),
         };
         let busy = vec![
@@ -1209,6 +1301,7 @@ mod tests {
             exclusive: false,
             session: None,
             max_hold: None,
+            lease: false,
             key: String::new(),
         };
         // It usually takes 30 s and has run for 60: nothing says when it ends.

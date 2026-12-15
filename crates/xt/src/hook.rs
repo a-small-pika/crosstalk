@@ -1614,7 +1614,9 @@ that shares disk space with the others. Finished work reaches trunk only through
 - A run that needs the machine to itself, such as a timing, goes through
   `xt build --exclusive -- <command>`. It waits its turn, then holds every slot, so
   every other build waits for it: keep it short, or add `--max-hold 10m` to have it
-  stopped after that long. A wire may have one exclusive run in the line at a time.
+  stopped after that long. Every build without `--max-hold` has a lease of three
+  times its usual time (2 hours with no history): one that needs longer says
+  `--max-hold <time>`. A wire may have one exclusive run in the line at a time.
   It ends by saying whether other processes loaded the machine meanwhile
   (`contaminated: 18% CPU from other processes ...`): do not compare a contaminated
   timing with a clean one; run it again.

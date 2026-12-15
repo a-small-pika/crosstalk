@@ -62,6 +62,12 @@ pub struct Config {
     /// Seconds a single check may run before it is stopped. 0 means 30 minutes.
     #[serde(default)]
     pub check_timeout_secs: u64,
+    /// How long `xt build` may hold a build slot when it does not say
+    /// (`--max-hold`), for a command with no history; one with history gets
+    /// three times its usual time and 10 minutes more, at least 30 minutes.
+    /// `None` means 2 hours; `Some(0)` turns the lease off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_lease_secs: Option<u64>,
     /// The virtual disk file that holds the wires, when there is one. It is
     /// re-attached on demand, because Windows forgets it at every reboot.
     #[serde(default)]
@@ -508,6 +514,7 @@ impl Repo {
             keep: Vec::new(),
             build_slots: 0,
             check_timeout_secs: 0,
+            build_lease_secs: None,
             volume_file: None,
             trunk_branch: String::new(),
             initial_trunk: None,

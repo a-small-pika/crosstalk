@@ -146,6 +146,13 @@ enum Cmd {
         /// Seconds one check may run before it is stopped (default: 1800).
         #[arg(long)]
         check_timeout: Option<u64>,
+        /// How long a build may hold a build slot when it gives no
+        /// `--max-hold` and its command has no history, as 90m or 2h (the
+        /// default); `off` lets such builds hold a slot for as long as they
+        /// run. A command with history may hold one for three times its
+        /// usual time and 10 minutes more, and at least 30 minutes.
+        #[arg(long, value_name = "TIME|off")]
+        build_lease: Option<String>,
         /// The virtual disk file holding the wires; re-attached when missing.
         #[arg(long)]
         volume_file: Option<PathBuf>,
@@ -368,8 +375,12 @@ enum Cmd {
         #[arg(long)]
         exclusive: bool,
         /// Stop the command if it is still running after this long, as 90s,
-        /// 10m or 2h. It then exits with 124.
-        #[arg(long, value_name = "TIME")]
+        /// 10m or 2h. It then exits with 124. Without it, the build has a
+        /// lease: three times its command's usual time and 10 minutes more
+        /// (at least 30 minutes), or 2 hours for a command with no history
+        /// (`xt init --build-lease`). `none` holds the slot for as long as
+        /// the command runs.
+        #[arg(long, value_name = "TIME|none")]
         max_hold: Option<String>,
         /// Run in this wire itself, not in the build slot's warm folder.
         #[arg(long, conflicts_with = "warm")]
@@ -1106,6 +1117,7 @@ fn run() -> Result<i32> {
             keep,
             build_slots,
             check_timeout,
+            build_lease,
             volume_file,
             trunk_branch,
             cache_dir,
@@ -1284,10 +1296,17 @@ fn run() -> Result<i32> {
             if let Some(t) = check_timeout {
                 repo.cfg.check_timeout_secs = t;
             }
+            if let Some(lease) = &build_lease {
+                repo.cfg.build_lease_secs = Some(match lease.trim() {
+                    "off" | "none" | "0" => 0,
+                    text => slots::parse_duration(text)?.as_secs(),
+                });
+                println!("Build lease: {}.", slots::describe_lease(&repo));
+            }
             if let Some(v) = volume_file {
                 repo.cfg.volume_file = Some(v);
             }
-            if repo.initialised || check_timeout.is_some() || repo.cfg.volume_file.is_some() || cache_dir.is_some() {
+            if repo.initialised || check_timeout.is_some() || build_lease.is_some() || repo.cfg.volume_file.is_some() || cache_dir.is_some() {
                 std::fs::create_dir_all(&repo.state)?;
                 repo.save_config()?;
             }
@@ -2539,7 +2558,13 @@ fn run() -> Result<i32> {
                 }
                 return Ok(0);
             }
-            let limit = max_hold.as_deref().map(slots::parse_duration).transpose()?;
+            // How long the build may hold its slots: what it asked for, or a
+            // lease, so that a build that hangs does not hold one for ever.
+            let limit = match max_hold.as_deref().map(str::trim) {
+                Some("none" | "off") => None,
+                Some(text) => Some(slots::parse_duration(text)?),
+                None => slots::lease_for(&repo, &command.join(" ")),
+            };
             // If this process is killed, the build must not outlive its slot.
             let tie = procs::Tie::new();
             if warm_up {

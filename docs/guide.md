@@ -80,6 +80,7 @@ xt init --wires-root X:\myrepo\w --xt-dir X:\myrepo\xt --link-auto --volume-file
 | `--check-when "<paths>" "<command>"` | A check that runs only when a plug changes files under the paths, which are separated by commas. Repeat it for more. See [The plug queue](#the-plug-queue) |
 | `--own "<path>"` | A path programs write to inside a linked folder, made real in every new wire. Repeat it for more; `none` clears the list. See [Making files editable](#making-files-editable-xt-own) |
 | `--check-timeout` | Seconds one check may run before it is stopped. Default 1800 |
+| `--build-lease` | How long a build without `--max-hold` may hold a build slot when its command has no history, as `90m` or `2h` (the default); `off` turns leases off. A command with history gets three times its usual time and 10 minutes more, at least 30 minutes |
 | `--build-slots` | How many heavy builds may run at once. Default: one per 16 CPU cores |
 | `--trunk-branch` | The branch plugs land on. Default: the branch the main folder is on when you first run `xt init` |
 | `--drop-after-plug on\|off` | Remove each wire once it has landed (default for new repositories), or keep it. See [The plug queue](#the-plug-queue) |
@@ -779,7 +780,7 @@ of it. The number of slots defaults to one per 16 CPU cores, which is two on a
 
 `xt build` ends with one line that says how the command ended, after everything else
 it prints: `crosstalk: xt build: passed (exit 0) after 35 s`, `FAILED (exit 101) after
-2 min`, or `STOPPED at its --max-hold (exit 124)`. Its exit code is the command's. Run
+2 min`, or `STOPPED at its --max-hold (exit 124)` (or `at its lease`). Its exit code is the command's. Run
 it with nothing after it: in `xt build -- cargo test | tail`, the shell reports the
 exit code of `tail`, and `head` cuts the last line off. Claude Code's hook says so
 when a build failed inside a command that did not.
@@ -795,6 +796,20 @@ were already running have ended. Every other build waits while it runs, so:
   if it is still running after that long. `xt build` then exits with 124. The option
   works without `--exclusive` too.
 
+No build holds a slot for ever. A build without `--max-hold` has a lease: three
+times the usual time of its command and 10 minutes more, at least 30 minutes, or
+2 hours for a command with no history of its own. A build still running at the end of
+its lease is taken to hang. It is stopped like one past its `--max-hold`, says
+`STOPPED at its lease (exit 124)`, and its slot goes to the next in line. A build
+that needs longer than that says so with `--max-hold 6h`, or `--max-hold none` for
+no limit. `xt init --build-lease 4h` sets the lease for commands with no history,
+and `xt init --build-lease off` turns leases off.
+
+A slot is a lock held by the `xt build` process itself, so a build that fails, an
+`xt build` that ends on an error, and one that is killed (its agent stopped, its
+terminal closed) all free their slot as they end, and what they started is stopped
+with them.
+
 `xt build --queue` names the process behind each line and the agent session that
 asked for it, and says when whatever started that process has ended. A slot is never
 left behind by a process that died, but a command can outlive the shell or agent that
@@ -804,7 +819,7 @@ from a build somebody is waiting for.
 Every build is timed and kept (`builds.jsonl` in Crosstalk's state). The queue — and
 the wait line while `xt build` waits, printed at most once a minute with one entry per
 job rather than one per slot — then says how long each running build usually takes (or
-its `--max-hold` upper bound) and how long it has left, and when each waiter should
+its `--max-hold` or lease, as an upper bound) and how long it has left, and when each waiter should
 start. An agent can decide from it whether to wait or do something else first.
 
 How an estimate is made:
@@ -1568,7 +1583,7 @@ and letter works with the existing settings; bases are rebuilt when next needed.
 | `xt whoami` | Shows, or with `--model`, `--session`, `--transcript` keeps, who is recorded as writing. `--env` prints `XT_*` lines |
 | `xt sync` | Merges the latest trunk into the wire; in the main folder, brings the folder up to trunk. `--from <wire, branch or commit>` merges that instead |
 | `xt own <path>...` | Makes protected paths editable. `--deep`, `--for <ref>` |
-| `xt build -- <command>` | Runs a command in a build slot, in the order asked; with warm builds on, `cargo` from a wire runs in the slot's warm folder, and `--take <path>[=<where>]` copies a built file into the wire. Ends with a line saying how the command ended and naming the files copied back into the wire. `--queue` shows the line with time estimates; `--exclusive` takes every slot and reports other processes' load; `--max-hold <time>` stops a command that runs too long; `--here`, `--warm`, `--warm-up`; `--trim` and `--trim-all` trim the slots' warm folders; `--repo <folder>` from outside the repository |
+| `xt build -- <command>` | Runs a command in a build slot, in the order asked; with warm builds on, `cargo` from a wire runs in the slot's warm folder, and `--take <path>[=<where>]` copies a built file into the wire. Ends with a line saying how the command ended and naming the files copied back into the wire. `--queue` shows the line with time estimates; `--exclusive` takes every slot and reports other processes' load; `--max-hold <time>` stops a command that runs too long, and without it a lease from the command's usual time stops one that hangs (`--max-hold none`: no limit); `--here`, `--warm`, `--warm-up`; `--trim` and `--trim-all` trim the slots' warm folders; `--repo <folder>` from outside the repository |
 | `xt lock <name> -- <command>` | Runs a command while holding a named lock |
 | `xt search <words>` | Finds words and declared names in trunk, every wire and the notes. `--what`, `--in`, `--limit` |
 | `xt index` | Brings the search index up to date and shows what it holds. `--rebuild`, `--skipped` |
