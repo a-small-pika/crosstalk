@@ -3506,6 +3506,25 @@ fn a_flaky_check_is_told_from_a_failing_one_and_still_does_not_land() {
 }
 
 #[test]
+fn interactive_views_need_a_terminal_and_only_open_for_what_lists_or_shows() {
+    let lab = Lab::new("views");
+    lab.ok(&lab.repo, &["init"]);
+    // The tests' output is a pipe: the views say so rather than draw.
+    for args in [&["-i"][..], &["task", "list", "--interactive"], &["feedback", "show", "f1", "-i"], &["build", "--queue", "-i"]] {
+        let out = lab.xt(&lab.repo, args);
+        assert!(!out.status.success(), "{args:?}: {}", text(&out));
+        assert!(text(&out).contains("shows views in a terminal, and this is not one"), "{args:?}: {}", text(&out));
+    }
+    // A command that changes something is never quietly skipped for views.
+    let out = lab.xt(&lab.repo, &["task", "add", "Write the guide for views", "-i"]);
+    assert!(!out.status.success() && text(&out).contains("this command does something"), "{}", text(&out));
+    assert!(lab.ok(&lab.repo, &["task", "list"]).contains("No tasks yet"), "nothing was added");
+    // Without a command or `-i`, xt says how it is used, as before.
+    let bare = lab.xt(&lab.repo, &[]);
+    assert!(!bare.status.success() && text(&bare).contains("Usage:"), "{}", text(&bare));
+}
+
+#[test]
 fn a_build_that_says_nothing_has_a_lease_and_a_killed_one_frees_its_slot() {
     let lab = Lab::new("lease");
     let set = lab.ok(&lab.repo, &["init", "--build-slots", "1", "--build-lease", "2s"]);

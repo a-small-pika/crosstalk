@@ -833,7 +833,9 @@ How an estimate is made:
   it started. Once 50 runs that had company say how much slower that makes a build in
   this repository, estimates allow for it (at most half again per extra build).
 - **A guess, said to be one.** A command that has never run is estimated from runs of
-  the same program and first two arguments, as "takes roughly", not "about".
+  the same program and first two arguments that are not options (so
+  `pwsh -NoProfile -File a.ps1` is guessed from `a.ps1`'s runs, never `b.ps1`'s), as
+  "takes roughly", not "about".
 - **Checked against what happened.** Each run is kept with what the queue would have
   said, and `xt build --queue` ends with how close the last day's estimates came.
 
@@ -1135,6 +1137,33 @@ its own: the same branch, its uncommitted work saved as a checkpoint and put bac
 and the ignored files the keep list or `--keep` names copied over. The old folder is
 removed at the end; nothing is moved while anything uses it. `--dry-run` shows what
 would be carried and what left behind.
+
+### Views for people: `xt --interactive`
+
+What commands print is written for agents: complete, dense, one fact after another.
+`xt --interactive` (or `xt -i`) shows the same things as views in the terminal for a
+person to look through. It changes nothing, and commands without it print as before.
+
+- **Seven tabs**: Status (as `xt status` says it), Wires, Tasks, Notes, Feedback,
+  Builds (what runs, what waits, and the last 300 finished builds) and Landings (the
+  last 200 plugs that reached the checks, with each check's time).
+- **A list and the line it holds.** Each tab is a list. With room, the selected line
+  is shown in full beside it; Enter or a click on a selected line opens it on the whole
+  screen, and Esc or a right-click goes back.
+- **Keys**: ← → or 1 to 7 change tabs, ↑ ↓, Page Up, Page Down, Home and End move and
+  scroll, `/` filters the list by any text in it, `a` shows settled lines too
+  (finished tasks, resolved feedback), `r` reads everything again and `q` quits.
+  Ctrl-L redraws the screen.
+- **The mouse**: click a tab or a line, and scroll with the wheel over the list or over
+  the line beside it.
+- **Up to date.** Everything is read again every 15 seconds on a thread of its own, so
+  the views never wait for Git; the top line says how long ago they were read.
+- **Opens where you ask.** With a command that lists or shows, it opens there:
+  `xt wire list -i`, `xt task list -i`, `xt task show t4 -i`, `xt note show <topic>
+  -i`, `xt feedback list -i`, `xt feedback show f12 -i`, `xt build --queue -i`. With a
+  command that changes something it refuses, rather than skip the change.
+
+It needs a terminal: with its output in a pipe or a file, it says so and does nothing.
 
 ### Seeing what is going on
 
@@ -1564,6 +1593,7 @@ and letter works with the existing settings; bases are rebuilt when next needed.
 
 | Command | What it does |
 |---|---|
+| `xt --interactive` (`-i`) | Shows the wires, tasks, notes, feedback, builds and landings as views to scroll, filter and open with the keys or the mouse. With `status`, `wire list`, `task list`/`show`, `note list`/`show`, `feedback list`/`show` or `build --queue`, opens there |
 | `xt init [options]` | Sets up a repository, or changes its settings. `--check`, `--check-when`, `--add-check`, `--add-check-when`, `--remove-check <n or command>`, `--check-order fastest\|given`, `--own`, `--add-own`, `--remove-own`, `--keep`, `--keep-limit-gb`, `--seed`, `--cache-dir <folder or none>`, `--feedback on\|off`; `--show` prints the setup as one command |
 | `xt agents install` / `print` / `instructions` / `guide` | Connects agents, shows the hook settings, prints the `AGENTS.md` section, or prints the details for agents. `--mcp`, `--antigravity`, `--instructions`, `--shared`, `--refresh` (refreshes existing integrations and every existing wire in place) |
 | `xt wire new <name>` | Creates a wire, saying each stage as it goes. `--description "<8 to 32 words>"`, `--from <wire, branch or commit>`, `--carry <path>`, `--own <path>`, `--verify`, `--full`, `--no-build-output`, `--light` (no build output and no seed list) |

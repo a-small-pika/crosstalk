@@ -31,6 +31,7 @@ mod symbols;
 mod tasks;
 mod trace;
 mod trunkcheck;
+mod tui;
 mod update;
 mod volume;
 mod warm;
@@ -44,8 +45,20 @@ use std::path::{Path, PathBuf};
 use repo::{human, Repo, Tier};
 
 #[derive(Parser)]
-#[command(name = "xt", version, about = "Crosstalk: copy-on-write wires for many agents on one Git repository")]
+#[command(
+    name = "xt",
+    version,
+    about = "Crosstalk: copy-on-write wires for many agents on one Git repository",
+    arg_required_else_help = true
+)]
 struct Cli {
+    /// For people: show the wires, tasks, notes, feedback, builds and
+    /// landings as views to scroll, filter and open, with the keys or the
+    /// mouse. `xt --interactive` opens on the status; with a command that
+    /// lists or shows (`xt task list -i`, `xt feedback show f3 -i`) it opens
+    /// on that. Without it, commands print plain text for agents.
+    #[arg(long, short = 'i', global = true)]
+    interactive: bool,
     /// Print machine-readable JSON where the command supports it.
     #[arg(long, global = true)]
     json: bool,
@@ -60,7 +73,32 @@ struct Cli {
     #[arg(long, global = true, value_name = "PATH")]
     transcript: Option<String>,
     #[command(subcommand)]
-    cmd: Cmd,
+    cmd: Option<Cmd>,
+}
+
+/// Where `--interactive` opens for a command, or why it has nothing to show
+/// for it.
+fn views_for(cmd: Option<&Cmd>) -> Result<tui::Start> {
+    use tui::{Start, Tab};
+    let at = |tab| Ok(Start { tab, select: None, all: false });
+    let on = |tab, key: &str| Ok(Start { tab, select: Some(key.to_string()), all: true });
+    match cmd {
+        None | Some(Cmd::Status { .. }) => at(Tab::Status),
+        Some(Cmd::Wire { cmd: WireCmd::List }) => at(Tab::Wires),
+        Some(Cmd::Task { cmd: TaskCmd::List { all } }) => Ok(Start { tab: Tab::Tasks, select: None, all: *all }),
+        Some(Cmd::Task { cmd: TaskCmd::Show { id } }) => on(Tab::Tasks, id),
+        Some(Cmd::Note { cmd: NoteCmd::List }) => at(Tab::Notes),
+        Some(Cmd::Note { cmd: NoteCmd::Show { topic } }) => on(Tab::Notes, topic),
+        Some(Cmd::Feedback { cmd: FeedbackCmd::List { all } }) => Ok(Start { tab: Tab::Feedback, select: None, all: *all }),
+        Some(Cmd::Feedback { cmd: FeedbackCmd::Show { id } }) => on(Tab::Feedback, id),
+        Some(Cmd::Build { queue: true, .. }) => at(Tab::Builds),
+        Some(_) => bail!(
+            "`--interactive` shows views of what is there; this command does something, and runs without it. \
+             Views open from `xt -i`, `xt status -i`, `xt wire list -i`, `xt task list -i`, `xt task show <id> -i`, \
+             `xt note list -i`, `xt note show <topic> -i`, `xt feedback list -i`, `xt feedback show <id> -i` and \
+             `xt build --queue -i`"
+        ),
+    }
 }
 
 // Parsed once per run: the size of its largest variant does not matter.
@@ -1095,7 +1133,15 @@ fn run() -> Result<i32> {
         a.remind(Some(repo));
         a
     };
-    match cli.cmd {
+    if cli.interactive {
+        let start = views_for(cli.cmd.as_ref())?;
+        return tui::run(&cwd, start);
+    }
+    let Some(cmd) = cli.cmd else {
+        <Cli as clap::CommandFactory>::command().print_help()?;
+        return Ok(2);
+    };
+    match cmd {
         Cmd::Init {
             wires_root,
             xt_dir,

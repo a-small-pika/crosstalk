@@ -3,6 +3,23 @@
 Crosstalk is a preview. Versions before 1.0 may change commands and the layout of
 `.git\crosstalk` between minor versions; the notes below say when one does.
 
+## 0.19.0
+
+Views for people.
+
+- **`xt --interactive` (`xt -i`)** shows the wires, tasks, notes, feedback, builds and
+  landings as views in the terminal: a list per tab, the selected line in full beside
+  it, Enter or a click to open one on the whole screen, `/` to filter, `a` to show
+  finished tasks and resolved feedback, mouse clicks and the wheel. It reads everything
+  again every 15 seconds without making the screen wait. With a command that lists or
+  shows (`xt task list -i`, `xt feedback show f12 -i`, `xt build --queue -i`) it opens
+  there; with one that changes something it refuses. Commands without it print as
+  before, for agents.
+- **Build time guesses leave options out.** A command with no history of its own was
+  guessed from commands with the same first three words, so every `pwsh -NoProfile
+  -File <script>` looked alike and a 15-minute script was shown as taking 6 s. Guesses
+  now go by the program and its first two arguments that are not options.
+
 ## 0.18.1
 
 No build holds a build slot for ever.

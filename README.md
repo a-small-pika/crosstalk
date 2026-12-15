@@ -165,6 +165,7 @@ xt wire new fix-login --description "Fix the login form so a wrong password show
 | `xt task claim <id>` | Claims a task. Use `--takeover` only for an agreed handoff of an open assignment |
 | `xt search <words>` | Searches trunk, every wire and the notes |
 | `xt doctor` | Explains the set-up and anything limiting it |
+| `xt -i` | Shows wires, tasks, notes, feedback, builds and landings as views for people, with the keys or the mouse |
 | `xt gc --landed` | Cleans up landed wires and leftovers |
 
 `xt plug` exits with 0 when the work landed, 2 on a merge conflict (run `xt sync`,

@@ -220,7 +220,7 @@ pub fn remember_with(repo: &Repo, job: &Job, o: Outcome) {
     }
 }
 
-fn history(repo: &Repo) -> Vec<Past> {
+pub(crate) fn history(repo: &Repo) -> Vec<Past> {
     fs::read_to_string(history_file(repo))
         .map(|t| t.lines().filter_map(|l| serde_json::from_str(l).ok()).collect())
         .unwrap_or_default()
@@ -262,9 +262,13 @@ fn same_command(p: &Past, job: &Job) -> bool {
     }
 }
 
-/// The program and its first two arguments: what a guess goes by.
+/// The program and its first two arguments that are not options: what a
+/// guess goes by. Options are left out, so `pwsh -NoProfile -File a.ps1`
+/// and `pwsh -NoProfile -File b.ps1` are told apart by their scripts.
 fn head(what: &str) -> String {
-    what.split_whitespace().take(3).collect::<Vec<_>>().join(" ")
+    let mut words = what.split_whitespace();
+    let program = words.next().unwrap_or("");
+    std::iter::once(program).chain(words.filter(|w| !w.starts_with('-')).take(2)).collect::<Vec<_>>().join(" ")
 }
 
 fn median(mut v: Vec<u64>) -> Option<u64> {
@@ -1337,9 +1341,14 @@ mod tests {
         // first two arguments, said to be one.
         let other = format!("{stem} -- unseen");
         let mut guessed = Job::new("w", &other);
-        guessed.what = "cargo test --profile something else".into();
+        guessed.what = "cargo test --profile fast --release".into();
         assert_eq!(usual(&past, &guessed, 1).map(|u| u.guess), Some(true));
         assert_eq!(usual(&past, &Job::new("w", "python other.py"), 1), None);
+        // Options do not make commands alike: two scripts run the same way
+        // are two commands, and one never run has no guess.
+        let script = vec![ran("pwsh -NoProfile -File quick.ps1", 6, None)];
+        assert_eq!(usual(&script, &Job::new("w", "pwsh -NoProfile -File checks.ps1"), 1), None);
+        assert_eq!(usual(&script, &Job::new("w", "pwsh -NoProfile -File quick.ps1 -Fast"), 1).map(|u| u.guess), Some(true));
     }
 
     #[test]

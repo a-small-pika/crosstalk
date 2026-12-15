@@ -103,7 +103,8 @@ Built:
   keyed by a fingerprint of the whole command (`Job::key`), with load, the estimate
   given, the wait and the slot; `slots::usual` takes the last five passing runs in any
   wire, a slowdown per extra build learned from history, or a guess by program and
-  first two arguments; the newest 3,000 runs are kept), `xt lock` (named
+  first two arguments that are not options; a lease from `slots::lease_for` when no
+  `--max-hold` is given; the newest 3,000 runs are kept), `xt lock` (named
   locks), `golden save` (Cargo build output for new
   wires). The gate lane is kept from plug to plug as a folder of real copies, like a
   build slot's (`warm::bring_lane`, `state/slots/held/lane.json`), so checks see what
@@ -124,7 +125,9 @@ Built:
   landing moves the wire's tasks to `landed`, and those of wires whose commits it
   holds, and closes those at 100%; the list says when a task's wire has landed, is
   gone or is idle; the session note shows the wire's own tasks and abandoned ones;
-  `import` files a plan's tables and checklists), `xt web` (tasks, wires and notes tabs),
+  `import` files a plan's tables and checklists), `xt web` (tasks, wires and notes tabs), `xt --interactive` (`tui.rs`: ratatui views of
+  the same data read on a thread of its own; `views_for` in `main.rs` maps a listing
+  command to its tab and refuses one that changes something),
   `xt search` and `xt index` (SQLite index of words, declared names, paths and
   compressed text across trunk, every wire and the notes). Every wire, note entry,
   task change and plug is signed with the wire, model, session id and transcript

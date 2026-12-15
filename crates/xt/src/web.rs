@@ -176,7 +176,7 @@ fn note_of(topic: &str, text: String) -> Note {
     Note { topic: topic.to_string(), entries: heads.len(), updated, text }
 }
 
-fn repo_name(main: &Path) -> String {
+pub(crate) fn repo_name(main: &Path) -> String {
     main.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| main.display().to_string())
 }
 
