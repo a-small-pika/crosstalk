@@ -215,6 +215,62 @@ fn plug_lands_and_the_main_folder_follows() {
 }
 
 #[test]
+fn checks_reach_the_shell_exactly_as_typed() {
+    let lab = Lab::new("quoting");
+    // Quotes around the program, around an argument with a space, and `&&`:
+    // the configured value must have its space, or `findstr` finds nothing.
+    let check = "\"git\" -c \"xt.probe=a b\" config xt.probe | findstr /C:\"a b\" && git --version";
+    let check = if cfg!(windows) { check.to_string() } else { check.replace("findstr /C:", "grep -F ") };
+    lab.ok(&lab.repo, &["init", "--check", &check, "--trunk-check", &check, "--trunk-check-every", "1"]);
+    let checked = lab.ok(&lab.repo, &["check"]);
+    assert!(checked.contains("Trunk checks passed"), "{checked}");
+    let wire = lab.wire("alpha");
+    append(&wire.join("src").join("lib.txt"), "two\n").unwrap();
+    lab.commit_all(&wire, "add two");
+
+    let tried = lab.xt(&wire, &["plug", "--dry-run", "--run-checks"]);
+    assert_eq!(tried.status.code(), Some(0), "{}", text(&tried));
+    let out = lab.ok(&wire, &["plug", "--keep-wire"]);
+    assert!(out.contains("Landed"), "{out}");
+    // The landing starts the trunk checks again, in the background.
+    let runs = || fs::read_to_string(lab.repo.join(".git").join("crosstalk").join("trunk-checks.jsonl")).unwrap_or_default();
+    assert!(wait_for(60, || runs().lines().count() == 2), "{}", runs());
+    assert!(wait_for(30, || !lab.ok(&lab.repo, &["status"]).contains("Lock `trunk-check`")));
+    assert!(lab.ok(&lab.repo, &["status"]).contains("Trunk checks passed"), "{}", runs());
+}
+
+#[test]
+fn the_main_folder_says_what_keeps_it_behind_and_finishes_a_partial_update() {
+    let lab = Lab::new("main-follow");
+    lab.ok(&lab.repo, &["init"]);
+    let wire = lab.wire("alpha");
+    fs::write(wire.join("src").join("lib.txt"), "lib from trunk\n").unwrap();
+    fs::write(wire.join("src").join("other.txt"), "other from trunk\n").unwrap();
+    lab.commit_all(&wire, "change both");
+    // A change of the main folder's own to a file trunk changes.
+    fs::write(lab.repo.join("src").join("lib.txt"), "my own edit\n").unwrap();
+
+    let out = lab.ok(&wire, &["plug", "--keep-wire"]);
+    assert!(out.contains("Landed"), "{out}");
+    assert!(out.contains("not updated") && out.contains("Changed here and by trunk: `src/lib.txt`"), "{out}");
+    assert!(!out.contains("(Aborting)"), "Git's whole reason, not its last line: {out}");
+    let status = lab.ok(&lab.repo, &["status"]);
+    assert!(status.contains("MAIN FOLDER BEHIND: 2 commit(s)") && status.contains("src/lib.txt"), "{status}");
+    assert_eq!(fs::read_to_string(lab.repo.join("src").join("lib.txt")).unwrap(), "my own edit\n", "never overwritten");
+
+    // As Git leaves it when a file it has to replace is held open: some files
+    // written, the branch and index not moved.
+    fs::write(lab.repo.join("src").join("lib.txt"), "one\n").unwrap();
+    fs::write(lab.repo.join("src").join("other.txt"), "other from trunk\n").unwrap();
+    let synced = lab.ok(&lab.repo, &["sync"]);
+    assert!(synced.contains("fast-forwarded") && synced.contains("1 file(s)"), "{synced}");
+    assert_eq!(lab.git(&lab.repo, &["rev-parse", "HEAD"]), lab.git(&lab.repo, &["rev-parse", "refs/crosstalk/trunk"]));
+    assert_eq!(lab.git(&lab.repo, &["status", "--porcelain"]), "", "nothing left looking like a local change");
+    assert_eq!(fs::read_to_string(lab.repo.join("src").join("lib.txt")).unwrap(), "lib from trunk\n");
+    assert!(!lab.ok(&lab.repo, &["status"]).contains("MAIN FOLDER BEHIND"));
+}
+
+#[test]
 fn a_dry_run_tries_ready_wires_together() {
     let lab = Lab::new("together");
     // One file that two wires can change far apart.
@@ -2003,7 +2059,7 @@ fn an_exclusive_build_takes_every_slot_when_its_turn_comes() {
     // An exclusive run takes the free slot and waits for the other. A build
     // that arrives later waits behind it, although a slot was free a moment ago.
     jobs.push(build(&["--exclusive"], &["powershell", "-NoProfile", "-Command", &hold("alone", "go2.txt")]));
-    until("[exclusive: holds 1 of 2 slots]");
+    until("[exclusive: holds 1 of 2 slots, the first for ");
     jobs.push(build(&[], &["cmd", "/C", "echo late>>order.txt"]));
     let line = until("2 waiting");
     assert!(line.contains("2 of 2 in use") && line.find("waiting 1").unwrap() < line.find("echo late").unwrap(), "{line}");
@@ -3136,9 +3192,13 @@ fn cargo_through_xt_build_runs_in_a_warm_folder_per_slot() {
     assert!(out.status.success() && text(&out).contains("Compiling tool"), "{}", text(&out));
     assert!(fs::read_to_string(slot.join("src").join("main.rs")).unwrap().contains("fn unused"), "the folder has beta's files");
 
-    // What the command makes comes back into the wire.
+    // A new file the command makes stays in the build folder, named, until
+    // `--take` asks for it.
     let out = lab.xt(&beta, &["build", "--", "cargo", "run", "--offline"]);
-    assert!(out.status.success() && text(&out).contains("copied back"), "{}", text(&out));
+    assert!(out.status.success() && text(&out).contains("left in the build folder") && text(&out).contains("made.txt"), "{}", text(&out));
+    assert!(!beta.join("made.txt").exists() && slot.join("made.txt").exists());
+    let out = lab.xt(&beta, &["build", "--take", "made.txt", "--", "cargo", "run", "--offline"]);
+    assert!(out.status.success(), "{}", text(&out));
     assert_eq!(fs::read_to_string(beta.join("made.txt")).unwrap(), "made");
     assert!(!alpha.join("made.txt").exists());
 
@@ -3205,17 +3265,17 @@ fn a_warm_folder_rewrites_only_what_differs_and_still_matches_the_wire() {
     fs::write(r.join("Cargo.toml"), "[package]\nname = \"tool\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
     fs::create_dir_all(r.join("src")).unwrap();
     fs::create_dir_all(r.join("data")).unwrap();
-    // A program that makes a new file and changes a tracked one, as
-    // generators and snapshot tests do.
+    // A program that makes a new file, an ignored one, and changes a tracked
+    // one, as generators and snapshot tests do.
     fs::write(
         r.join("src").join("main.rs"),
-        "fn main() {\n    let d = env!(\"CARGO_MANIFEST_DIR\");\n    std::fs::write(format!(\"{d}/made.txt\"), \"made\").unwrap();\n    std::fs::write(format!(\"{d}/data/stamp.txt\"), \"run\").unwrap();\n    let _ = std::fs::remove_file(format!(\"{d}/data/gone.txt\"));\n}\n",
+        "fn main() {\n    let d = env!(\"CARGO_MANIFEST_DIR\");\n    std::fs::write(format!(\"{d}/made.txt\"), \"made\").unwrap();\n    std::fs::create_dir_all(format!(\"{d}/gen/deep\")).unwrap();\n    std::fs::write(format!(\"{d}/gen/deep/out.txt\"), \"generated\").unwrap();\n    std::fs::write(format!(\"{d}/data/stamp.txt\"), \"run\").unwrap();\n    let _ = std::fs::remove_file(format!(\"{d}/data/gone.txt\"));\n}\n",
     )
     .unwrap();
     fs::write(r.join("data").join("stamp.txt"), "fresh").unwrap();
     fs::write(r.join("data").join("gone.txt"), "kept").unwrap();
     fs::write(r.join("data").join("old.txt"), "old").unwrap();
-    fs::write(r.join(".gitignore"), "target/\n").unwrap();
+    fs::write(r.join(".gitignore"), "target/\ngen/\n").unwrap();
     lab.commit_all(r, "a crate");
     lab.ok(r, &["init", "--warm-builds", "on"]);
     let slot = lab.root.join("repo.xt").join("slots").join("0");
@@ -3228,10 +3288,16 @@ fn a_warm_folder_rewrites_only_what_differs_and_still_matches_the_wire() {
 
     // The first build makes the folder; the command changes two files there.
     let alpha = lab.wire("alpha");
-    let said = traced(&alpha, &["build", "--", "cargo", "run", "--offline"]);
+    let said = traced(&alpha, &["build", "--take", "made.txt", "--", "cargo", "run", "--offline"]);
     assert!(said.contains("every file"), "{said}");
     assert_eq!(fs::read_to_string(alpha.join("made.txt")).unwrap(), "made");
     assert_eq!(fs::read_to_string(alpha.join("data").join("stamp.txt")).unwrap(), "run");
+    // What it generated where Git ignores it stays in the folder, for this
+    // wire's next build, and is not copied into the wire.
+    let generated = slot.join("gen").join("deep").join("out.txt");
+    assert!(generated.exists() && !alpha.join("gen").exists(), "{said}");
+    traced(&alpha, &["build", "--", "cargo", "--version"]);
+    assert!(generated.exists(), "kept for the same wire");
 
     // Another wire with a commit of its own, a deleted file, a new one and a
     // renamed one: only those paths, and what the command changed, are
@@ -3246,6 +3312,7 @@ fn a_warm_folder_rewrites_only_what_differs_and_still_matches_the_wire() {
     let said = traced(&beta, &["build", "--", "cargo", "--version"]);
     assert!(said.contains("changed paths only") && !said.contains("every file"), "{said}");
     assert_eq!(slot_status(), "", "the folder matches its commit");
+    assert!(!slot.join("gen").exists(), "another wire's generated files are gone before its build: {said}");
     assert!(!slot.join("made.txt").exists() && !slot.join("data").join("old.txt").exists());
     assert_eq!(fs::read_to_string(slot.join("data").join("stamp.txt")).unwrap(), "fresh");
     assert!(alpha.join("data").join("gone.txt").exists(), "a deletion is not copied back");
@@ -3355,6 +3422,15 @@ fn a_dry_run_of_a_plug_names_its_checks_what_they_miss_and_what_others_ran() {
     let out = lab.xt(&wire, &["plug", "--dry-run"]);
     assert_eq!(out.status.code(), Some(1), "{}", text(&out));
     assert!(text(&out).contains("NOT READY: 1 uncommitted change(s)"), "{}", text(&out));
+    // It still says what a plug would run, with the uncommitted change in.
+    assert!(text(&out).contains("change 2 file(s)") && text(&out).contains("Would run: `git --version`."), "{}", text(&out));
+    // Before anything is committed at all, too.
+    let fresh = lab.wire("fresh");
+    append(&fresh.join("src").join("lib.txt"), "uncommitted\n").unwrap();
+    let out = lab.xt(&fresh, &["plug", "--dry-run"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(!text(&out).contains("Nothing to plug") && text(&out).contains("`git status --short`"), "{}", text(&out));
+    lab.git(&fresh, &["checkout", "--", "src/lib.txt"]);
     lab.commit_all(&wire, "readme");
     let third = lab.wire("third");
     fs::write(third.join("README.md"), "third's readme\n").unwrap();
@@ -4618,7 +4694,9 @@ fn safety_tasks_follow_the_checked_work_only() {
     // Put the quoted paths in a script, so cmd /C does not re-quote them.
     let cd = if cfg!(windows) { "cd /d" } else { "cd" };
     let xt = env!("CARGO_BIN_EXE_xt");
-    let check = if cfg!(windows) { "during.cmd" } else { "sh during.cmd" };
+    // Named with its folder: a session can set NoDefaultCurrentDirectoryInExePath,
+    // and then `cmd` looks for a bare name on PATH only.
+    let check = if cfg!(windows) { ".\\during.cmd" } else { "sh during.cmd" };
     let script = a.join("during.cmd");
     fs::write(&script, format!(r#"{cd} "{}" && "{xt}" task update t1 --progress 100 && "{xt}" task claim t2"#, a.display())).unwrap();
     lab.commit_all(&a, "first");

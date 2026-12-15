@@ -15,6 +15,7 @@ mod ident;
 mod index;
 mod landed;
 mod links;
+mod mainfollow;
 mod mcp;
 mod notes;
 mod owner;
@@ -2421,6 +2422,19 @@ fn run() -> Result<i32> {
         }
         Cmd::Sync { from } => {
             let repo = Repo::open(&cwd)?;
+            // In the main folder: bring it up to trunk, which landings do
+            // too, saying what stops it.
+            if wire::locate(&repo, &cwd).is_none() && from.is_none() && crate::repo::is_inside(&cwd, &repo.main) {
+                let (followed, note) = plug::follow_now(&repo)?;
+                if cli.json {
+                    println!("{}", serde_json::json!({ "followed": followed, "note": note }));
+                } else if followed {
+                    println!("Main folder: {note}.");
+                } else {
+                    println!("Main folder not updated: {note}.");
+                }
+                return Ok(if followed { 0 } else { 1 });
+            }
             let (root, _) = here(&repo, &cwd)?;
             let s = wire::sync(&repo, &root, from.as_deref())?;
             if s.up_to_date {

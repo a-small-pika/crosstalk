@@ -1070,6 +1070,13 @@ pub fn context_for(cwd: &Path, model_known: bool) -> Option<String> {
                 .to_string(),
         }
     };
+    // What runs from the main folder is old while it is behind trunk.
+    if wire::locate(&repo, cwd).is_none() {
+        if let Some(line) = crate::mainfollow::behind_line(&repo) {
+            text.push(' ');
+            text.push_str(&line);
+        }
+    }
     if let Ok(list) = notes::list(&repo) {
         if !list.is_empty() {
             let topics: Vec<String> = list.iter().take(5).map(|n| n.topic.clone()).collect();
@@ -1636,9 +1643,12 @@ that shares disk space with the others. Finished work reaches trunk only through
   slot lacks). That folder keeps its build output and incremental state
   from build to build, so a rebuild after an edit is quick even in a new wire. What
   the build makes stays there: run what you built through `xt build` too
-  (`xt build -- cargo test ...`, `xt build -- cargo run ...`). Files the command
-  changes outside `target` (a formatter's edits, test output, generated files) are
-  copied back into your wire. `xt build --here -- <command>` builds in your wire itself.
+  (`xt build -- cargo test ...`, `xt build -- cargo run ...`). Changes the command
+  makes to your wire's own files outside `target` (a formatter's edits, updated
+  snapshots) are copied back into your wire. New files it makes, and files Git
+  ignores, stay in the slot's folder and are named: `--take <path>` brings one in.
+  Ignored files a build made there are removed before another wire builds there.
+  `xt build --here -- <command>` builds in your wire itself.
 - To use a built program outside `xt build`, have the build copy it into your wire
   while the slot is still yours: `xt build --take target/debug/app.exe -- cargo build`
   (`--take <path>=<where>` puts it elsewhere; repeatable). The command must write

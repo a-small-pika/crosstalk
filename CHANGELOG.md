@@ -3,6 +3,44 @@
 Crosstalk is a preview. Versions before 1.0 may change commands and the layout of
 `.git\crosstalk` between minor versions; the notes below say when one does.
 
+## 0.17.2
+
+Fixes from agents' day-to-day use. One change of behaviour: a warm build no longer
+copies new files into the wire (see below).
+
+- **The main folder says why it stays behind trunk:** when a landing could not bring
+  the main folder up to trunk, the result said only "Aborting" or showed a progress
+  line. It now gives Git's own reason, names the files changed both in the main folder
+  and by trunk, and names any program holding open a file Git had to replace. A
+  folder Git left partly updated (most files already at trunk's version, the branch
+  and index not) is recognised: files already at trunk's version are taken as they
+  are, so the update finishes once the rest can be written, instead of every later
+  landing stopping on them as local changes. `xt status` and the session note in the
+  main folder start with `MAIN FOLDER BEHIND` until it catches up, and `xt sync` in
+  the main folder tries again at once.
+- **Checks reach the shell exactly as typed:** on Windows a check with double quotes,
+  such as `python -c "..."`, arrived broken, because its quotes were escaped in a way
+  `cmd` does not read. Plug checks, dry-run checks and trunk checks now get the line
+  as written.
+- **Warm builds copy back only changes to the wire's own files:** new files a command
+  makes in a slot's folder, and files Git ignores, stay there and are named, grouped
+  by folder; `--take <path>` brings one into the wire. Before, every new file came
+  back: thousands of generated files after a failed build, or a test's output file
+  that then blocked the wire's plug.
+- **No build sees another wire's generated files:** files Git ignores that a command
+  made in a slot's folder are kept for the same wire's next build and removed before
+  another wire's command runs there. The gate lane does the same between plugs. A
+  build could fail on an older generated folder left by another wire.
+- **Honest queue estimates:** a build that has run past its usual time, or has no
+  history, no longer counts as a slot about to come free, which made `xt build
+  --queue` say "starts in about 0 s" for minutes. Such a wait is now "start unknown",
+  or "starts within" when another slot gives an upper bound. An exclusive waiter
+  says how long it has held the slots it has.
+- **A dry run before committing:** `xt plug --dry-run` with uncommitted changes
+  answered only "commit them first". It still exits with 1 and says so, and now also
+  names the checks that would run, those left out and the files none covers, for the
+  wire's files as they stand; `--run-checks` runs them on that.
+
 ## 0.17.1
 
 - New wires skip local Claude settings that Git would report as untracked. Refresh skips wires being removed and upgrades older instruction copies only when they match the previous managed file exactly.

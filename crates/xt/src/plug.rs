@@ -177,29 +177,30 @@ fn follow_main(repo: &Repo, branch: &str, trunk: &str, behind: &str) -> (bool, S
     if head != behind && !git_ok(&repo.main, ["merge-base", "--is-ancestor", &head, trunk]) {
         return (false, "the main folder has commits trunk lacks".into());
     }
-    // Git overwrites ignored files without asking, so look first.
-    let added = git(&repo.main, ["diff", "--name-only", "--no-renames", "-z", "--diff-filter=A", &head, trunk])
-        .unwrap_or_default();
-    let existing: Vec<&str> = added.split('\0').filter(|f| !f.is_empty() && repo.main.join(f).exists()).collect();
-    if !existing.is_empty() {
-        let mut args = vec!["ls-files", "-z", "--"];
-        args.extend(existing.iter().copied());
-        let tracked = git(&repo.main, args).unwrap_or_default();
-        let tracked: std::collections::HashSet<&str> = tracked.split('\0').filter(|f| !f.is_empty()).collect();
-        let blocked: Vec<&str> = existing.into_iter().filter(|f| !tracked.contains(f)).take(5).collect();
-        if !blocked.is_empty() {
-            return (false, format!("untracked files are in the way: {}", blocked.join(", ")));
-        }
+    crate::mainfollow::fast_forward(repo, &head, trunk)
+}
+
+/// The branch the main folder has checked out, if any.
+pub fn main_branch_of(repo: &Repo) -> Option<String> {
+    main_branch(repo)
+}
+
+/// The trunk branch, when one is recorded: unlike [`trunk_branch`], this
+/// never writes the configuration.
+pub fn trunk_branch_recorded(repo: &Repo) -> Option<String> {
+    Some(repo.cfg.trunk_branch.clone()).filter(|b| !b.is_empty()).or_else(|| main_branch(repo))
+}
+
+/// Bring the main folder up to trunk now, between landings: `xt sync` in the
+/// main folder. Waits for any landing in progress, which moves it too.
+pub fn follow_now(repo: &Repo) -> Result<(bool, String)> {
+    let _queue = slots::acquire_named(repo, "plug-queue", "main folder", "bringing the main folder up to trunk")?;
+    let branch = trunk_branch(repo)?;
+    let trunk = repo.trunk_commit()?;
+    if trunk.is_empty() {
+        return Ok((true, "nothing has landed yet".into()));
     }
-    // Git's own fast-forward: a local change to a file that has to change
-    // stops it with nothing written.
-    match wire::move_to(repo, &repo.main, trunk) {
-        Ok(()) => {
-            wire::after_merge(repo, &repo.main);
-            (true, "fast-forwarded".into())
-        }
-        Err(e) => (false, format!("left as it is: {}", e.to_string().lines().last().unwrap_or(""))),
-    }
+    Ok(follow_main(repo, &branch, &trunk, &trunk))
 }
 
 /// Below this much room the gate is not started.
@@ -327,6 +328,7 @@ pub struct Preview {
     /// Commits the wire has that trunk lacks.
     pub commits: u64,
     /// Changes that are not committed: a plug refuses to start with any.
+    /// The rest of the preview then includes them, as if committed.
     pub uncommitted: Vec<String>,
     /// Files that conflict with trunk.
     pub conflicts: Vec<String>,
@@ -467,7 +469,19 @@ pub fn ready_overlaps(repo: &Repo, name: &str, trunk: &str, mine: &[String], lea
 /// plug queue is not taken.
 pub fn preview(repo: &Repo, root: &Path, name: &str, extra: &[String], with: &[String]) -> Result<Preview> {
     let uncommitted: Vec<String> = wire::status(root, &[])?.lines().map(|l| l.trim().to_string()).collect();
-    let head = git(root, ["rev-parse", "HEAD"])?;
+    // With work not yet committed, the preview is of the wire's files as they
+    // stand, through a commit nothing refers to: which checks would run and
+    // which files none covers are worth knowing before the commit too.
+    let head = match uncommitted.is_empty() {
+        true => git(root, ["rev-parse", "HEAD"])?,
+        false => {
+            let listing = wire::status(root, &["-z", "--untracked-files=all"])?;
+            match crate::checkpoint::snapshot_from(root, &listing, &format!("files of wire {name} for a dry run"))? {
+                Some(snapshot) => snapshot,
+                None => git(root, ["rev-parse", "HEAD"])?,
+            }
+        }
+    };
     let from = start(repo)?;
     let commits =
         git(&repo.main, ["rev-list", "--count", &format!("{}..{head}", from.onto)]).ok().and_then(|n| n.parse().ok()).unwrap_or(0);
@@ -599,7 +613,7 @@ pub fn try_checks(repo: &Repo, p: &mut Preview, who: &str) -> Result<()> {
     fs::create_dir_all(&logs)?;
     let env = crate::cache::prepare(repo);
     let id = format!("{}-{}", crate::repo::dir_name(&p.wire), now_unix());
-    let ran = crate::warm::in_slot(repo, slot.index, &commit, |at| {
+    let ran = crate::warm::in_slot(repo, slot.index, &commit, &p.wire, |at| {
         let mut ran = Vec::new();
         for (i, check) in run.iter().enumerate() {
             eprintln!("crosstalk: dry run, check {} of {}: {}", i + 1, run.len(), check.run);
@@ -649,7 +663,8 @@ pub fn describe_preview(p: &Preview) -> String {
     }
     if !p.uncommitted.is_empty() {
         out.push_str(&format!(
-            "  NOT READY: {} uncommitted change(s) ({}). A plug refuses to start with them: commit them first.\n",
+            "  NOT READY: {} uncommitted change(s) ({}). A plug refuses to start with them: commit them first. \
+             What follows includes them, as if they were committed.\n",
             p.uncommitted.len(),
             checks::name_some(&p.uncommitted, 4)
         ));
@@ -1113,7 +1128,7 @@ fn plug_in_queue(repo: &Repo, root: &Path, name: &str, options: &PlugOptions) ->
     // the lane's own, which is how their times are told from the base's.
     let before = SystemTime::now();
     let lane = cargo::lane_path(repo);
-    let made = crate::warm::bring_lane(repo, &lane, commit.as_deref().unwrap_or(&from.onto))
+    let made = crate::warm::bring_lane(repo, &lane, commit.as_deref().unwrap_or(&from.onto), name)
         .context("preparing the gate lane")?;
     if let Some(made) = &made {
         let _ = crate::repo::atomic_write(lane_base_file(repo), made.base_commit.as_bytes());
@@ -1122,7 +1137,7 @@ fn plug_in_queue(repo: &Repo, root: &Path, name: &str, options: &PlugOptions) ->
     match &outcome {
         // What the checks left is put on record, so that the next plug
         // rewrites it; after an error what the lane holds is unknown.
-        Ok(_) => crate::warm::lane_checked(&lane, repo),
+        Ok(_) => crate::warm::lane_checked(&lane, repo, name, before),
         Err(_) => crate::warm::forget_lane(repo),
     }
     // A failure may not be the wire's: say what else was in the merge.

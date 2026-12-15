@@ -84,6 +84,83 @@ struct Held {
     untracked: Vec<String>,
 }
 
+/// Files Git ignores that commands made in a build folder, and for which
+/// wire. They stay for that wire's next command, as a generator's output
+/// should, and are removed before another wire's command runs there: an
+/// older wire's generated folder must never stand in for one that the next
+/// wire's build would make from its own files.
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct Made {
+    wire: String,
+    files: Vec<String>,
+}
+
+fn made_file(record: &Path) -> PathBuf {
+    record.with_extension("made.json")
+}
+
+fn read_made(record: &Path) -> Option<Made> {
+    fs::read(made_file(record)).ok().and_then(|b| serde_json::from_slice(&b).ok())
+}
+
+/// Whether `rel` is a path inside a build folder that may be removed: not
+/// Git's own, not build output, nothing outside the folder.
+fn removable(rel: &str) -> bool {
+    let top = rel.split('/').next().unwrap_or("");
+    !rel.is_empty() && top != ".git" && top != "target" && !rel.split('/').any(|part| part == ".." || part.is_empty())
+}
+
+/// Before a command for `wire` in the folder `at`: remove what commands for
+/// other wires made there. Returns how many files went.
+fn clear_others(at: &Path, record: &Path, wire: &str) -> usize {
+    let Some(made) = read_made(record) else { return 0 };
+    if made.wire == wire {
+        return 0;
+    }
+    let mut removed = 0;
+    let mut parents = std::collections::BTreeSet::new();
+    for rel in made.files.iter().filter(|r| removable(r)) {
+        let path = at.join(rel);
+        if fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) && fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+        let mut dir = Path::new(rel).parent();
+        while let Some(d) = dir.filter(|d| !d.as_os_str().is_empty()) {
+            parents.insert(d.to_path_buf());
+            dir = d.parent();
+        }
+    }
+    // Deepest first, so that a folder emptied of folders goes too.
+    for dir in parents.iter().rev() {
+        let _ = fs::remove_dir(at.join(dir));
+    }
+    let _ = fs::remove_file(made_file(record));
+    if removed > 0 && crate::trace::on() {
+        eprintln!("[trace] removed {removed} ignored file(s) that commands for wire `{}` made", made.wire);
+    }
+    removed
+}
+
+/// After a command for `wire`: add the ignored files it made to the record.
+fn note_made(record: &Path, at: &Path, wire: &str, files: Vec<String>) {
+    let mut all: Vec<String> = match read_made(record) {
+        Some(m) if m.wire == wire => m.files.into_iter().filter(|r| at.join(r).is_file()).collect(),
+        _ => Vec::new(),
+    };
+    let known: std::collections::HashSet<String> = all.iter().cloned().collect();
+    all.extend(files.into_iter().filter(|f| removable(f) && !known.contains(f)));
+    if all.is_empty() {
+        let _ = fs::remove_file(made_file(record));
+        return;
+    }
+    if let Some(dir) = record.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    if let Ok(text) = serde_json::to_vec(&Made { wire: wire.to_string(), files: all }) {
+        let _ = crate::repo::atomic_write(made_file(record), text);
+    }
+}
+
 fn held_file(repo: &Repo, index: usize) -> PathBuf {
     repo.state.join("slots").join("held").join(format!("{index}.json"))
 }
@@ -103,13 +180,14 @@ const QUICK_LIMIT: usize = 2000;
 
 /// Bring slot `index`'s folder to `commit`: only the paths that can differ
 /// when what it holds is on record, else the whole folder.
-fn bring(repo: &Repo, index: usize, at: &Path, commit: &str) -> Result<()> {
-    bring_at(repo, &held_file(repo, index), at, commit).map(|_| ())
+fn bring(repo: &Repo, index: usize, at: &Path, commit: &str, wire: &str) -> Result<()> {
+    bring_at(repo, &held_file(repo, index), at, commit, wire).map(|_| ())
 }
 
 /// As [`bring`], for the folder whose record is `record`. Returns what was
 /// made when the folder had to be made whole.
-fn bring_at(repo: &Repo, record: &Path, at: &Path, commit: &str) -> Result<Option<crate::wire::Materialized>> {
+fn bring_at(repo: &Repo, record: &Path, at: &Path, commit: &str, wire: &str) -> Result<Option<crate::wire::Materialized>> {
+    clear_others(at, record, wire);
     let held: Option<Held> = fs::read(record).ok().and_then(|b| serde_json::from_slice(&b).ok());
     // From here the record no longer says what the folder holds, until the
     // command has run and it is written again.
@@ -137,13 +215,15 @@ fn lane_record(repo: &Repo) -> PathBuf {
 /// build slot's folder, of real copies laid out as builds see them, so only
 /// what differs from the last plug is written and its build output stays
 /// valid. Returns what was made when it had to be made whole.
-pub fn bring_lane(repo: &Repo, at: &Path, commit: &str) -> Result<Option<crate::wire::Materialized>> {
-    bring_at(repo, &lane_record(repo), at, commit)
+pub fn bring_lane(repo: &Repo, at: &Path, commit: &str, wire: &str) -> Result<Option<crate::wire::Materialized>> {
+    bring_at(repo, &lane_record(repo), at, commit, wire)
 }
 
-/// After a plug's checks: put on record what the gate lane holds, so that the
-/// next plug rewrites only what differs.
-pub fn lane_checked(at: &Path, repo: &Repo) {
+/// After a plug's checks for `wire`, which began at `since`: put on record
+/// what the gate lane holds, so that the next plug rewrites only what
+/// differs, and the ignored files the checks made.
+pub fn lane_checked(at: &Path, repo: &Repo, wire: &str, since: SystemTime) {
+    note_made(&lane_record(repo), at, wire, ignored_made(at, since));
     let Some(commit) = head_of(at) else { return };
     let Ok(listing) = git(at, ["status", "--porcelain", "-z", "--untracked-files=all"]) else { return };
     let mut held = Held { head: commit.clone(), ..Held::default() };
@@ -257,16 +337,58 @@ fn quick(repo: &Repo, at: &Path, held: &Held, commit: &str) -> Result<()> {
     Ok(())
 }
 
+/// What a command changed in a build folder, outside `target`.
+#[derive(Default)]
+struct Changed {
+    /// Files Git tracks (in the snapshot of the wire), changed.
+    tracked: Vec<String>,
+    /// New files Git neither tracks nor ignores.
+    untracked: Vec<String>,
+    /// Files written in folders, or under names, that Git ignores.
+    ignored: Vec<String>,
+}
+
+/// Files under the ignored entries of `listing` written since `since`.
+fn ignored_written(at: &Path, listing: &str, since: SystemTime) -> Vec<String> {
+    let mut out = Vec::new();
+    for (state, rel) in entries(listing) {
+        let top = rel.split('/').next().unwrap_or("");
+        if !state.starts_with("!!") || top == "target" || top == ".git" {
+            continue;
+        }
+        let path = at.join(&rel);
+        if path.is_dir() {
+            for f in walkdir::WalkDir::new(&path).into_iter().flatten().filter(|f| f.file_type().is_file()) {
+                if f.metadata().ok().and_then(|m| m.modified().ok()).is_some_and(|t| t >= since) {
+                    if let Ok(r) = f.path().strip_prefix(at) {
+                        out.push(r.to_string_lossy().replace('\\', "/"));
+                    }
+                }
+            }
+        } else if fs::metadata(&path).and_then(|m| m.modified()).is_ok_and(|t| t >= since) {
+            out.push(rel);
+        }
+    }
+    out
+}
+
+/// The ignored files written in `at` since `since`.
+fn ignored_made(at: &Path, since: SystemTime) -> Vec<String> {
+    match git(at, ["status", "--porcelain", "-z", "--untracked-files=no", "--ignored=matching"]) {
+        Ok(listing) => ignored_written(at, &listing, since),
+        Err(_) => Vec::new(),
+    }
+}
+
 /// After a command in a build folder brought to `commit`: what it changed
-/// outside `target` (changed and new files, and files written since `since`
-/// in folders Git ignores), and the record of what the folder now holds,
-/// from one look by Git. No record when the command moved the folder's HEAD.
-fn after_command(at: &Path, commit: &str, since: SystemTime) -> (Vec<String>, Option<Held>) {
+/// outside `target`, and the record of what the folder now holds, from one
+/// look by Git. No record when the command moved the folder's HEAD.
+fn after_command(at: &Path, commit: &str, since: SystemTime) -> (Changed, Option<Held>) {
     let Ok(listing) = git(at, ["status", "--porcelain", "-z", "--untracked-files=all", "--ignored=matching"]) else {
-        return (Vec::new(), None);
+        return (Changed::default(), None);
     };
     let mut held = Held { head: commit.to_string(), ..Held::default() };
-    let mut out = Vec::new();
+    let mut out = Changed { ignored: ignored_written(at, &listing, since), ..Changed::default() };
     for (state, rel) in entries(&listing) {
         if state.starts_with("??") {
             held.untracked.push(rel.clone());
@@ -274,25 +396,13 @@ fn after_command(at: &Path, commit: &str, since: SystemTime) -> (Vec<String>, Op
             held.tracked.push(rel.clone());
         }
         let top = rel.split('/').next().unwrap_or("");
-        if top == "target" || top == ".git" {
+        if top == "target" || top == ".git" || state.starts_with("!!") {
             continue;
         }
-        if state.starts_with("!!") {
-            // Ignored: only what the command itself wrote is of interest.
-            let path = at.join(&rel);
-            if path.is_dir() {
-                for f in walkdir::WalkDir::new(&path).into_iter().flatten().filter(|f| f.file_type().is_file()) {
-                    if f.metadata().ok().and_then(|m| m.modified().ok()).is_some_and(|t| t >= since) {
-                        if let Ok(r) = f.path().strip_prefix(at) {
-                            out.push(r.to_string_lossy().replace('\\', "/"));
-                        }
-                    }
-                }
-            } else if fs::metadata(&path).and_then(|m| m.modified()).is_ok_and(|t| t >= since) {
-                out.push(rel);
-            }
+        if state.starts_with("??") {
+            out.untracked.push(rel);
         } else if !state.contains('D') {
-            out.push(rel);
+            out.tracked.push(rel);
         }
     }
     let moved = head_of(at).as_deref() != Some(commit);
@@ -337,11 +447,11 @@ pub struct Warm {
     /// the command was started from in the wire.
     pub ran_in: PathBuf,
     pub outputs: Outputs,
-    /// Files copied back into the wire.
+    /// Files of the wire's own that the command changed, copied back into it.
     pub copied: Vec<String>,
-    /// Those of them the wire did not have before: test output or leftovers
-    /// as often as wanted files, and untracked until someone decides.
-    pub new: Vec<String>,
+    /// New files the command made, ignored or not, left in the build folder:
+    /// `--take` brings one into the wire.
+    pub left: Vec<String>,
     /// Files the command changed that the wire had changed meanwhile, left alone.
     pub skipped: Vec<String>,
     /// Git-ignored paths present in the wire that the slot's folder lacked when
@@ -355,9 +465,9 @@ pub struct Warm {
 /// the seed list's files, and run `f` there. What the folder then holds is
 /// put on record, as after a build, so the next build there rewrites only
 /// what differs.
-pub fn in_slot<T>(repo: &Repo, index: usize, commit: &str, f: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+pub fn in_slot<T>(repo: &Repo, index: usize, commit: &str, wire: &str, f: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
     let at = folder(repo, index);
-    if let Err(e) = bring(repo, index, &at, commit) {
+    if let Err(e) = bring(repo, index, &at, commit, wire) {
         return Err(SlotFault { index, folder: at, why: format!("{e:#}") }.into());
     }
     for failed in crate::seed::fill(repo, &at).failed {
@@ -366,8 +476,9 @@ pub fn in_slot<T>(repo: &Repo, index: usize, commit: &str, f: impl FnOnce(&Path)
     let since = SystemTime::now();
     std::env::set_var("XT_KEEP_INCREMENTAL", "1");
     let out = f(&at);
-    let (_, held) = after_command(&at, commit, since);
+    let (changed, held) = after_command(&at, commit, since);
     keep_record(repo, index, held);
+    note_made(&held_file(repo, index), &at, wire, changed.ignored);
     out
 }
 
@@ -492,7 +603,7 @@ pub fn run(
         None => git(root, ["rev-parse", "HEAD"])?,
     };
     let at = folder(repo, index);
-    if let Err(e) = bring(repo, index, &at, &commit) {
+    if let Err(e) = bring(repo, index, &at, &commit, wire) {
         return Err(SlotFault { index, folder: at, why: format!("{e:#}") }.into());
     }
     for failed in crate::seed::fill(repo, &at).failed {
@@ -517,11 +628,19 @@ pub fn run(
     } else {
         crate::slots::run_with(repo, command, opts)?
     };
-    let (changed, held) = after_command(&at, &commit, since);
+    let (made, held) = after_command(&at, &commit, since);
     keep_record(repo, index, held);
-    // Back into the wire, unless the wire changed the file meanwhile: an
-    // uncommitted file whose time moved, a committed one written since the
-    // look, or one the commit has that is gone from the wire.
+    // New files, ignored or not, stay in the folder: test output and
+    // generated folders as often as wanted files, and copying them into the
+    // wire cost room and blocked its plug. `--take` brings in what is wanted.
+    let mut left = made.untracked.clone();
+    left.extend(made.ignored.iter().cloned());
+    note_made(&held_file(repo, index), &at, wire, made.ignored);
+    let changed = made.tracked;
+    // Changes to the wire's own files come back into it, unless the wire
+    // changed the file meanwhile: an uncommitted file whose time moved, a
+    // committed one written since the look, or one the commit has that is
+    // gone from the wire.
     let missing_ignored = if code != 0 {
         crate::seed::ignored_inputs_in(root)
             .into_iter()
@@ -535,7 +654,7 @@ pub fn run(
         ran_in: run_at,
         outputs,
         copied: Vec::new(),
-        new: Vec::new(),
+        left,
         skipped: Vec::new(),
         missing_ignored,
     };
@@ -559,8 +678,6 @@ pub fn run(
             continue;
         }
         let (from, to) = (at.join(&rel), root.join(&rel));
-        // Not in the wire, and not in what the command was given: it made it.
-        let is_new = now.is_none() && gone.iter().position(|g| *g == rel).is_some_and(|i| !gone_had[i]);
         let copied = (|| -> Result<()> {
             let parent = Path::new(&rel).parent().unwrap_or(Path::new(""));
             // A linked folder or a protected file becomes the wire's own first.
@@ -576,12 +693,7 @@ pub fn run(
             Ok(())
         })();
         match copied {
-            Ok(()) => {
-                if is_new {
-                    warm.new.push(rel.clone());
-                }
-                warm.copied.push(rel)
-            }
+            Ok(()) => warm.copied.push(rel),
             Err(_) => warm.skipped.push(rel),
         }
     }
@@ -590,8 +702,32 @@ pub fn run(
 
 /// For the last line of `xt build`, which is the one read: what came back
 /// into the wire, or nothing.
+/// `paths` for people: a folder with several of them named once, with how
+/// many, so that thirteen thousand generated files take one line.
+fn grouped(paths: &[String]) -> Vec<String> {
+    let mut groups: Vec<(String, usize)> = Vec::new();
+    for p in paths {
+        let parts: Vec<&str> = p.split('/').collect();
+        let key = match parts.len() > 2 {
+            true => format!("{}/{}/", parts[0], parts[1]),
+            false => p.clone(),
+        };
+        match groups.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, n)) => *n += 1,
+            None => groups.push((key, 1)),
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(k, n)| match n {
+            1 => paths.iter().find(|p| p.starts_with(&k)).cloned().unwrap_or(k),
+            n => format!("{k} ({n} files)"),
+        })
+        .collect()
+}
+
 pub fn summary(w: &Warm) -> String {
-    if w.copied.is_empty() && w.skipped.is_empty() {
+    if w.copied.is_empty() && w.skipped.is_empty() && w.left.is_empty() {
         return String::new();
     }
     let names = |v: &[String]| {
@@ -603,11 +739,10 @@ pub fn summary(w: &Warm) -> String {
     };
     let mut parts = Vec::new();
     if !w.copied.is_empty() {
-        let new = match w.new.len() {
-            0 => String::new(),
-            n => format!(", {n} of them new and untracked ({})", names(&w.new)),
-        };
-        parts.push(format!("copied back {} file(s) ({}){new}", w.copied.len(), names(&w.copied)));
+        parts.push(format!("copied back {} changed file(s) ({})", w.copied.len(), names(&w.copied)));
+    }
+    if !w.left.is_empty() {
+        parts.push(format!("{} new file(s) left in the build folder ({})", w.left.len(), names(&grouped(&w.left))));
     }
     if !w.skipped.is_empty() {
         parts.push(format!("left {} the wire changed meanwhile in the build folder", w.skipped.len()));
@@ -619,6 +754,9 @@ pub fn summary(w: &Warm) -> String {
 /// one slot after another as each comes free, with trunk's files, so that
 /// each compiles every crate once for real and keeps the incremental state.
 /// Returns each slot's exit code and seconds.
+/// Who the ignored files a warm-up makes are for: trunk, which no wire is.
+const WARM_UP: &str = " warm-up";
+
 pub fn warm_up(repo: &Repo, command: &[String], limit: Option<std::time::Duration>) -> Result<Vec<(usize, i32, u64)>> {
     let commit = repo.trunk_commit()?;
     std::env::set_var("XT_KEEP_INCREMENTAL", "1");
@@ -627,14 +765,16 @@ pub fn warm_up(repo: &Repo, command: &[String], limit: Option<std::time::Duratio
         let _slot = crate::slots::acquire_index(repo, index, "warm-up", &command.join(" "))?;
         let began = std::time::Instant::now();
         let at = folder(repo, index);
-        bring(repo, index, &at, &commit).with_context(|| format!("preparing slot {index}'s folder"))?;
+        bring(repo, index, &at, &commit, WARM_UP).with_context(|| format!("preparing slot {index}'s folder"))?;
         for failed in crate::seed::fill(repo, &at).failed {
             eprintln!("crosstalk: not seeded into slot {index}'s folder: {failed}");
         }
         eprintln!("crosstalk: warming slot {index}'s folder ({})", at.display());
         let since = SystemTime::now();
         let code = crate::slots::run_in(repo, command, limit, Some(&at))?;
-        keep_record(repo, index, after_command(&at, &commit, since).1);
+        let (made, held) = after_command(&at, &commit, since);
+        keep_record(repo, index, held);
+        note_made(&held_file(repo, index), &at, WARM_UP, made.ignored);
         crate::housekeep::trim_slot(repo, index);
         out.push((index, code, began.elapsed().as_secs()));
     }
@@ -715,11 +855,18 @@ pub fn describe(w: &Warm) -> String {
     if !w.copied.is_empty() {
         out.push_str(&format!("crosstalk: copied back into this wire what the command changed: {}\n", some(&w.copied)));
     }
-    if !w.new.is_empty() {
+    if !w.left.is_empty() {
+        let folder = w.ran_in.strip_prefix(&w.folder).map(|p| p.to_path_buf()).unwrap_or_default();
+        let note = match folder.as_os_str().is_empty() {
+            true => String::new(),
+            false => format!(", relative to {}", folder.display()),
+        };
         out.push_str(&format!(
-            "crosstalk: new in this wire, made by the command: {}. If that is test output, delete it or have Git ignore it: \
-             an untracked file keeps the wire from being dropped.\n",
-            some(&w.new)
+            "crosstalk: new file(s) the command made were left in the build folder ({}), not copied into this wire: {}. \
+             To bring one in, run the build again with `--take <path>`{note}; the next build of another wire removes \
+             the ignored ones.\n",
+            w.folder.display(),
+            some(&grouped(&w.left))
         ));
     }
     if !w.skipped.is_empty() {

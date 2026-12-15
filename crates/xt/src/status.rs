@@ -161,6 +161,8 @@ pub struct Report {
     /// A newer Crosstalk release detected from GitHub releases/tags (cached).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub update_available: Option<crate::update::UpdateNotice>,
+    /// The main folder is behind trunk: how far and why.
+    pub main_behind: Option<String>,
 }
 
 /// Gather status for every wire. With `quick`, skips untracked-file walks,
@@ -362,6 +364,7 @@ pub fn gather(repo: &Repo, cwd: &Path, quick: bool) -> Result<Report> {
         largest,
         seed: (!repo.cfg.seed.is_empty()).then(|| crate::seed::describe_state(repo, seed_state.as_ref())),
         update_available: crate::update::available(),
+        main_behind: crate::mainfollow::behind_line(repo),
     })
 }
 
@@ -400,6 +403,9 @@ pub fn render(report: &Report, all: bool) -> String {
         Tier::Plain => "Storage: PLAIN. Every wire is a full copy; `xt doctor` explains why.\n",
     });
     out.push_str(&format!("You are in: {}\n", report.here));
+    if let Some(line) = &report.main_behind {
+        out.push_str(&format!("{line}\n"));
+    }
     if report.wires.is_empty() {
         out.push_str("No wires yet. `xt wire new <name>` makes one.\n");
     }

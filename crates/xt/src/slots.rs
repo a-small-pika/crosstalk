@@ -332,53 +332,78 @@ fn summarize_running(busy: &[Job], count: usize, skip_pid: Option<u32>) -> Strin
     }
 }
 
+/// When each slot comes free, as far as can be told: seconds from now, or
+/// `None` where nothing says, as for a build that has run past its usual
+/// time or has neither history nor `--max-hold`. Such a slot is never taken
+/// for a free one: that is how a queue said "starts in about 0 s" for a
+/// minute on end.
+struct Freeing(Vec<Option<u64>>);
+
+impl Freeing {
+    fn of(busy: &[Job], count: usize, past: &[Past], now: u64) -> Freeing {
+        let mut slots: Vec<Option<u64>> = busy.iter().map(|job| remaining_of(job, past, now).0).collect();
+        slots.resize(count.max(slots.len()), Some(0));
+        Freeing(slots)
+    }
+
+    /// The slot that comes free first among those that can be told.
+    fn first_known(&self) -> Option<usize> {
+        (0..self.0.len()).filter(|&i| self.0[i].is_some()).min_by_key(|&i| self.0[i])
+    }
+
+    /// When a waiter starts: seconds, and whether that is only an upper
+    /// bound (a slot with no estimate may come free sooner). `None` when
+    /// nothing can be said.
+    fn start(&self, exclusive: bool) -> Option<(u64, bool)> {
+        let unknown = self.0.iter().any(Option::is_none);
+        match exclusive {
+            // Waits for every slot.
+            true if unknown => None,
+            true => self.0.iter().flatten().max().map(|&s| (s, false)),
+            false => self.first_known().and_then(|i| self.0[i]).map(|s| (s, unknown && s > 0)),
+        }
+    }
+
+    /// A waiter starting at `starts` and taking `takes` holds its slots.
+    fn take(&mut self, exclusive: bool, starts: Option<u64>, takes: Option<u64>) {
+        let until = match (starts, takes) {
+            (Some(s), Some(t)) => Some(s + t),
+            _ => None,
+        };
+        match exclusive {
+            true => self.0.iter_mut().for_each(|f| *f = until),
+            false => {
+                if let Some(i) = self.first_known() {
+                    self.0[i] = until;
+                }
+            }
+        }
+    }
+}
+
 /// Estimated wait before `ticket_name` starts, as a short phrase, when history
 /// or `--max-hold` lets us estimate it.
 fn estimate_wait(busy: &[Job], line: &[(String, Job)], ticket_name: &str, count: usize, past: &[Past]) -> Option<String> {
     let now = now_unix();
-    let mut free_at: Vec<u64> = Vec::with_capacity(count);
-    let mut bounded_only = false;
-    let mut any_known = false;
-    for job in busy {
-        let (rem, is_bound) = remaining_of(job, past, now);
-        match rem {
-            Some(r) => {
-                any_known = true;
-                bounded_only |= is_bound;
-                free_at.push(r);
-            }
-            None => free_at.push(0),
-        }
-    }
-    if !any_known {
-        return None;
-    }
-    free_at.resize(count.max(free_at.len()), 0);
-    let mut known = true;
+    let mut bounded_only = busy.iter().any(|job| remaining_of(job, past, now).1);
+    let mut freeing = Freeing::of(busy, count, past, now);
     for (name, job) in line {
-        free_at.sort_unstable();
-        let starts = match job.exclusive {
-            true => free_at.last().copied().unwrap_or(0),
-            false => free_at.first().copied().unwrap_or(0),
-        };
+        let starts = freeing.start(job.exclusive);
         if name == ticket_name {
-            if !known || starts == 0 {
+            let (secs, at_most) = starts?;
+            if secs == 0 {
                 return None;
             }
-            return Some(match bounded_only {
-                true => format!("; starts within {} (max-hold)", span(starts)),
-                false => format!("; starts in about {}", span(starts)),
+            return Some(match bounded_only || at_most {
+                true => format!("; starts within {}{}", span(secs), if bounded_only { " (max-hold)" } else { "" }),
+                false => format!("; starts in about {}", span(secs)),
             });
         }
-        let takes = usual(past, &job.who, &job.what).or(job.max_hold);
-        if usual(past, &job.who, &job.what).is_none() && job.max_hold.is_some() {
+        let usual_time = usual(past, &job.who, &job.what);
+        if usual_time.is_none() && job.max_hold.is_some() {
             bounded_only = true;
         }
-        match (takes, job.exclusive) {
-            (Some(t), true) => free_at.iter_mut().for_each(|f| *f = starts + t),
-            (Some(t), false) => free_at[0] = starts + t,
-            (None, _) => known = false,
-        }
+        freeing.take(job.exclusive, starts.map(|(s, _)| s), usual_time.or(job.max_hold));
     }
     None
 }
@@ -426,10 +451,8 @@ pub fn describe(repo: &Repo) -> String {
     let mut out = format!("Build slots: {} of {count} in use, {} waiting.\n", busy.len(), line.len());
     let mut shown: Vec<u32> = Vec::new();
     // When each slot comes free, as far as can be told, for the waits below.
-    let mut free_at: Vec<u64> = Vec::new();
+    let mut freeing = Freeing::of(&busy, count, &past, now);
     for job in &busy {
-        let (rem, _) = remaining_of(job, &past, now);
-        free_at.push(rem.unwrap_or(0));
         if !job.exclusive {
             out.push_str(&format!("  running   {:<18} {}  {}{}\n", job.who, job.what, details(job), left(job)));
         } else if held_by(job.pid) == count && !shown.contains(&job.pid) {
@@ -438,32 +461,33 @@ pub fn describe(repo: &Repo) -> String {
             out.push_str(&format!("  exclusive {:<18} {}  {}{}\n", job.who, job.what, details(job), left(job)));
         }
     }
-    free_at.resize(count.max(free_at.len()), 0);
-    let mut known = true;
     for (place, (_, job)) in line.iter().enumerate() {
-        let wants = match job.exclusive {
-            true => format!("  [exclusive: holds {} of {count} slots]", held_by(job.pid)),
-            false => String::new(),
+        // An exclusive waiter takes slots as they come free and holds them
+        // while it waits for the rest: how many, and for how long.
+        let wants = match (job.exclusive, held_by(job.pid)) {
+            (true, 0) => format!("  [exclusive: waits for all {count} slots]"),
+            (true, n) => {
+                let first = busy.iter().filter(|j| j.pid == job.pid).map(|j| j.since).min().unwrap_or(now);
+                format!("  [exclusive: holds {n} of {count} slots, the first for {}]", minutes(first))
+            }
+            (false, _) => String::new(),
         };
         // Each waiter takes the slot that comes free first; an exclusive one
-        // waits for the last. Unknown durations make the rest unknown.
-        free_at.sort_unstable();
-        let starts = match job.exclusive {
-            true => free_at.last().copied().unwrap_or(0),
-            false => free_at.first().copied().unwrap_or(0),
-        };
+        // waits for the last. A slot nothing can be told about is unknown,
+        // never free, and so is everything after it.
+        let starts = freeing.start(job.exclusive);
         let takes = usual(&past, &job.who, &job.what);
-        let guess = match (known, takes) {
-            (true, Some(t)) => format!("  [starts in about {}, takes about {}]", span(starts), span(t)),
-            (true, None) => format!("  [starts in about {}]", span(starts)),
-            (false, Some(t)) => format!("  [takes about {}]", span(t)),
-            (false, None) => String::new(),
+        let when = match starts {
+            Some((0, _)) => "starts as soon as it is its turn".to_string(),
+            Some((secs, false)) => format!("starts in about {}", span(secs)),
+            Some((secs, true)) => format!("starts within about {}", span(secs)),
+            None => "start unknown: a build ahead has run past its usual time or has none".to_string(),
         };
-        match (takes.or(job.max_hold), job.exclusive) {
-            (Some(t), true) => free_at.iter_mut().for_each(|f| *f = starts + t),
-            (Some(t), false) => free_at[0] = starts + t,
-            (None, _) => known = false,
-        }
+        let guess = match takes {
+            Some(t) => format!("  [{when}, takes about {}]", span(t)),
+            None => format!("  [{when}]"),
+        };
+        freeing.take(job.exclusive, starts.map(|(s, _)| s), takes.or(job.max_hold));
         out.push_str(&format!("  waiting {} {:<18} {}  {}{wants}{guess}\n", place + 1, job.who, job.what, details(job)));
     }
     out
@@ -928,13 +952,22 @@ fn wait_command(mut child: std::process::Child, program: &str, limit: Option<Dur
     }
 }
 
-/// A command that runs `line` through the platform shell.
+/// A command that runs `line` through the platform shell, exactly as typed.
+///
+/// On Windows the line reaches `cmd` as written. Passed as an ordinary
+/// argument, Rust would escape its quotes as `\"`, which `cmd` does not read,
+/// so `python -c "..."` arrived broken. With `/S`, `cmd` removes only the
+/// outer quotes added here, whatever the line itself starts with.
 pub fn shell(line: &str) -> Command {
-    if cfg!(windows) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
         let mut c = crate::procs::command("cmd");
-        c.args(["/C", line]);
+        c.raw_arg(format!("/S /C \"{line}\""));
         c
-    } else {
+    }
+    #[cfg(not(windows))]
+    {
         let mut c = crate::procs::command("sh");
         c.args(["-c", line]);
         c
@@ -989,6 +1022,31 @@ mod tests {
         let line = vec![("001-99".to_string(), waiter)];
         let eta = estimate_wait(&busy, &line, "001-99", 4, &[]).expect("max-hold gives an upper-bound estimate");
         assert!(eta.contains("starts within") && eta.contains("max-hold"), "{eta}");
+    }
+
+    #[test]
+    fn a_build_past_its_usual_time_is_never_taken_for_a_free_slot() {
+        let now = now_unix();
+        let job = |pid, since: u64| Job {
+            pid,
+            who: "w".into(),
+            what: "cargo test".into(),
+            since: now.saturating_sub(since),
+            exclusive: false,
+            session: None,
+            max_hold: None,
+        };
+        // It usually takes 30 s and has run for 60: nothing says when it ends.
+        let past = vec![Past { who: "w".into(), what: "cargo test".into(), seconds: 30, code: 0, exclusive: false, ended: now }];
+        let busy = vec![job(1, 60)];
+        let f = Freeing::of(&busy, 1, &past, now);
+        assert_eq!(f.start(false), None, "unknown, not 0 s");
+        assert_eq!(f.start(true), None);
+        // With a second slot that frees in 10 s, a waiter starts within 10 s.
+        let busy = vec![job(1, 60), job(2, 20)];
+        let f = Freeing::of(&busy, 2, &past, now);
+        assert_eq!(f.start(false), Some((10, true)));
+        assert_eq!(f.start(true), None, "an exclusive waiter needs the unknown one too");
     }
 
     #[cfg(windows)]

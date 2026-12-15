@@ -158,7 +158,9 @@ Built:
 - **Warm builds:** rustc keeps incremental state only in the folder that made it, so
   `xt init --warm-builds on` makes `xt build -- cargo ...` from a wire run in its build
   slot's fixed folder (`warm.rs`, `xt_dir/slots/<n>`), brought to a snapshot commit of
-  the wire's files, with what the command changes copied back. A record of what each
+  the wire's files, with what the command changes in the wire's own files copied back
+  (new and ignored files stay in the folder, named; ignored ones another wire's
+  build made are removed first, `warm::clear_others`). A record of what each
   folder holds (`state/slots/held/<n>.json`) lets the next build rewrite only the paths
   that can differ, with `update-index --index-info` and `checkout-index`; without one,
   `git checkout --force` and `git clean` bring the whole folder. The

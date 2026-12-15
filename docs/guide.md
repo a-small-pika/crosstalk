@@ -406,7 +406,14 @@ Trunk stands for one branch, recorded when Crosstalk is set up (`xt doctor` show
 plays no part:
 
 - **The main folder is on the trunk branch:** when a plug lands, the folder is
-  fast-forwarded if that cannot overwrite anything of yours.
+  fast-forwarded if that cannot overwrite anything of yours. When it cannot be, the
+  landing says why: Git's own reason, the files changed both there and by trunk, and
+  any program holding open a file Git had to replace. A folder Git left partly
+  updated (some files already at trunk's version, the branch and index not) is found
+  and said so, and files already at trunk's version are taken as they are next time.
+  Until it catches up, `xt status` and the session note in the main folder start with
+  `MAIN FOLDER BEHIND`, since what runs from it is old. `xt sync` in the main folder
+  tries again at once; the next landing does too.
 - **The main folder is on another branch, or on none:** its files and that branch are
   left alone. The trunk branch itself is moved to trunk, and the result says so.
 - **Commits made directly on the trunk branch** are not trusted either. They are
@@ -442,6 +449,13 @@ use `--add-check "<command>"`, `--add-check-when "<paths>" "<command>"` and
 the other lists (owned, seeded and kept paths, trunk checks), and prints the whole
 setup as one `xt init` command to copy and edit; it changes nothing.
 
+A check is one command line, given to the platform's shell exactly as typed (`cmd` on
+Windows, `sh` elsewhere): quotes, `&&` and pipes work as they do when you type the
+line yourself, as in `--check "python -c \"import sys; sys.exit(0)\""`. Name a script
+in the repository with its folder, as in `.\tools\check.cmd` or `./tools/check.sh`:
+where `NoDefaultCurrentDirectoryInExePath` is set, as some agent hosts do, `cmd` does
+not look in the current folder for a bare name.
+
 Plugs run the checks shortest first, by how long each took in its recent passing runs
 (the median of up to nine), and ones with no passing run yet first of all, so a quick
 check that fails does so before a long build has run. `xt plug --dry-run` lists them
@@ -471,7 +485,9 @@ and any Git-ignored input paths present in the wire that are not on the seed lis
 uncovered files it also names checks that earlier plugs added for themselves when they
 changed files in the same folders (the first two folders of each path), newest first. It
 exits with 2 on a conflict and with 1 when the wire has changes that are not committed,
-as the plug itself would refuse them. `--check` works with it, to see the list with that
+as the plug itself would refuse them. With such changes, the rest of the dry run
+includes them, as if they were committed, so the checks to run by hand can be chosen
+before the commit; `--run-checks` runs them on that. `--check` works with it, to see the list with that
 check in.
 
 ```powershell
@@ -566,7 +582,8 @@ xt init --trunk-check "cargo build --release -p game" --trunk-check-every 10
 ### Staying up to date: `xt sync`
 
 Merges the latest trunk into the wire. Used after a conflict, or to pick up other
-agents' landed work.
+agents' landed work. In the main folder it brings the folder up to trunk, as a
+landing does, and says what stops it.
 
 ### Stacking a wire on unlanded work
 
@@ -910,11 +927,18 @@ path, which keeps its `target` from build to build, whichever wire asked:
   is brought to the commit as before.
 - The command runs there, at the same place inside the folder as it was started from
   in the wire. A wire goes back to the slot it used last when that slot is free.
-- Files the command changes or makes outside `target` (a formatter's edits, test
-  output, snapshot files) are copied back into the wire, unless the wire's copy
-  changed while the command ran; it says which, and the last line, the one that says
-  how the command ended, names them again, with the new ones Git does not track,
-  which `xt wire drop` would otherwise refuse the wire for.
+- Changes the command makes to the wire's own files outside `target` (a formatter's
+  edits, updated snapshot files) are copied back into the wire, unless the wire's
+  copy changed while the command ran; it says which, and the last line, the one that
+  says how the command ended, names them again.
+- New files the command makes, whether Git ignores them or not (test output,
+  generated folders), stay in the slot's folder and are named, grouped by folder.
+  `--take <path>` brings one into the wire. Copying them all back cost room and left
+  untracked files that kept a wire from being plugged.
+- Ignored files a command made in a slot's folder stay there for the same wire's next
+  build, as a generator's output should. Before another wire's command runs there,
+  they are removed, so that one wire never builds with another wire's older generated
+  files. The gate lane does the same from plug to plug.
 - Files on the [seed list](#files-git-ignores-the-seed-list) are brought into the
   slot's folder before each warm build (and `--warm-up`), as clones. Other files Git
   ignores are not carried: wire-local generated output and unseeded `node_modules` stay
@@ -1507,7 +1531,7 @@ and letter works with the existing settings; bases are rebuilt when next needed.
 | `xt check` | Runs the trunk checks against trunk. `--if-due` |
 | `xt cache` | What the shared Rust compile cache holds, and how often it saved a compile. `--trim` removes what no wire can use (and the least recently used when the volume is short); `--clear` |
 | `xt whoami` | Shows, or with `--model`, `--session`, `--transcript` keeps, who is recorded as writing. `--env` prints `XT_*` lines |
-| `xt sync` | Merges the latest trunk into the wire. `--from <wire, branch or commit>` merges that instead |
+| `xt sync` | Merges the latest trunk into the wire; in the main folder, brings the folder up to trunk. `--from <wire, branch or commit>` merges that instead |
 | `xt own <path>...` | Makes protected paths editable. `--deep`, `--for <ref>` |
 | `xt build -- <command>` | Runs a command in a build slot, in the order asked; with warm builds on, `cargo` from a wire runs in the slot's warm folder, and `--take <path>[=<where>]` copies a built file into the wire. Ends with a line saying how the command ended and naming the files copied back into the wire. `--queue` shows the line with time estimates; `--exclusive` takes every slot and reports other processes' load; `--max-hold <time>` stops a command that runs too long; `--here`, `--warm`, `--warm-up`; `--trim` and `--trim-all` trim the slots' warm folders; `--repo <folder>` from outside the repository |
 | `xt lock <name> -- <command>` | Runs a command while holding a named lock |
