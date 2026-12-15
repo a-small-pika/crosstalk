@@ -31,7 +31,10 @@ Built:
   `--keep-limit-gb` above which a removal is refused without `--allow-large-keep`,
   `--seed` ignored files cloned into every new wire, every warm build slot, the gate
   lane and the trunk-check folder, from a copy on the wires' volume kept level with the
-  main folder when the main folder cannot share blocks with them: `seed.rs`; `--add-seed`
+  main folder when the main folder cannot share blocks with them: `seed.rs` (`look`
+  asks Git for the paths at most every 30 minutes and always compares their files,
+  updating the copy under the seed lock alone; `fill` clones the paths in parallel
+  under that lock shared); `--add-seed`
   and `--remove-seed` edit one item at a time; `doctor`, `wire new` and MCP `wire_new`
   also surface unseeded `node_modules` and ignored paths in a `--from` source wire),
   `wire new|describe|list|drop|trim|migrate|checks|seed` (each wire has an 8-to-32-word
@@ -40,6 +43,9 @@ Built:
   hard-linked paths editable upfront, and both CLI and MCP `wire_new` list remaining
   read-only linked and hard-linked folders; `wire seed --all` seeds all existing
   wires, idle slots and gate lane; new fills in Git LFS pointer files where it can, as does each new base,
+  prints each stage on stderr through `trace::progress`, leaves a note in
+  `state/making/` while it works for `whoami` and `status` (`wire::making`), and
+  `--light` skips build output and the seed list,
   and names any left; drop takes several names, `--group` for a wire and its lanes,
   names each process using a wire, found
   by working folder, program, open files from the handle table (`procs::open_under`)
@@ -93,7 +99,11 @@ Built:
   collapsed rate-limited wait lines with estimates in `slots.rs`, contention notes on
   failed non-exclusive builds, caller `CARGO_TARGET_DIR` kept when pointing inside the
   wire on non-warm builds and announced when cleared, `--repo` from outside the
-  repository, build times kept for the queue's estimates in `slots::remember`), `xt lock` (named
+  repository, build times kept for the queue's estimates in `slots::remember_with`:
+  keyed by a fingerprint of the whole command (`Job::key`), with load, the estimate
+  given, the wait and the slot; `slots::usual` takes the last five passing runs in any
+  wire, a slowdown per extra build learned from history, or a guess by program and
+  first two arguments; the newest 3,000 runs are kept), `xt lock` (named
   locks), `golden save` (Cargo build output for new
   wires). The gate lane is kept from plug to plug as a folder of real copies, like a
   build slot's (`warm::bring_lane`, `state/slots/held/lane.json`), so checks see what

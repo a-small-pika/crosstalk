@@ -198,6 +198,16 @@ creating the new wire. If copying or making files editable fails later, the erro
 names the existing wire. Inspect it before continuing or dropping it to start over.
 A corrected request can reuse the name after a validation failure.
 
+Making a wire in a large repository takes a while: in one with 65,000 tracked files
+and 35,000 seeded ones, about 45 to 55 s, most of it cloning the seed list's files.
+`xt wire new` says where the wire goes at once, then each stage as it ends, with its
+time, on stderr. Until it is done, `xt whoami` in the new folder names the wire, and
+`xt status` says it is being made; a wire whose maker stopped half way is named there
+too, with `xt wire drop <name>` to remove it. `xt wire new <name> --light` is the
+quickest: it leaves out both the saved build output and the seed list's files.
+`xt build` loses nothing by it, since build slots have the seed list's files of their
+own, and `xt wire seed` brings them into the wire later if it needs them itself.
+
 A wire is for one piece of work, and says what that is: `--description` with 8 to 32
 words at `xt wire new`, or `xt wire describe "<description>"` later. A description
 outside that length is refused. A wire made without one is recorded as not
@@ -234,6 +244,14 @@ ignores are brought, never tracked ones.
 - **Kept up to date.** Each use first compares the copy with the main folder by size
   and write time: a changed or new file is copied again, and one the main folder no
   longer has is dropped. `xt wire new` says what came and what the copy took.
+- **Which paths, at most every half hour.** Asking Git which paths the list finds
+  takes seconds in a large repository, so it is asked at most every 30 minutes, and
+  the paths found are used in between. What is in them is still compared on every
+  use. Only a folder that is new in the main folder can take that long to reach new
+  wires; `xt wire seed` always asks again.
+- **Side by side.** The paths are cloned in parallel, and any number of wires, slots
+  and lanes can be filled from the copy at once; only bringing the copy up to date
+  waits for them.
 - **Everywhere a build runs.** Warm build slots, the gate lane and the trunk-check
   folder get the files too, so a build or check sees what a wire sees. A linked folder
   on the way is made the wire's own first, so the base is never written.
@@ -789,6 +807,23 @@ job rather than one per slot — then says how long each running build usually t
 its `--max-hold` upper bound) and how long it has left, and when each waiter should
 start. An agent can decide from it whether to wait or do something else first.
 
+How an estimate is made:
+
+- **By the whole command.** A run is known by a fingerprint of its whole command, so
+  two commands that start alike (`cargo test ... -- parse` and `cargo test ... --
+  --include-ignored`) never share a history, though both are shown cut short.
+- **The last five that passed, in any wire.** The middle of the last five runs of the
+  same command that ended with 0. Failed runs are left out.
+- **How busy the slots are.** Each run is kept with how many builds were running when
+  it started. Once 50 runs that had company say how much slower that makes a build in
+  this repository, estimates allow for it (at most half again per extra build).
+- **A guess, said to be one.** A command that has never run is estimated from runs of
+  the same program and first two arguments, as "takes roughly", not "about".
+- **Checked against what happened.** Each run is kept with what the queue would have
+  said, and `xt build --queue` ends with how close the last day's estimates came.
+
+The history keeps the newest 3,000 runs.
+
 When a non-exclusive `xt build` fails while other builds were running or other
 processes loaded the machine, `xt build` notes the contention so timeout failures are
 not mistaken for code regressions.
@@ -842,7 +877,7 @@ passes its checks, or by `xt golden save` after a build. `xt wire new` says how 
 the output is and which commit it was built from, and `xt doctor` lists what is saved.
 A wire for work that builds nothing, such as documentation, can go without it:
 `xt wire new <name> --no-build-output` is quicker and takes no room, and Cargo makes
-what a later build needs.
+what a later build needs. `--light` leaves out the seed list's files as well.
 
 The scratch worktree that checks run in is always at the same path, so there the
 saved output is valid in full and Cargo rebuilds only what changed. Two things make
@@ -1516,7 +1551,7 @@ and letter works with the existing settings; bases are rebuilt when next needed.
 |---|---|
 | `xt init [options]` | Sets up a repository, or changes its settings. `--check`, `--check-when`, `--add-check`, `--add-check-when`, `--remove-check <n or command>`, `--check-order fastest\|given`, `--own`, `--add-own`, `--remove-own`, `--keep`, `--keep-limit-gb`, `--seed`, `--cache-dir <folder or none>`, `--feedback on\|off`; `--show` prints the setup as one command |
 | `xt agents install` / `print` / `instructions` / `guide` | Connects agents, shows the hook settings, prints the `AGENTS.md` section, or prints the details for agents. `--mcp`, `--antigravity`, `--instructions`, `--shared`, `--refresh` (refreshes existing integrations and every existing wire in place) |
-| `xt wire new <name>` | Creates a wire. `--description "<8 to 32 words>"`, `--from <wire, branch or commit>`, `--carry <path>`, `--own <path>`, `--verify`, `--full`, `--no-build-output` |
+| `xt wire new <name>` | Creates a wire, saying each stage as it goes. `--description "<8 to 32 words>"`, `--from <wire, branch or commit>`, `--carry <path>`, `--own <path>`, `--verify`, `--full`, `--no-build-output`, `--light` (no build output and no seed list) |
 | `xt wire describe "<words>"` | Says what a wire is for. `--wire <name>` |
 | `xt wire seed` | Brings the seed list's files into a wire that lacks some; files it has stay. `--wire <name>`, `--all` (all wires, idle slots, and gate lane) |
 | `xt wire list` | Lists every worktree of the repository, with what each wire is for |

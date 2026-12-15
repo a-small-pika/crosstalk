@@ -162,6 +162,9 @@ pub struct Report {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub update_available: Option<crate::update::UpdateNotice>,
     /// The main folder is behind trunk: how far and why.
+    /// Wires being made, or left half made.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub being_made: Vec<String>,
     pub main_behind: Option<String>,
 }
 
@@ -365,6 +368,7 @@ pub fn gather(repo: &Repo, cwd: &Path, quick: bool) -> Result<Report> {
         seed: (!repo.cfg.seed.is_empty()).then(|| crate::seed::describe_state(repo, seed_state.as_ref())),
         update_available: crate::update::available(),
         main_behind: crate::mainfollow::behind_line(repo),
+        being_made: crate::wire::making_lines(repo),
     })
 }
 
@@ -404,6 +408,9 @@ pub fn render(report: &Report, all: bool) -> String {
     });
     out.push_str(&format!("You are in: {}\n", report.here));
     if let Some(line) = &report.main_behind {
+        out.push_str(&format!("{line}\n"));
+    }
+    for line in &report.being_made {
         out.push_str(&format!("{line}\n"));
     }
     if report.wires.is_empty() {

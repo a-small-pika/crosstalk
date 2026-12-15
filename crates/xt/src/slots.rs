@@ -49,19 +49,33 @@ pub struct Job {
     /// Maximum hold time (`--max-hold`), in seconds, when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_hold: Option<u64>,
+    /// The whole command, as a fingerprint: what its history is kept by.
+    /// `what` is cut for reading, and two commands that start alike must
+    /// not share a history.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub key: String,
+}
+
+/// A fingerprint of a whole command, spaces collapsed.
+fn key_of(command: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let whole = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    let digest = Sha256::digest(whole.as_bytes());
+    digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
 
 impl Job {
     pub fn new(who: &str, what: &str) -> Job {
+        let key = key_of(what);
         let what: String = what.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(70).collect();
         let session = Some(crate::ident::Author::here(None, who).session).filter(|s| s != crate::ident::NOT_GIVEN);
-        Job { pid: std::process::id(), who: who.to_string(), what, since: now_unix(), exclusive: false, session, max_hold: None }
+        Job { pid: std::process::id(), who: who.to_string(), what, since: now_unix(), exclusive: false, session, max_hold: None, key }
     }
 }
 
 /// One finished build, kept so that the queue can say how long the next one
 /// of the same kind will take.
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, Default)]
 pub struct Past {
     pub who: String,
     pub what: String,
@@ -69,7 +83,37 @@ pub struct Past {
     pub code: i32,
     pub exclusive: bool,
     pub ended: u64,
+    /// The whole command's fingerprint ([`Job::key`]); lines written before
+    /// there was one are matched by `what`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub key: String,
+    /// How many builds were running when it started, itself included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load: Option<u32>,
+    /// What the queue would have said it takes, when it started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said: Option<u64>,
+    /// Seconds it waited for a slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waited: Option<u64>,
+    /// The build slot it ran in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<usize>,
 }
+
+/// What a finished build is kept with, besides how long it took.
+#[derive(Default, Clone, Copy)]
+pub struct Outcome {
+    pub seconds: u64,
+    pub code: i32,
+    pub load: Option<u32>,
+    pub said: Option<u64>,
+    pub waited: Option<u64>,
+    pub slot: Option<usize>,
+}
+
+/// The newest runs kept: enough for every estimate, and the file stays small.
+const HISTORY_KEPT: usize = 3000;
 
 fn history_file(repo: &Repo) -> PathBuf {
     repo.state.join("builds.jsonl")
@@ -77,23 +121,33 @@ fn history_file(repo: &Repo) -> PathBuf {
 
 /// Keep how long a build took. Never fails a build.
 pub fn remember(repo: &Repo, job: &Job, seconds: u64, code: i32) {
+    remember_with(repo, job, Outcome { seconds, code, ..Outcome::default() })
+}
+
+/// As [`remember`], with what else is known about the run.
+pub fn remember_with(repo: &Repo, job: &Job, o: Outcome) {
     use std::io::Write;
     let past = Past {
         who: job.who.clone(),
         what: job.what.clone(),
-        seconds,
-        code,
+        seconds: o.seconds,
+        code: o.code,
         exclusive: job.exclusive,
         ended: now_unix(),
+        key: job.key.clone(),
+        load: o.load,
+        said: o.said,
+        waited: o.waited,
+        slot: o.slot,
     };
     let file = history_file(repo);
-    // Kept short: the newest runs are the ones that say anything.
-    if fs::metadata(&file).is_ok_and(|m| m.len() > 512 << 10) {
+    // Kept to the newest runs, by count: they are the ones that say anything.
+    if fs::metadata(&file).is_ok_and(|m| m.len() > 400 << 10) {
         if let Ok(Some(_guard)) = try_named(repo, "builds-history") {
-            if fs::metadata(&file).is_ok_and(|m| m.len() > 512 << 10) {
-                if let Ok(text) = fs::read_to_string(&file) {
-                    let lines: Vec<&str> = text.lines().collect();
-                    let kept = lines[lines.len() / 2..].join("\n") + "\n";
+            if let Ok(text) = fs::read_to_string(&file) {
+                let lines: Vec<&str> = text.lines().collect();
+                if lines.len() > HISTORY_KEPT + HISTORY_KEPT / 10 {
+                    let kept = lines[lines.len() - HISTORY_KEPT..].join("\n") + "\n";
                     let _ = crate::repo::atomic_write(&file, kept.as_bytes());
                 }
             }
@@ -125,17 +179,126 @@ pub fn verdict(code: i32, seconds: u64, limited: bool) -> String {
     }
 }
 
-/// How long a build of `what` usually takes: the middle of its last five
-/// runs that ended normally in the same wire, else anywhere.
-fn usual(past: &[Past], who: &str, what: &str) -> Option<u64> {
-    let middle = |runs: Vec<u64>| -> Option<u64> {
-        let mut runs: Vec<u64> = runs.into_iter().rev().take(5).collect();
-        runs.sort_unstable();
-        runs.get(runs.len() / 2).copied()
+/// How long a build usually takes, and whether that is only a guess from
+/// similar commands.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Usual {
+    pub secs: u64,
+    pub guess: bool,
+}
+
+/// Whether a past run is of the same command as `job`.
+fn same_command(p: &Past, job: &Job) -> bool {
+    match p.key.is_empty() || job.key.is_empty() {
+        true => p.what == job.what,
+        false => p.key == job.key,
+    }
+}
+
+/// The program and its first two arguments: what a guess goes by.
+fn head(what: &str) -> String {
+    what.split_whitespace().take(3).collect::<Vec<_>>().join(" ")
+}
+
+fn median(mut v: Vec<u64>) -> Option<u64> {
+    v.sort_unstable();
+    v.get(v.len() / 2).copied()
+}
+
+/// How much slower a build runs for each other build beside it, learned
+/// from this repository's history: each run that had company, against the
+/// same command's runs alone. `None` until 50 such runs say so; held
+/// between 0 and 50%.
+fn slowdown(past: &[Past]) -> Option<f64> {
+    let id = |p: &Past| if p.key.is_empty() { p.what.clone() } else { p.key.clone() };
+    let mut alone: std::collections::HashMap<String, Vec<u64>> = std::collections::HashMap::new();
+    for p in past.iter().filter(|p| p.code == 0 && p.load == Some(1)) {
+        alone.entry(id(p)).or_default().push(p.seconds);
+    }
+    let alone: std::collections::HashMap<String, u64> =
+        alone.into_iter().filter_map(|(k, v)| median(v).filter(|m| *m >= 5).map(|m| (k, m))).collect();
+    let mut per_build: Vec<f64> = past
+        .iter()
+        .filter(|p| p.code == 0)
+        .filter_map(|p| {
+            let load = p.load.filter(|l| *l > 1)?;
+            let m = *alone.get(&id(p))?;
+            Some((p.seconds as f64 / m as f64 - 1.0) / (load - 1) as f64)
+        })
+        .collect();
+    if per_build.len() < 50 {
+        return None;
+    }
+    per_build.sort_by(|a, b| a.total_cmp(b));
+    Some(per_build[per_build.len() / 2].clamp(0.0, 0.5))
+}
+
+/// How many builds run now: one per process, at least one.
+fn load_of(busy: &[Job]) -> u32 {
+    let mut pids: Vec<u32> = busy.iter().map(|j| j.pid).collect();
+    pids.sort_unstable();
+    pids.dedup();
+    pids.len().max(1) as u32
+}
+
+/// How long a build of `job`'s command usually takes, with `load` builds
+/// running: the middle of its last five runs that ended normally, in any
+/// wire, adjusted for how busy the slots are then and now. With no run of
+/// the same command, a guess from runs of the same program and first two
+/// arguments.
+fn usual(past: &[Past], job: &Job, load: u32) -> Option<Usual> {
+    let ok: Vec<&Past> = past.iter().filter(|p| p.code == 0).collect();
+    let same: Vec<&Past> = ok.iter().copied().filter(|p| same_command(p, job)).collect();
+    let (runs, guess) = match same.is_empty() {
+        false => (same, false),
+        true => {
+            let h = head(&job.what);
+            let like: Vec<&Past> = ok.into_iter().filter(|p| head(&p.what) == h).collect();
+            if like.is_empty() {
+                return None;
+            }
+            (like, true)
+        }
     };
-    let same = |p: &&Past| p.what == what && p.code == 0;
-    middle(past.iter().filter(same).filter(|p| p.who == who).map(|p| p.seconds).collect())
-        .or_else(|| middle(past.iter().filter(same).map(|p| p.seconds).collect()))
+    let last: Vec<&Past> = runs.into_iter().rev().take(5).collect();
+    let mut secs = median(last.iter().map(|p| p.seconds).collect())?;
+    if let Some(k) = slowdown(past) {
+        let then = median(last.iter().filter_map(|p| p.load.map(u64::from)).collect()).unwrap_or(1).max(1);
+        let factor = |l: u64| 1.0 + k * (l.max(1) - 1) as f64;
+        secs = (secs as f64 * factor(u64::from(load)) / factor(then)).round() as u64;
+    }
+    Some(Usual { secs, guess })
+}
+
+/// What the queue would say a build of `job`'s command takes now: kept
+/// with the run, to see afterwards how good that was.
+pub fn estimate_for(repo: &Repo, job: &Job) -> Option<u64> {
+    let busy = running(repo);
+    usual(&history(repo), job, load_of(&busy)).map(|u| u.secs)
+}
+
+/// How many builds run now, this one included.
+pub fn load_now(repo: &Repo) -> u32 {
+    load_of(&running(repo))
+}
+
+/// One line on how close the estimates of the last day came, when there
+/// are enough to say.
+fn accuracy(past: &[Past], now: u64) -> Option<String> {
+    let day: Vec<(u64, u64)> = past
+        .iter()
+        .filter(|p| p.code == 0 && p.ended + 86_400 >= now)
+        .filter_map(|p| p.said.map(|s| (s, p.seconds)))
+        .collect();
+    if day.len() < 5 {
+        return None;
+    }
+    let close = day.iter().filter(|(said, took)| said.abs_diff(*took) <= (took / 4).max(10)).count();
+    Some(format!(
+        "Estimates in the last day: {}% of {} finished build(s) within 25% (or 10 s) of the time they took.",
+        close * 100 / day.len(),
+        day.len()
+    ))
 }
 
 pub fn span(seconds: u64) -> String {
@@ -291,9 +454,9 @@ fn short_cmd(what: &str, max: usize) -> String {
 
 /// Remaining seconds for a running job: from history (`usual`), else bounded by
 /// `max_hold` (`bounded == true`).
-fn remaining_of(job: &Job, past: &[Past], now: u64) -> (Option<u64>, bool) {
+fn remaining_of(job: &Job, past: &[Past], now: u64, load: u32) -> (Option<u64>, bool) {
     let ran = now.saturating_sub(job.since);
-    if let Some(u) = usual(past, &job.who, &job.what) {
+    if let Some(u) = usual(past, job, load).map(|u| u.secs) {
         if u > ran {
             let rem = match job.max_hold {
                 Some(h) => (u - ran).min(h.saturating_sub(ran)),
@@ -341,7 +504,8 @@ struct Freeing(Vec<Option<u64>>);
 
 impl Freeing {
     fn of(busy: &[Job], count: usize, past: &[Past], now: u64) -> Freeing {
-        let mut slots: Vec<Option<u64>> = busy.iter().map(|job| remaining_of(job, past, now).0).collect();
+        let load = load_of(busy);
+        let mut slots: Vec<Option<u64>> = busy.iter().map(|job| remaining_of(job, past, now, load).0).collect();
         slots.resize(count.max(slots.len()), Some(0));
         Freeing(slots)
     }
@@ -385,7 +549,8 @@ impl Freeing {
 /// or `--max-hold` lets us estimate it.
 fn estimate_wait(busy: &[Job], line: &[(String, Job)], ticket_name: &str, count: usize, past: &[Past]) -> Option<String> {
     let now = now_unix();
-    let mut bounded_only = busy.iter().any(|job| remaining_of(job, past, now).1);
+    let load = load_of(busy);
+    let mut bounded_only = busy.iter().any(|job| remaining_of(job, past, now, load).1);
     let mut freeing = Freeing::of(busy, count, past, now);
     for (name, job) in line {
         let starts = freeing.start(job.exclusive);
@@ -399,7 +564,7 @@ fn estimate_wait(busy: &[Job], line: &[(String, Job)], ticket_name: &str, count:
                 false => format!("; starts in about {}", span(secs)),
             });
         }
-        let usual_time = usual(past, &job.who, &job.what);
+        let usual_time = usual(past, job, load).map(|u| u.secs);
         if usual_time.is_none() && job.max_hold.is_some() {
             bounded_only = true;
         }
@@ -436,12 +601,15 @@ pub fn describe(repo: &Repo) -> String {
     let held_by = |pid: u32| busy.iter().filter(|j| j.pid == pid).count();
     let past = history(repo);
     let now = now_unix();
+    let load = load_of(&busy);
     // Time left for a running build, from how long the same build took before
-    // or from its `--max-hold`.
+    // or from its `--max-hold`. A guess from similar commands says so.
     let left = |job: &Job| -> String {
         let ran = now.saturating_sub(job.since);
-        match (usual(&past, &job.who, &job.what), job.max_hold) {
-            (Some(u), _) if u > ran => format!("  [about {} left; usually {}]", span(u - ran), span(u)),
+        let est = usual(&past, job, load);
+        let about = if est.is_some_and(|u| u.guess) { "roughly" } else { "about" };
+        match (est.map(|u| u.secs), job.max_hold) {
+            (Some(u), _) if u > ran => format!("  [{about} {} left; usually {}]", span(u - ran), span(u)),
             (Some(u), Some(h)) => format!("  [over its usual {}; up to {} left on max-hold]", span(u), span(h.saturating_sub(ran))),
             (Some(u), None) => format!("  [over its usual {}]", span(u)),
             (None, Some(h)) => format!("  [up to {} left on max-hold]", span(h.saturating_sub(ran))),
@@ -476,19 +644,24 @@ pub fn describe(repo: &Repo) -> String {
         // waits for the last. A slot nothing can be told about is unknown,
         // never free, and so is everything after it.
         let starts = freeing.start(job.exclusive);
-        let takes = usual(&past, &job.who, &job.what);
+        let est = usual(&past, job, load);
+        let takes = est.map(|u| u.secs);
         let when = match starts {
             Some((0, _)) => "starts as soon as it is its turn".to_string(),
             Some((secs, false)) => format!("starts in about {}", span(secs)),
             Some((secs, true)) => format!("starts within about {}", span(secs)),
             None => "start unknown: a build ahead has run past its usual time or has none".to_string(),
         };
-        let guess = match takes {
-            Some(t) => format!("  [{when}, takes about {}]", span(t)),
+        let guess = match est {
+            Some(Usual { secs, guess: false }) => format!("  [{when}, takes about {}]", span(secs)),
+            Some(Usual { secs, guess: true }) => format!("  [{when}, takes roughly {}, going by similar commands]", span(secs)),
             None => format!("  [{when}]"),
         };
         freeing.take(job.exclusive, starts.map(|(s, _)| s), takes.or(job.max_hold));
         out.push_str(&format!("  waiting {} {:<18} {}  {}{wants}{guess}\n", place + 1, job.who, job.what, details(job)));
+    }
+    if let Some(line) = accuracy(&past, now) {
+        out.push_str(&format!("{line}\n"));
     }
     out
 }
@@ -1008,6 +1181,7 @@ mod tests {
             exclusive,
             session: None,
             max_hold,
+            key: String::new(),
         };
         let busy = vec![
             make(42, "bench-lane", "python bench.py --warm", true, Some(600)),
@@ -1035,9 +1209,10 @@ mod tests {
             exclusive: false,
             session: None,
             max_hold: None,
+            key: String::new(),
         };
         // It usually takes 30 s and has run for 60: nothing says when it ends.
-        let past = vec![Past { who: "w".into(), what: "cargo test".into(), seconds: 30, code: 0, exclusive: false, ended: now }];
+        let past = vec![Past { who: "w".into(), what: "cargo test".into(), seconds: 30, ended: now, ..Past::default() }];
         let busy = vec![job(1, 60)];
         let f = Freeing::of(&busy, 1, &past, now);
         assert_eq!(f.start(false), None, "unknown, not 0 s");
@@ -1047,6 +1222,59 @@ mod tests {
         let f = Freeing::of(&busy, 2, &past, now);
         assert_eq!(f.start(false), Some((10, true)));
         assert_eq!(f.start(true), None, "an exclusive waiter needs the unknown one too");
+    }
+
+    fn ran(command: &str, seconds: u64, load: Option<u32>) -> Past {
+        let job = Job::new("w", command);
+        Past { who: "w".into(), what: job.what, key: job.key, seconds, load, ended: now_unix(), ..Past::default() }
+    }
+
+    #[test]
+    fn commands_that_start_alike_keep_histories_of_their_own() {
+        let stem = "cargo test --profile fast --offline -p some-crate --lib --features one,two,three";
+        let (quick, slow) = (format!("{stem} -- parse"), format!("{stem} -- --include-ignored"));
+        assert_eq!(Job::new("w", &quick).what, Job::new("w", &slow).what, "the same once cut for reading");
+        let past = vec![ran(&quick, 2, None), ran(&slow, 400, None), ran(&quick, 3, None), ran(&slow, 420, None)];
+        assert_eq!(usual(&past, &Job::new("w", &quick), 1), Some(Usual { secs: 3, guess: false }));
+        assert_eq!(usual(&past, &Job::new("x", &slow), 1), Some(Usual { secs: 420, guess: false }), "from any wire");
+        // A line written before there were keys is matched by what was kept.
+        let old = Past { who: "w".into(), what: "make all".into(), seconds: 50, ended: now_unix(), ..Past::default() };
+        assert_eq!(usual(&[old], &Job::new("w", "make all"), 1).map(|u| u.secs), Some(50));
+        // Nothing of the same command: a guess from the same program and
+        // first two arguments, said to be one.
+        let other = format!("{stem} -- unseen");
+        let mut guessed = Job::new("w", &other);
+        guessed.what = "cargo test --profile something else".into();
+        assert_eq!(usual(&past, &guessed, 1).map(|u| u.guess), Some(true));
+        assert_eq!(usual(&past, &Job::new("w", "python other.py"), 1), None);
+    }
+
+    #[test]
+    fn the_slowdown_beside_other_builds_is_learned_once_there_is_enough() {
+        // 40 runs alone at 100 s; with another build beside them, 120 s.
+        let mut past: Vec<Past> = (0..40).map(|_| ran("cargo build", 100, Some(1))).collect();
+        past.extend((0..49).map(|_| ran("cargo build", 120, Some(2))));
+        assert_eq!(slowdown(&past), None, "49 runs with company are not enough");
+        past.push(ran("cargo build", 120, Some(2)));
+        let k = slowdown(&past).expect("50 are");
+        assert!((k - 0.2).abs() < 1e-9, "{k}");
+        // The last five ran with company: alone it would take 100 s.
+        assert_eq!(usual(&past, &Job::new("w", "cargo build"), 1).map(|u| u.secs), Some(100));
+        assert_eq!(usual(&past, &Job::new("w", "cargo build"), 3).map(|u| u.secs), Some(140));
+        // Never more than half again per build.
+        let wild: Vec<Past> = (0..10).map(|_| ran("x y", 10, Some(1))).chain((0..60).map(|_| ran("x y", 100, Some(2)))).collect();
+        assert_eq!(slowdown(&wild), Some(0.5));
+    }
+
+    #[test]
+    fn the_queue_says_how_close_its_estimates_came() {
+        let now = now_unix();
+        let with = |said, took| Past { said: Some(said), seconds: took, ended: now, ..Past::default() };
+        assert_eq!(accuracy(&std::iter::repeat_n(with(10, 10), 4).collect::<Vec<_>>(), now), None, "too few to say");
+        let mut past = vec![with(100, 110); 3];
+        past.extend([with(100, 200), with(10, 15)]);
+        let line = accuracy(&past, now).unwrap();
+        assert!(line.contains("80% of 5"), "{line}");
     }
 
     #[cfg(windows)]

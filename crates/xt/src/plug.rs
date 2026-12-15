@@ -1362,6 +1362,8 @@ fn run_check_as(
     log: &Path,
 ) -> Result<(bool, String, u64)> {
     let file = fs::File::create(log)?;
+    let slot_job = slots::Job::new(who, &format!("plug check: {}", check.run));
+    let (said, load) = (slots::estimate_for(repo, &slot_job), slots::load_now(repo));
     let mut cmd = slots::shell(&check.run);
     crate::cache::apply(&mut cmd, env);
     // The lane keeps its incremental state from plug to plug (see `rustcache`).
@@ -1392,8 +1394,8 @@ fn run_check_as(
         std::thread::sleep(Duration::from_millis(150));
     };
     let seconds = began.elapsed().as_secs();
-    let slot_job = slots::Job::new(who, &format!("plug check: {}", check.run));
-    slots::remember(repo, &slot_job, seconds, if passed { 0 } else { 1 });
+    let outcome = slots::Outcome { seconds, code: if passed { 0 } else { 1 }, load: Some(load), said, ..slots::Outcome::default() };
+    slots::remember_with(repo, &slot_job, outcome);
     Ok((passed, note, seconds))
 }
 

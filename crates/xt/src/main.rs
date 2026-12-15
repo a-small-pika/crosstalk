@@ -582,6 +582,11 @@ enum WireCmd {
         /// what a build needs again.
         #[arg(long)]
         no_build_output: bool,
+        /// Quickest: leave out both the saved build output and the seed
+        /// list's files (`xt wire seed <name>` adds those later). `xt build`
+        /// loses nothing, since build slots have the seed list's files of their own
+        #[arg(long)]
+        light: bool,
         /// With `--from <wire>`: block-clone this ignored file or folder (such
         /// as a built binary or generated bundle) from the source wire into
         /// the new wire (repeatable).
@@ -1044,7 +1049,13 @@ fn main() {
 
 /// The wire the current folder is in, and its name.
 fn here(repo: &Repo, cwd: &Path) -> Result<(PathBuf, String)> {
-    let (root, _) = wire::locate(repo, cwd).context("this command runs inside a wire")?;
+    let Some((root, _)) = wire::locate(repo, cwd) else {
+        // A wire still being made has no record yet, but is a wire.
+        if let Some(m) = wire::being_made_at(repo, cwd) {
+            return Ok((m.path, m.name));
+        }
+        anyhow::bail!("this command runs inside a wire");
+    };
     let name = repo
         .records()
         .into_iter()
@@ -1787,14 +1798,20 @@ fn run() -> Result<i32> {
         Cmd::Wire { cmd } => {
             let repo = Repo::open(&cwd)?;
             match cmd {
-                WireCmd::New { name, description, from, verify, full, no_build_output, carry, own } => {
+                WireCmd::New { name, description, from, verify, full, no_build_output, light, carry, own } => {
                     let inputs = wire::Inputs::validate(&repo, from.as_deref(), &carry, &own)?;
                     // Landed wires that were waiting for their session to end.
                     for gone in landed::sweep(&repo) {
                         eprintln!("crosstalk: removed landed wire {gone}, which nothing uses any more");
                     }
                     let purpose =
-                        wire::Purpose { description: description.clone(), author: Some(author_here(&repo)), no_build_output };
+                        wire::Purpose {
+                            description: description.clone(),
+                            author: Some(author_here(&repo)),
+                            no_build_output: no_build_output || light,
+                            no_seed: light,
+                        };
+                    trace::progress_on();
                     let made = wire::create(&repo, &name, from.as_deref(), verify, full, purpose)?;
                     let (carried, owned) = inputs.apply(&made.record)?;
                     let owned_names: Vec<String> = owned.iter().map(|(p, _)| p.clone()).collect();
@@ -2538,11 +2555,18 @@ fn run() -> Result<i32> {
             // Cargo from a wire builds in the slot's warm folder, when the repository says so.
             let warm = !in_place && wire_here.is_some() && (warm_asked || warm::wanted(&repo, &command));
             let prefer = if warm { warm::last_slot(&repo, &who) } else { None };
+            let asked = std::time::Instant::now();
             let held = match exclusive {
                 true => slots::acquire_all(&repo, &who, &command.join(" "), limit)?,
                 false => vec![slots::acquire_slot_with(&repo, &who, &command.join(" "), prefer, limit)?],
             };
             let began = std::time::Instant::now();
+            // Kept with the run, to see afterwards how good the estimate was.
+            let (said, load_then, waited) = {
+                let mut job = slots::Job::new(&who, &command.join(" "));
+                job.exclusive = exclusive;
+                (slots::estimate_for(&repo, &job), slots::load_now(&repo), asked.elapsed().as_secs())
+            };
             // For `--exclusive`: monitor external CPU every second and tag the
             // child so escaped children of this run are not counted as
             // contamination. For normal builds: note busy-machine contention if
@@ -2702,7 +2726,15 @@ fn run() -> Result<i32> {
             {
                 let mut job = slots::Job::new(&who, &command.join(" "));
                 job.exclusive = exclusive;
-                slots::remember(&repo, &job, took, code);
+                let outcome = slots::Outcome {
+                    seconds: took,
+                    code,
+                    load: Some(load_then),
+                    said,
+                    waited: Some(waited),
+                    slot: held.iter().map(|s| s.index).min(),
+                };
+                slots::remember_with(&repo, &job, outcome);
             }
             // Trim only what this build left behind while still holding its
             // slot, then release the slot immediately before any periodic or

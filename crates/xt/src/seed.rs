@@ -61,6 +61,13 @@ pub struct State {
     /// When the copy last had to take files from the main folder.
     #[serde(default)]
     pub copied_unix: u64,
+    /// The seed list as it was then: paths found under another list are not
+    /// used again.
+    #[serde(default)]
+    pub list: Vec<String>,
+    /// When Git was last asked which paths the seed list finds.
+    #[serde(default)]
+    pub paths_unix: u64,
 }
 
 impl State {
@@ -94,7 +101,18 @@ pub struct Seeded {
     pub removed: u64,
     /// Seed paths that could not be brought, with why.
     pub failed: Vec<String>,
+    /// How many seconds old the list of paths was, when the one found
+    /// lately was used instead of asking Git again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paths_secs_ago: Option<u64>,
 }
+
+/// Which paths the seed list finds is asked of Git (4 s and more in a large
+/// repository) at most this often; in between, the paths found last are
+/// used. What is in them is compared every time, so files are never stale;
+/// only a new folder the seed list names can take this long to be found.
+/// `xt wire seed` always asks again.
+const PATHS_FRESH_SECS: u64 = 1800;
 
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
@@ -224,7 +242,7 @@ fn refresh(repo: &Repo, copy: &Path, want: &[Entry]) -> Result<(u64, u64, u64)> 
 }
 
 /// Keep what the seed list found, for `xt status` and `xt doctor`.
-fn save_state(repo: &Repo, roots: &[String], want: &[Entry], copy: Option<&Path>, copied: bool) {
+fn save_state(repo: &Repo, roots: &[String], want: &[Entry], copy: Option<&Path>, copied: bool, asked_git: bool) {
     let before = state(repo).unwrap_or_default();
     let tally = |root: &str| {
         let folder = root.ends_with('/');
@@ -237,6 +255,11 @@ fn save_state(repo: &Repo, roots: &[String], want: &[Entry], copy: Option<&Path>
     };
     let now = now_unix();
     let state = State {
+        list: repo.cfg.seed.clone(),
+        paths_unix: match asked_git {
+            true => now,
+            false => before.paths_unix,
+        },
         looked_unix: now,
         roots: roots
             .iter()
@@ -257,69 +280,197 @@ fn save_state(repo: &Repo, roots: &[String], want: &[Entry], copy: Option<&Path>
     }
 }
 
+/// What a look at the main folder found: the seed list's paths, and the
+/// folder to clone them from.
+pub struct Looked {
+    roots: Vec<String>,
+    source: PathBuf,
+    from_copy: bool,
+    refreshed_files: u64,
+    refreshed_bytes: u64,
+    removed: u64,
+    failed: Vec<String>,
+    secs_ago: Option<u64>,
+}
+
+impl Looked {
+    /// Add what the look itself did (the copy's changes, failures) to a
+    /// folder's result.
+    pub fn tally_into(&self, s: &mut Seeded) {
+        s.refreshed_files += self.refreshed_files;
+        s.refreshed_bytes += self.refreshed_bytes;
+        s.removed += self.removed;
+        s.failed.extend(self.failed.iter().cloned());
+    }
+}
+
+/// Look at the main folder now: which paths the seed list finds there, and
+/// bring the copy on the wires' volume level with them. Only this changes
+/// the copy, and it does so holding the seed lock alone.
+pub fn look(repo: &Repo) -> Result<Looked> {
+    look_with(repo, true)
+}
+
+/// As [`look`]; unless `ask_git`, the paths found in the last half hour
+/// are used again, those the main folder still has.
+fn look_with(repo: &Repo, ask_git: bool) -> Result<Looked> {
+    let known = (!ask_git).then(|| state(repo)).flatten().filter(|st| {
+        st.list == repo.cfg.seed && now_unix().saturating_sub(st.paths_unix) < PATHS_FRESH_SECS && !st.roots.is_empty()
+    });
+    let (roots, paths_ago) = match known {
+        Some(st) => {
+            let ago = now_unix().saturating_sub(st.paths_unix);
+            let still: Vec<String> =
+                st.roots.into_iter().map(|r| r.path).filter(|p| fs::symlink_metadata(repo.main.join(p.trim_end_matches('/'))).is_ok()).collect();
+            (still, Some(ago))
+        }
+        None => (found(repo)?, None),
+    };
+    let want = {
+        let _t = crate::trace::span("seed: sizes and times in the main folder");
+        files_under(&repo.main, &roots)
+    };
+    let copy = copy_dir(repo);
+    let mut out = Looked {
+        roots: roots.clone(),
+        source: repo.main.clone(),
+        from_copy: false,
+        refreshed_files: 0,
+        refreshed_bytes: 0,
+        removed: 0,
+        failed: Vec::new(),
+        secs_ago: paths_ago,
+    };
+    if let Some(dir) = &copy {
+        let lock = seed_lock(repo)?;
+        lock.lock().context("waiting for the seed copy")?;
+        match refresh(repo, dir, &want) {
+            Ok((files, bytes, removed)) => {
+                (out.refreshed_files, out.refreshed_bytes, out.removed) = (files, bytes, removed);
+                out.from_copy = true;
+                out.source = dir.clone();
+            }
+            Err(e) => out.failed.push(format!(
+                "the copy on the wires' volume could not be brought up to date, so the files came from the main folder: {e:#}"
+            )),
+        }
+    }
+    save_state(repo, &roots, &want, copy.as_deref().filter(|_| out.from_copy), out.refreshed_files + out.removed > 0, paths_ago.is_none());
+    Ok(out)
+}
+
+/// The lock on the seed copy: held alone while the copy changes, and
+/// shared while folders are cloned from it, so that several can be.
+fn seed_lock(repo: &Repo) -> Result<fs::File> {
+    let dir = repo.state.join("locks");
+    fs::create_dir_all(&dir)?;
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("seed.lock"))
+        .context("opening the seed lock")
+}
+
 /// Bring the seed list's files into the folder `target` (a new wire, the
 /// gate lane, or a wire that lacks some), as clones where the volume
 /// allows. A file the folder has already is left as it is: its own work, or
 /// a file its commit tracks. A linked folder on the way is made the
-/// folder's own first, so the base is never written.
+/// folder's own first, so the base is never written. A look at the main
+/// folder from the last few minutes is used again; otherwise it looks now.
 pub fn fill(repo: &Repo, target: &Path) -> Seeded {
     let mut out = Seeded { started_ms: now_ms(), ..Seeded::default() };
     if repo.cfg.seed.is_empty() {
         return out;
     }
     let _t = crate::trace::span("seed");
-    let roots = match found(repo) {
-        Ok(r) => r,
+    let looked = match look_with(repo, false) {
+        Ok(l) => l,
         Err(e) => {
             out.failed.push(format!("{e:#}"));
             return out;
         }
     };
-    let want = files_under(&repo.main, &roots);
-    let copy = copy_dir(repo);
-    // One at a time: the copy must not change while a folder is cloned from it.
-    let _turn = crate::slots::acquire_quiet(repo, "seed").ok();
-    let source = match &copy {
-        Some(dir) => match refresh(repo, dir, &want) {
-            Ok((files, bytes, removed)) => {
-                out.from_copy = true;
-                (out.refreshed_files, out.refreshed_bytes, out.removed) = (files, bytes, removed);
-                dir.clone()
-            }
-            Err(e) => {
-                out.failed.push(format!(
-                    "the copy on the wires' volume could not be brought up to date, so the files came from the main folder: {e:#}"
-                ));
-                repo.main.clone()
-            }
-        },
-        None => repo.main.clone(),
+    fill_from(repo, target, looked, out)
+}
+
+/// As [`fill`], after a look the caller has just made ([`look`]): for
+/// `xt wire seed`, which always looks again, and for seeding many folders
+/// at once.
+pub fn fill_after(repo: &Repo, target: &Path, looked: &Looked) -> Seeded {
+    let out = Seeded { started_ms: now_ms(), ..Seeded::default() };
+    if repo.cfg.seed.is_empty() {
+        return out;
+    }
+    let _t = crate::trace::span("seed");
+    let again = Looked {
+        roots: looked.roots.clone(),
+        source: looked.source.clone(),
+        from_copy: looked.from_copy,
+        refreshed_files: 0,
+        refreshed_bytes: 0,
+        removed: 0,
+        failed: Vec::new(),
+        secs_ago: None,
     };
-    save_state(repo, &roots, &want, copy.as_deref().filter(|_| out.from_copy), out.refreshed_files + out.removed > 0);
+    fill_from(repo, target, again, out)
+}
+
+fn fill_from(repo: &Repo, target: &Path, looked: Looked, mut out: Seeded) -> Seeded {
+    out.from_copy = looked.from_copy;
+    (out.refreshed_files, out.refreshed_bytes, out.removed) = (looked.refreshed_files, looked.refreshed_bytes, looked.removed);
+    out.failed.extend(looked.failed);
+    out.paths_secs_ago = looked.secs_ago;
+    let source = looked.source;
+    // Shared: the copy must not change while a folder is cloned from it,
+    // but any number of folders can be cloned from it at once.
+    let lock = match looked.from_copy {
+        true => seed_lock(repo).ok().filter(|l| l.lock_shared().is_ok()),
+        false => None,
+    };
+    let _t = crate::trace::span("seed: clone into the folder");
     let cloner = Cloner::for_paths(&source, target);
-    for root in &roots {
-        let rel = root.trim_end_matches('/');
-        let (from, to) = (source.join(rel), target.join(rel));
-        if fs::symlink_metadata(&from).is_err() {
-            continue;
+    let roots: Vec<&String> = looked.roots.iter().filter(|root| fs::symlink_metadata(source.join(root.trim_end_matches('/'))).is_ok()).collect();
+    // The folders they go in, made the folder's own once each, first.
+    let mut parents: Vec<&Path> = roots
+        .iter()
+        .filter_map(|root| Path::new(root.trim_end_matches('/')).parent().filter(|p| !p.as_os_str().is_empty()))
+        .collect();
+    parents.sort();
+    parents.dedup();
+    let mut unusable: Vec<(&Path, String)> = Vec::new();
+    for parent in parents {
+        if let Err(e) = crate::wire::own(target, parent, false).and_then(|_| Ok(fs::create_dir_all(target.join(parent))?)) {
+            unusable.push((parent, format!("{e:#}")));
         }
-        let brought = (|| -> Result<TreeStats> {
-            if let Some(parent) = Path::new(rel).parent().filter(|p| !p.as_os_str().is_empty()) {
-                crate::wire::own(target, parent, false)?;
-                fs::create_dir_all(target.join(parent))?;
+    }
+    let results: Vec<(&String, Result<TreeStats>)> = roots
+        .par_iter()
+        .map(|root| {
+            let rel = root.trim_end_matches('/');
+            let (from, to) = (source.join(rel), target.join(rel));
+            if let Some((_, e)) = unusable.iter().find(|(p, _)| Path::new(rel).starts_with(p)) {
+                return (*root, Err(anyhow::anyhow!("{e}")));
             }
-            if from.is_dir() {
-                let keep = |r: &Path, is_dir: bool| is_dir || fs::symlink_metadata(to.join(r)).is_err();
-                return Ok(fsclone::clone_tree(&from, &to, &cloner, &keep)?);
-            }
-            if fs::symlink_metadata(&to).is_ok() {
-                return Ok(TreeStats::default());
-            }
-            let how = cloner.clone_file(&from, &to)?;
-            let bytes = fs::metadata(&to).map(|m| m.len()).unwrap_or(0);
-            let shared = matches!(how, fsclone::Method::Shared) as u64;
-            Ok(TreeStats { files: 1, bytes, shared_files: shared, shared_bytes: bytes * shared, ..TreeStats::default() })
-        })();
+            let brought = (|| -> Result<TreeStats> {
+                if from.is_dir() {
+                    let keep = |r: &Path, is_dir: bool| is_dir || fs::symlink_metadata(to.join(r)).is_err();
+                    return Ok(fsclone::clone_tree(&from, &to, &cloner, &keep)?);
+                }
+                if fs::symlink_metadata(&to).is_ok() {
+                    return Ok(TreeStats::default());
+                }
+                let how = cloner.clone_file(&from, &to)?;
+                let bytes = fs::metadata(&to).map(|m| m.len()).unwrap_or(0);
+                let shared = matches!(how, fsclone::Method::Shared) as u64;
+                Ok(TreeStats { files: 1, bytes, shared_files: shared, shared_bytes: bytes * shared, ..TreeStats::default() })
+            })();
+            (*root, brought)
+        })
+        .collect();
+    drop(lock);
+    for (root, brought) in results {
         match brought {
             Ok(s) => {
                 out.files += s.files;
@@ -327,7 +478,7 @@ pub fn fill(repo: &Repo, target: &Path) -> Seeded {
                 out.shared_files += s.shared_files;
                 out.roots.push(root.clone());
             }
-            Err(e) => out.failed.push(format!("{rel}: {e:#}")),
+            Err(e) => out.failed.push(format!("{}: {e:#}", root.trim_end_matches('/'))),
         }
     }
     out
@@ -400,6 +551,9 @@ pub fn describe(s: &Seeded) -> Option<String> {
         0 => format!("seed list: all {} path(s) already here", s.roots.len()),
         _ => format!("seeded: {what}, {how}"),
     };
+    if let Some(ago) = s.paths_secs_ago {
+        line.push_str(&format!(" (the paths as found {} ago; `xt wire seed` looks again)", crate::slots::span(ago)));
+    }
     if s.refreshed_files > 0 || s.removed > 0 {
         line.push_str(&format!(
             "; the copy first took {} changed file(s), {}, from the main folder",

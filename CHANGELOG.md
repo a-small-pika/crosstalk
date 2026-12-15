@@ -3,6 +3,43 @@
 Crosstalk is a preview. Versions before 1.0 may change commands and the layout of
 `.git\crosstalk` between minor versions; the notes below say when one does.
 
+## 0.18.0
+
+Quicker wires that say what they are doing, and build time estimates that hold up.
+Measured in a repository with 65,000 tracked files and 35,000 seeded ones: a new wire
+took 90 s and now takes 46 to 52 s.
+
+- **Seeding is quicker.** The seed list's paths are cloned in parallel, not one after
+  another. Git is asked which paths the list finds at most every 30 minutes (4 s and
+  more each time in a large repository); the files in them are still compared on
+  every use, so nothing is stale. Wires, build slots and the gate lane are filled from
+  the seed copy at the same time instead of in turn. Warm builds and plugs, which seed
+  their folders before each use, gain the same.
+- **`xt wire new` says what it is doing.** It prints where the wire goes at once, then
+  each stage with its time, on stderr. While it works, `xt whoami` in the new folder
+  names the wire (it said `main`), and `xt status` says the wire is being made. A wire
+  left half made by a process that stopped is named there, with how to remove it.
+- **`xt wire new --light`** leaves out both build output and the seed list's files:
+  the quickest wire, for work that builds through `xt build`, which has the seed list's
+  files in its slots. `xt wire seed` brings them into the wire later. MCP `wire_new`
+  takes `light` too.
+- **Folders on the owned list are made editable in parallel.**
+- **Build time estimates by the whole command.** The queue kept a build's history by
+  its first 70 characters, so commands that started alike (test filters, scripts in
+  one folder) shared one, and a test run of 1 s and one of 8 minutes were averaged
+  together. History is now kept by a fingerprint of the whole command.
+- **Estimates allow for how busy the slots are.** Each run is kept with how many
+  builds were running beside it. Once 50 runs say how much slower company makes a
+  build in the repository, estimates use it.
+- **A guess for a command that has never run,** from runs of the same program and
+  first two arguments, said as "takes roughly". The last five passing runs are taken
+  from any wire, which measured closer than preferring the same wire's.
+- **The queue says how good its estimates are.** Each run is kept with what the queue
+  would have said, its wait and its slot; `xt build --queue` ends with how close the
+  last day's estimates came. The history keeps the newest 3,000 runs, not half a
+  file at a time.
+- Lines in the build history written by earlier versions are still read.
+
 ## 0.17.2
 
 Fixes from agents' day-to-day use. One change of behaviour: a warm build no longer

@@ -69,7 +69,7 @@ pub fn worktree_create() -> Result<()> {
     }
     // Asked for by a session in the main folder; it says what the wire is
     // for itself, once it is in it (the session note asks it to).
-    let purpose = wire::Purpose { description: None, author: Some(author_of(&repo, &input, "main")), no_build_output: false };
+    let purpose = wire::Purpose { description: None, author: Some(author_of(&repo, &input, "main")), no_build_output: false, no_seed: false };
     let made = wire::create(&repo, name, None, false, false, purpose)?;
     let stats = made.record.stats.clone().unwrap_or_default();
     eprintln!(
@@ -1479,6 +1479,9 @@ that shares disk space with the others. Finished work reaches trunk only through
 
 - Never work in the main folder. In Claude Code, use the EnterWorktree tool or start
   with `claude -w`. Elsewhere, run `xt wire new <name>` and work in the folder it prints.
+  In a large repository it takes most of a minute and prints each stage as it goes.
+  `--light` is quickest: it leaves out build output and the seed list's files, which
+  `xt build` does not need from the wire (`xt wire seed` brings them in later).
   In a session that works in a wire, Claude Code's hook refuses an edit aimed at the
   main folder and names the same file in the wire.
 - To build on another wire's work before it has landed, start from it:

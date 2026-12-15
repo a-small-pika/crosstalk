@@ -493,9 +493,98 @@ pub struct Purpose {
     /// Leave out the saved build output (`target`): for work that builds
     /// nothing, such as documentation. Cargo makes it again if needed.
     pub no_build_output: bool,
+    /// Leave out the seed list's files (`--light`); `xt wire seed` adds them.
+    pub no_seed: bool,
 }
 
 /// Create a wire named `name` from `from` (trunk when `None`).
+/// A wire being made: written when making starts and removed when it ends,
+/// so that `xt whoami` in the new folder and `xt status` know what it is,
+/// and a wire left half made by a process that stopped is found.
+#[derive(Serialize, serde::Deserialize, Clone, Debug)]
+pub struct Making {
+    pub name: String,
+    pub path: PathBuf,
+    pub pid: u32,
+    pub started_unix: u64,
+}
+
+fn making_dir(repo: &Repo) -> PathBuf {
+    repo.state.join("making")
+}
+
+/// Wires being made, or left half made.
+pub fn making(repo: &Repo) -> Vec<Making> {
+    let Ok(dir) = fs::read_dir(making_dir(repo)) else { return Vec::new() };
+    dir.flatten()
+        .filter_map(|e| fs::read(e.path()).ok())
+        .filter_map(|b| serde_json::from_slice::<Making>(&b).ok())
+        .collect()
+}
+
+/// The wire being made that `path` is in, if any.
+pub fn being_made_at(repo: &Repo, path: &Path) -> Option<Making> {
+    let long = crate::procs::long_name(path);
+    making(repo).into_iter().find(|m| long.starts_with(&m.path) || same_path(&m.path, &long))
+}
+
+/// One line per wire being made, or left half made, for `xt status`.
+pub fn making_lines(repo: &Repo) -> Vec<String> {
+    let list = making(repo);
+    if list.is_empty() {
+        return Vec::new();
+    }
+    let running: std::collections::HashSet<u32> = crate::procs::list().into_iter().map(|p| p.pid).collect();
+    let mut out = Vec::new();
+    for m in list {
+        let ago = now_unix().saturating_sub(m.started_unix);
+        if running.contains(&m.pid) {
+            out.push(format!("Wire {} is being made at {} (pid {}, for {ago} s).", m.name, m.path.display(), m.pid));
+        } else if m.path.exists() {
+            out.push(format!(
+                "Wire {} was left half made at {}: the process making it (pid {}) has ended. `xt wire drop {}` removes                  it; then make it again.",
+                m.name,
+                m.path.display(),
+                m.pid,
+                m.name
+            ));
+        } else {
+            let _ = fs::remove_file(making_dir(repo).join(format!("{}.json", dir_name(&m.name))));
+        }
+    }
+    out
+}
+
+/// What a new wire gets after its files and build output are in place: the
+/// owned paths, the seed list's files, and large-file pointers.
+fn fill_rest(repo: &Repo, path: &Path, no_seed: bool) -> (crate::seed::Seeded, Vec<String>) {
+    {
+        let _t = crate::trace::span("owned paths");
+        own_listed(repo, path);
+    }
+    let seeded = match no_seed || repo.cfg.seed.is_empty() {
+        true => crate::seed::Seeded::default(),
+        false => {
+            let about = crate::seed::state(repo).map(|s| format!(", about {} file(s)", s.files())).unwrap_or_default();
+            crate::trace::progress(&format!("  cloning the seed list's files{about}..."));
+            crate::seed::fill(repo, path)
+        }
+    };
+    let lfs = {
+        let _t = crate::trace::span("lfs pointers");
+        fill_lfs(path)
+    };
+    (seeded, lfs)
+}
+
+struct MakingNote(PathBuf);
+
+impl Drop for MakingNote {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 pub fn create(repo: &Repo, name: &str, from: Option<&str>, verify: bool, full: bool, purpose: Purpose) -> Result<Created> {
     if !valid_name(name) {
         bail!("`{name}` is not a usable wire name: use letters, digits, `.`, `_`, `-` and `/`");
@@ -513,6 +602,14 @@ pub fn create(repo: &Repo, name: &str, from: Option<&str>, verify: bool, full: b
         Some(r) => commit_of(repo, r)?,
         None => repo.trunk_commit()?,
     };
+    crate::trace::progress(&format!("making wire {name} at {} from {}", path.display(), &commit[..commit.len().min(10)]));
+    let _making = {
+        let note = making_dir(repo).join(format!("{}.json", dir_name(name)));
+        let m = Making { name: name.to_string(), path: path.clone(), pid: std::process::id(), started_unix: now_unix() };
+        fs::create_dir_all(making_dir(repo)).ok();
+        let _ = fs::write(&note, serde_json::to_vec(&m).unwrap_or_default());
+        MakingNote(note)
+    };
     let made = materialize(repo, &path, &commit, Some(&branch), full, verify, !purpose.no_build_output).map_err(|e| {
         if format!("{e:#}").contains("already exists") {
             anyhow::anyhow!("branch {branch} already exists; pick another name or delete the branch")
@@ -520,15 +617,7 @@ pub fn create(repo: &Repo, name: &str, from: Option<&str>, verify: bool, full: b
             e
         }
     })?;
-    {
-        let _t = crate::trace::span("owned paths");
-        own_listed(repo, &path);
-    }
-    let seeded = crate::seed::fill(repo, &path);
-    let lfs_pointers = {
-        let _t = crate::trace::span("lfs pointers");
-        fill_lfs(&path)
-    };
+    let (seeded, lfs_pointers) = fill_rest(repo, &path, purpose.no_seed);
     let mut record = WireRecord {
         name: name.to_string(),
         path,
@@ -579,7 +668,10 @@ pub fn create(repo: &Repo, name: &str, from: Option<&str>, verify: bool, full: b
 pub fn seed(repo: &Repo, name: &str) -> Result<(WireRecord, crate::seed::Seeded)> {
     let mut rec = record_named(repo, name)?;
     require_seed_list(repo)?;
-    let seeded = crate::seed::fill(repo, &rec.path);
+    // Asked for: look at the main folder now, whatever was found lately.
+    let looked = crate::seed::look(repo)?;
+    let mut seeded = crate::seed::fill_after(repo, &rec.path, &looked);
+    looked.tally_into(&mut seeded);
     crate::seed::mark(&mut rec, &seeded);
     repo.save_record(&rec)?;
     Ok((rec, seeded))
@@ -635,11 +727,16 @@ pub fn seed_all(repo: &Repo) -> Result<SeedAll> {
         out.refreshed_bytes += s.refreshed_bytes;
         out.failed.extend(s.failed);
     };
+    // Look once, then clone into every folder from what was found.
+    let looked = crate::seed::look(repo)?;
+    let mut first = crate::seed::Seeded::default();
+    looked.tally_into(&mut first);
+    tally(first);
     for mut rec in repo.records() {
         if !rec.path.is_dir() {
             continue;
         }
-        let s = crate::seed::fill(repo, &rec.path);
+        let s = crate::seed::fill_after(repo, &rec.path, &looked);
         crate::seed::mark(&mut rec, &s);
         let _ = repo.save_record(&rec);
         out.wires_seeded += 1;
@@ -652,7 +749,7 @@ pub fn seed_all(repo: &Repo) -> Result<SeedAll> {
         }
         match crate::slots::try_index(repo, i, "seed", "xt wire seed --all") {
             Ok(Some(_guard)) => {
-                let s = crate::seed::fill(repo, &at);
+                let s = crate::seed::fill_after(repo, &at, &looked);
                 out.slots_seeded += 1;
                 tally(s);
             }
@@ -663,7 +760,7 @@ pub fn seed_all(repo: &Repo) -> Result<SeedAll> {
     if lane.join(".git").is_file() {
         match crate::slots::try_named(repo, "plug-queue") {
             Ok(Some(_guard)) => {
-                let s = crate::seed::fill(repo, &lane);
+                let s = crate::seed::fill_after(repo, &lane, &looked);
                 out.lane_seeded = true;
                 tally(s);
             }
@@ -1306,12 +1403,24 @@ pub fn own(root: &Path, rel: &Path, deep: bool) -> Result<Owned> {
             }
         }
         let cloner = Cloner::for_paths(&cur, &cur);
-        for entry in walkdir::WalkDir::new(&cur).follow_links(false).into_iter().flatten() {
-            if entry.file_type().is_file() && fsclone::is_protected(entry.path()) {
-                cloner.privatise(entry.path())?;
-                out.files += 1;
-            }
-        }
+        // Many files: each becomes a private clone of its own, side by side.
+        let files: Vec<PathBuf> = walkdir::WalkDir::new(&cur)
+            .follow_links(false)
+            .into_iter()
+            .flatten()
+            .filter(|e| e.file_type().is_file())
+            .map(|e| e.into_path())
+            .collect();
+        let done: Vec<bool> = files
+            .par_iter()
+            .map(|f| -> Result<bool> {
+                match fsclone::is_protected(f) {
+                    true => cloner.privatise(f).map(|_| true).map_err(Into::into),
+                    false => Ok(false),
+                }
+            })
+            .collect::<Result<_>>()?;
+        out.files += done.iter().filter(|d| **d).count() as u64;
     }
     Ok(out)
 }

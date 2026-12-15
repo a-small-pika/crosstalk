@@ -7,6 +7,33 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 static GIT_CALLS: AtomicU64 = AtomicU64::new(0);
+static PROGRESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Say on stderr how long each stage a person waits for took, as it ends:
+/// for `xt wire new`, which otherwise says nothing for a minute.
+pub fn progress_on() {
+    PROGRESS.store(true, Ordering::Relaxed);
+}
+
+/// A line of progress, when that is on.
+pub fn progress(line: &str) {
+    if PROGRESS.load(Ordering::Relaxed) {
+        eprintln!("crosstalk: {line}");
+    }
+}
+
+/// The stages worth a progress line, by their span's name.
+fn stage(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "files: hard links and real folders" => "files in place",
+        "changes since the base" => "brought to its commit",
+        "build output" => "build output restored",
+        "owned paths" => "listed paths made editable",
+        "seed" => "seed list's files cloned",
+        "lfs pointers" => "large-file pointers filled",
+        _ => return None,
+    })
+}
 static GIT_MICROS: AtomicU64 = AtomicU64::new(0);
 
 pub fn on() -> bool {
@@ -39,6 +66,11 @@ impl Drop for Span {
     fn drop(&mut self) {
         if on() {
             eprintln!("[trace] {:>8.1} ms  {}", self.started.elapsed().as_secs_f64() * 1000.0, self.name);
+        }
+        // A stage that took no time had nothing to do: nothing to say.
+        let took = self.started.elapsed().as_secs_f64();
+        if let Some(label) = stage(self.name).filter(|_| took >= 0.05) {
+            progress(&format!("  {label} ({took:.1} s)"));
         }
     }
 }

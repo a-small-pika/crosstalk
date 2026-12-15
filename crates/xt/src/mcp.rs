@@ -91,6 +91,7 @@ fn base_tools() -> Value {
                 "from": { "type": "string", "description": "What to start from instead of trunk: another wire's name (to stack on its unlanded work), a branch or a commit" },
                 "full": { "type": "boolean", "description": "Make every folder a real, writable copy instead of linking any to the shared base. Slower" },
                 "no_build_output": { "type": "boolean", "description": "Leave out the saved build output, for work that builds nothing, such as documentation: quicker, and takes no room" },
+                "light": { "type": "boolean", "description": "Quickest: leave out the saved build output and the seed list's files (the `wire_seed` tool or `xt wire seed` adds those later). Builds through xt lose nothing" },
                 "carry": { "type": "array", "items": { "type": "string" }, "description": "With `from` naming an existing wire: block-clone these ignored files or folders (such as a built binary or bundle) from that wire into the new one" },
                 "own": { "type": "array", "items": { "type": "string" }, "description": "Relative files or folders inside the new wire to make editable upfront (deep for folders) instead of leaving read-only linked to the base" }
             })) }
@@ -441,8 +442,9 @@ fn call(name: &str, args: &Value, cwd: &Path, data: &mut Value) -> Result<String
             let by = author(&repo, &cwd, &json!({ "model": args["model"], "session": args["session"], "transcript": args["transcript"] }))?;
             let description = args["description"].as_str().filter(|d| !d.trim().is_empty()).map(String::from);
             let asked = description.is_none();
-            let no_build_output = flag(args, "no_build_output")?;
-            let purpose = wire::Purpose { description, author: Some(by.clone()), no_build_output };
+            let light = flag(args, "light")?;
+            let no_build_output = flag(args, "no_build_output")? || light;
+            let purpose = wire::Purpose { description, author: Some(by.clone()), no_build_output, no_seed: light };
             let from_arg = args.get("from").map(|v| v.as_str().context("from must be a string")).transpose()?;
             let inputs = wire::Inputs::validate(&repo, from_arg, &string_list(args, "carry")?, &string_list(args, "own")?)?;
             let made = wire::create(&repo, wire_name, from_arg, false, full, purpose)?;

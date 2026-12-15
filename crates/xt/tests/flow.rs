@@ -3657,6 +3657,70 @@ fn seeded_files_come_into_every_new_wire() {
 }
 
 #[test]
+fn a_new_wire_says_what_it_is_doing_and_a_light_one_skips_the_seed_list() {
+    let mut lab = Lab::new("seed-light");
+    lab.env.push(("XT_SEED_COPY", "1"));
+    fs::write(lab.repo.join(".gitignore"), "assets/\nextra/\n").unwrap();
+    lab.commit_all(&lab.repo, "ignore assets");
+    fs::create_dir_all(lab.repo.join("assets")).unwrap();
+    fs::write(lab.repo.join("assets").join("level.bin"), "level").unwrap();
+    lab.ok(&lab.repo, &["init", "--seed", "assets", "--seed", "extra"]);
+
+    // Progress as it goes, on stderr: where, then each stage with its time.
+    let out = lab.xt(&lab.repo, &["wire", "new", "alpha"]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(said.contains("making wire alpha at") && !said.contains("(0.0 s)"), "{said}");
+    assert!(said.contains("seed list's files cloned ("), "{said}");
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("making wire"), "the summary stays on stdout");
+
+    // A light wire gets neither the seed list's files nor build output;
+    // `xt wire seed` brings them, and finds a path that is new since.
+    let out = lab.ok(&lab.repo, &["wire", "new", "beta", "--light"]);
+    assert!(!out.contains("seeded"), "{out}");
+    let beta = lab.repo.join(".claude").join("worktrees").join("beta");
+    assert!(!beta.join("assets").exists());
+    fs::create_dir_all(lab.repo.join("extra")).unwrap();
+    fs::write(lab.repo.join("extra").join("tool.cfg"), "tool").unwrap();
+    let out = lab.ok(&beta, &["wire", "seed"]);
+    assert!(out.contains("seeded: 2 file(s)"), "asks Git again, so the new path comes too: {out}");
+    assert_eq!(fs::read_to_string(beta.join("extra").join("tool.cfg")).unwrap(), "tool");
+
+    // Between such looks, the paths found are used again, but what is in
+    // them is always compared: a changed file still comes.
+    fs::write(lab.repo.join("assets").join("level.bin"), "level, second cut").unwrap();
+    let out = lab.ok(&lab.repo, &["wire", "new", "gamma"]);
+    assert!(out.contains("the paths as found") && out.contains("copy first took 1 changed file(s)"), "{out}");
+    let gamma = lab.repo.join(".claude").join("worktrees").join("gamma");
+    assert_eq!(fs::read_to_string(gamma.join("assets").join("level.bin")).unwrap(), "level, second cut");
+
+    // A wire whose maker stopped half way is named, with how to remove it;
+    // inside it, `whoami` knows which wire it is.
+    let making = lab.repo.join(".git").join("crosstalk").join("making");
+    fs::create_dir_all(&making).unwrap();
+    let note = serde_json::json!({ "name": "gamma", "path": gamma, "pid": 4_000_000_000u32, "started_unix": 1 });
+    fs::write(making.join("gamma.json"), note.to_string()).unwrap();
+    let status = lab.ok(&lab.repo, &["status"]);
+    assert!(status.contains("Wire gamma was left half made") && status.contains("`xt wire drop gamma`"), "{status}");
+    fs::remove_file(making.join("gamma.json")).unwrap();
+    // A worktree that has no record yet, as while a wire is being made.
+    let ghost = lab.root.join("half-made");
+    lab.git(&lab.repo, &["worktree", "add", "--detach", ghost.to_str().unwrap()]);
+    let note = serde_json::json!({ "name": "ghost", "path": ghost, "pid": std::process::id(), "started_unix": 1 });
+    fs::write(making.join("ghost.json"), note.to_string()).unwrap();
+    let who = lab.ok(&ghost, &["whoami"]);
+    assert!(who.contains("ghost"), "{who}");
+    assert!(lab.ok(&lab.repo, &["status"]).contains("Wire ghost is being made"));
+    lab.git(&lab.repo, &["worktree", "remove", "--force", ghost.to_str().unwrap()]);
+    fs::remove_file(making.join("ghost.json")).unwrap();
+    // A note whose maker has ended and whose folder is gone is cleared.
+    let note = serde_json::json!({ "name": "gone", "path": lab.root.join("gone"), "pid": 4_000_000_000u32, "started_unix": 1 });
+    fs::write(making.join("gone.json"), note.to_string()).unwrap();
+    assert!(!lab.ok(&lab.repo, &["status"]).contains("gone"));
+    assert!(!making.join("gone.json").exists());
+}
+
+#[test]
 fn seeded_files_come_from_one_copy_that_follows_the_main_folder() {
     let mut lab = Lab::new("seed-copy");
     // As where the main folder is on another volume than the wires.
