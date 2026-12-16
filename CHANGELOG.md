@@ -3,6 +3,14 @@
 Crosstalk is a preview. Versions before 1.0 may change commands and the layout of
 `.git\crosstalk` between minor versions; the notes below say when one does.
 
+## 0.19.1
+
+- **A wait behind a lease is an upper bound, and says so.** A build with no history
+  holds its slot for at most its lease (2 hours), but may end any time before it. The
+  queue counted the lease as the build's length, so a build waiting behind one was
+  told it "starts in about 119 min". It now says "starts within about" whenever the
+  time comes from a lease or `--max-hold`, here or anywhere ahead in the line.
+
 ## 0.19.0
 
 Views for people.

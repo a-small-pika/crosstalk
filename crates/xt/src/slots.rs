@@ -572,14 +572,19 @@ fn summarize_running(busy: &[Job], count: usize, skip_pid: Option<u32>) -> Strin
 /// time or has neither history nor `--max-hold`. Such a slot is never taken
 /// for a free one: that is how a queue said "starts in about 0 s" for a
 /// minute on end.
-struct Freeing(Vec<Option<u64>>);
+///
+/// Beside each, whether it is only an upper bound: a `--max-hold` or a
+/// lease, which a build with no history of its own may end long before.
+struct Freeing(Vec<Option<u64>>, Vec<bool>);
 
 impl Freeing {
     fn of(busy: &[Job], count: usize, past: &[Past], now: u64) -> Freeing {
         let load = load_of(busy);
-        let mut slots: Vec<Option<u64>> = busy.iter().map(|job| remaining_of(job, past, now, load).0).collect();
+        let (mut slots, mut bounds): (Vec<Option<u64>>, Vec<bool>) =
+            busy.iter().map(|job| remaining_of(job, past, now, load)).unzip();
         slots.resize(count.max(slots.len()), Some(0));
-        Freeing(slots)
+        bounds.resize(slots.len(), false);
+        Freeing(slots, bounds)
     }
 
     /// The slot that comes free first among those that can be told.
@@ -595,22 +600,33 @@ impl Freeing {
         match exclusive {
             // Waits for every slot.
             true if unknown => None,
-            true => self.0.iter().flatten().max().map(|&s| (s, false)),
-            false => self.first_known().and_then(|i| self.0[i]).map(|s| (s, unknown && s > 0)),
+            true => {
+                let last = (0..self.0.len()).max_by_key(|&i| self.0[i])?;
+                self.0[last].map(|s| (s, s > 0 && self.1[last]))
+            }
+            false => {
+                let i = self.first_known()?;
+                self.0[i].map(|s| (s, s > 0 && (unknown || self.1[i])))
+            }
         }
     }
 
-    /// A waiter starting at `starts` and taking `takes` holds its slots.
-    fn take(&mut self, exclusive: bool, starts: Option<u64>, takes: Option<u64>) {
+    /// A waiter starting at `starts` and taking `takes` holds its slots;
+    /// `bound` when either is only an upper bound.
+    fn take(&mut self, exclusive: bool, starts: Option<u64>, takes: Option<u64>, bound: bool) {
         let until = match (starts, takes) {
             (Some(s), Some(t)) => Some(s + t),
             _ => None,
         };
         match exclusive {
-            true => self.0.iter_mut().for_each(|f| *f = until),
+            true => {
+                self.0.iter_mut().for_each(|f| *f = until);
+                self.1.iter_mut().for_each(|b| *b = bound);
+            }
             false => {
                 if let Some(i) = self.first_known() {
                     self.0[i] = until;
+                    self.1[i] = bound;
                 }
             }
         }
@@ -640,7 +656,8 @@ fn estimate_wait(busy: &[Job], line: &[(String, Job)], ticket_name: &str, count:
         if usual_time.is_none() && job.max_hold.is_some() {
             bounded_only = true;
         }
-        freeing.take(job.exclusive, starts.map(|(s, _)| s), usual_time.or(job.max_hold));
+        let bound = starts.is_some_and(|(_, b)| b) || usual_time.is_none();
+        freeing.take(job.exclusive, starts.map(|(s, _)| s), usual_time.or(job.max_hold), bound);
     }
     None
 }
@@ -731,7 +748,8 @@ pub fn describe(repo: &Repo) -> String {
             Some(Usual { secs, guess: true }) => format!("  [{when}, takes roughly {}, going by similar commands]", span(secs)),
             None => format!("  [{when}]"),
         };
-        freeing.take(job.exclusive, starts.map(|(s, _)| s), takes.or(job.max_hold));
+        let bound = starts.is_some_and(|(_, b)| b) || takes.is_none();
+        freeing.take(job.exclusive, starts.map(|(s, _)| s), takes.or(job.max_hold), bound);
         out.push_str(&format!("  waiting {} {:<18} {}  {}{wants}{guess}\n", place + 1, job.who, job.what, details(job)));
     }
     if let Some(line) = accuracy(&past, now) {
@@ -1319,6 +1337,20 @@ mod tests {
         let f = Freeing::of(&busy, 2, &past, now);
         assert_eq!(f.start(false), Some((10, true)));
         assert_eq!(f.start(true), None, "an exclusive waiter needs the unknown one too");
+        // A build with no history under a 2-hour lease may end at any time
+        // before it: a waiter starts within that, not in about that.
+        let mut leased = job(3, 120);
+        leased.what = "pwsh -NoProfile -File checks.ps1".into();
+        leased.max_hold = Some(7200);
+        leased.lease = true;
+        let f = Freeing::of(&[leased], 1, &past, now);
+        assert_eq!(f.start(true), Some((7080, true)));
+        assert_eq!(f.start(false), Some((7080, true)));
+        let mut after = Freeing::of(&[job(4, 0)], 1, &past, now);
+        assert_eq!(after.start(false), Some((30, false)), "history is an estimate");
+        after.take(false, Some(30), None, true);
+        after.0[0] = Some(30 + 7200);
+        assert_eq!(after.start(true), Some((7230, true)), "behind a waiter with no history, a bound too");
     }
 
     fn ran(command: &str, seconds: u64, load: Option<u32>) -> Past {
