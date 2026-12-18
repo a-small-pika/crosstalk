@@ -3,7 +3,7 @@
 Crosstalk is a preview. Versions before 1.0 may change commands and the layout of
 `.git\crosstalk` between minor versions; the notes below say when one does.
 
-## 0.21.0
+## 0.21.1
 
 This release combines the 0.20 build queue improvements with disk budgeting
 and safer cleanup.
@@ -20,6 +20,8 @@ and safer cleanup.
   benchmark isolation even when the slot count changes.
 - The interactive Builds view shows expected starts and distinguishes
   waiting for an exclusive run from holding every slot.
+- Queue readers take a consistent snapshot during handoff so a benchmark
+  that just started no longer appears a second time among the waiters.
 
 ### Disk space and recovery
 

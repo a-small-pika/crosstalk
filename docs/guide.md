@@ -850,7 +850,8 @@ How an estimate is made:
   said, and `xt build --queue` ends with how close the last day's estimates came.
 
 The history keeps the newest 3,000 runs. Queue time ends when the slots are
-acquired. Each exclusive slot shows the same start time. The build prints the
+acquired. Queue views read the running jobs and waiting tickets together during
+handoff. Each exclusive slot shows the same start time. The build prints the
 queue wait and the child process ID when the program starts.
 
 If a command has passed its usual duration, the queue looks for at least

@@ -744,6 +744,24 @@ fn estimate_wait(busy: &[Job], line: &[(String, Job)], ticket_name: &str, count:
     None
 }
 
+const DISPATCH_LOCK: &str = ".build-dispatch";
+
+/// A handoff publishes slot notes before retiring its ticket. Read both
+/// under the dispatch lock so the same build cannot appear twice. Release
+/// the lock before reading history or looking up processes.
+pub(crate) fn snapshot(repo: &Repo) -> (Vec<Job>, Vec<(String, Job)>) {
+    let _turn = acquire_quiet(repo, DISPATCH_LOCK).ok();
+    let busy = running(repo);
+    let mut line = waiting(repo);
+    // Older processes can still be running without the dispatch lock.
+    // A partial reservation from an old exclusive is still a waiter.
+    line.retain(|(_, j)| {
+        let held = busy.iter().filter(|b| b.pid == j.pid).count();
+        held < if j.exclusive { repo.build_slots() } else { 1 }
+    });
+    (busy, line)
+}
+
 /// The build slots as people read them: what runs, and who waits in which
 /// order. Empty when nothing runs and nobody waits.
 ///
@@ -752,7 +770,7 @@ fn estimate_wait(busy: &[Job], line: &[(String, Job)], ticket_name: &str, count:
 /// can outlive the shell or agent that asked for it and go on holding its
 /// slot, and this is how that is told apart from a build somebody wants.
 pub fn describe(repo: &Repo) -> String {
-    let (busy, line) = (running(repo), waiting(repo));
+    let (busy, line) = snapshot(repo);
     if busy.is_empty() && line.is_empty() {
         return String::new();
     }
@@ -908,7 +926,7 @@ fn backfill(repo: &Repo, line: &[(String, Job)], busy: &[Job], count: usize, pas
 fn dispatch(repo: &Repo, job: &Job, prefer: Option<usize>) -> Result<Vec<Slot>> {
     let count = repo.build_slots();
     let mut ticket = {
-        let _turn = acquire_quiet(repo, ".build-dispatch")?;
+        let _turn = acquire_quiet(repo, DISPATCH_LOCK)?;
         if job.exclusive {
             let same = |j: &Job| j.exclusive && j.who == job.who && j.pid != job.pid;
             if running(repo).iter().any(same) || waiting(repo).iter().any(|(_, j)| same(j)) {
@@ -922,7 +940,7 @@ fn dispatch(repo: &Repo, job: &Job, prefer: Option<usize>) -> Result<Vec<Slot>> 
     // A long queue must not reparse thousands of history lines at every poll.
     let mut recent = None;
     loop {
-        let turn = acquire_quiet(repo, ".build-dispatch")?;
+        let turn = acquire_quiet(repo, DISPATCH_LOCK)?;
         let line = waiting(repo);
         let Some(place) = line.iter().position(|(name, _)| *name == ticket.name) else {
             if !ticket.lock_path.exists() {

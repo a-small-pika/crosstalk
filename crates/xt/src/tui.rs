@@ -501,8 +501,7 @@ fn job_detail(job: &crate::slots::Job, word: &str, est: Option<u64>, now: u64) -
 fn builds_view(repo: &Repo, now: u64) -> View {
     let mut items = Vec::new();
     let mut seen: Vec<u32> = Vec::new();
-    let busy = crate::slots::running(repo);
-    let line = crate::slots::waiting(repo);
+    let (busy, line) = crate::slots::snapshot(repo);
     let past = crate::slots::history(repo);
     for job in &busy {
         if seen.contains(&job.pid) {
