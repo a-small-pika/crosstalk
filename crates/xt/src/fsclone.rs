@@ -611,6 +611,7 @@ pub fn footprint(root: &Path) -> Footprint {
     let cluster = vol.as_ref().map(|v| v.cluster).unwrap_or(4096);
     let supports_clone = vol.as_ref().is_some_and(|v| v.supports_clone);
     let files: Vec<(PathBuf, u64)> = walkdir::WalkDir::new(root)
+        .follow_root_links(false)
         .follow_links(false)
         .into_iter()
         .flatten()

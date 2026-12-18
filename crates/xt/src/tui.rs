@@ -479,7 +479,11 @@ fn job_detail(job: &crate::slots::Job, word: &str, est: Option<u64>, now: u64) -
         d.push_str(&format!("Agent session: {s}\n"));
     }
     if job.exclusive {
-        d.push_str("Exclusive: it holds every slot, so nothing else builds beside it.\n");
+        d.push_str(if word == "Waiting" {
+            "Waiting for every build slot. Short jobs may run until the timing starts.\n"
+        } else {
+            "This timing holds every slot.\n"
+        });
     }
     if let Some(h) = job.max_hold {
         d.push_str(&format!(
@@ -497,12 +501,15 @@ fn job_detail(job: &crate::slots::Job, word: &str, est: Option<u64>, now: u64) -
 fn builds_view(repo: &Repo, now: u64) -> View {
     let mut items = Vec::new();
     let mut seen: Vec<u32> = Vec::new();
-    for job in crate::slots::running(repo) {
+    let busy = crate::slots::running(repo);
+    let line = crate::slots::waiting(repo);
+    let past = crate::slots::history(repo);
+    for job in &busy {
         if seen.contains(&job.pid) {
             continue;
         }
         seen.push(job.pid);
-        let est = crate::slots::estimate_for(repo, &job);
+        let est = crate::slots::estimate_for(repo, job);
         let left = est.map(|e| {
             let ran = now.saturating_sub(job.since);
             match e > ran {
@@ -519,12 +526,13 @@ fn builds_view(repo: &Repo, now: u64) -> View {
                 cell(ago(now, job.since).replace(" ago", ""), Tone::Dim),
                 cell(left.unwrap_or_default(), Tone::Dim),
             ],
-            detail: job_detail(&job, "Running", est, now),
+            detail: job_detail(job, "Running", est, now),
             settled: false,
         });
     }
-    for (_, job) in crate::slots::waiting(repo) {
-        let est = crate::slots::estimate_for(repo, &job);
+    let estimates = crate::slots::predictions(repo, &busy, &line, &past, now);
+    for ((_, job), (est, when)) in line.iter().zip(estimates) {
+        let detail = job_detail(job, "Waiting", est.map(|e| e.secs), now);
         items.push(Item {
             key: job.who.clone(),
             cells: vec![
@@ -532,13 +540,12 @@ fn builds_view(repo: &Repo, now: u64) -> View {
                 cell(job.who.clone(), Tone::Plain),
                 cell(job.what.clone(), Tone::Plain),
                 cell(ago(now, job.since).replace(" ago", ""), Tone::Dim),
-                cell(String::new(), Tone::Dim),
+                cell(when.trim_start_matches("starts ").to_owned(), Tone::Dim),
             ],
-            detail: job_detail(&job, "Waiting", est, now),
+            detail: format!("{detail}This job {when}.\n"),
             settled: false,
         });
     }
-    let past = crate::slots::history(repo);
     for p in past.iter().rev().take(300) {
         let (word, tone) = match p.code {
             0 => ("passed", Tone::Good),
@@ -575,12 +582,15 @@ fn builds_view(repo: &Repo, now: u64) -> View {
             settled: false,
         });
     }
-    let summary = match crate::slots::describe(repo).lines().next() {
-        Some(line) => format!("{line} Below: the last {} finished build(s), newest first.", past.len().min(300)),
-        None => format!("Build slots: all {} free.", repo.build_slots()),
-    };
+    let summary = format!(
+        "Build slots: {} of {} in use, {} waiting. Below: the last {} finished build(s), newest first.",
+        busy.len(),
+        repo.build_slots(),
+        line.len(),
+        past.len().min(300)
+    );
     View {
-        headers: vec!["", "Wire", "Command", "When", "Took"],
+        headers: vec!["", "Wire", "Command", "When", "Time / ETA"],
         widths: vec![
             Constraint::Length(8),
             Constraint::Length(22),
@@ -1198,6 +1208,14 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waiting_timings_do_not_claim_to_hold_slots() {
+        let mut job = crate::slots::Job::new("benchmark", "measure");
+        job.exclusive = true;
+        let detail = job_detail(&job, "Waiting", None, job.since);
+        assert!(!detail.contains("holds every slot"), "{detail}");
+    }
     use ratatui::backend::TestBackend;
     use ratatui::crossterm::event::KeyEventState;
 

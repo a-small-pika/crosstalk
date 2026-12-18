@@ -312,11 +312,13 @@ fn owner_command_in(command: &str) -> Option<String> {
             "volume" => second != "status",
             "agents" => second == "install",
             "wire" => second == "migrate",
-            "build" | "cache" => has("--trim"),
+            "build" => has("--trim") || has("--trim-all"),
+            "cache" => has("--trim"),
             _ => false,
         };
         owners.then(|| match sub {
             "agents" | "wire" => format!("xt {sub} {second}"),
+            "build" if has("--trim-all") => "xt build --trim-all".into(),
             "build" | "cache" => format!("xt {sub} --trim"),
             _ => format!("xt {sub}"),
         })
@@ -997,6 +999,9 @@ pub fn context_for(cwd: &Path, model_known: bool) -> Option<String> {
                 rec.name, rec.branch
             ),
         };
+        if !compact {
+            text.push_str(" Use `xt build --queue` for wait estimates. Short jobs may run while a timing waits. If disk space is short, use `xt wire trim` in a finished wire or ask the owner for shared cleanup.");
+        }
         if !rec.checks.is_empty() {
             text.push_str(&format!(" This wire's plug also runs: {}.", rec.checks.join("; ")));
         }
@@ -1440,8 +1445,9 @@ its own branch that shares disk space with the others. Work reaches trunk only t
   commit, plug again.
 - Share the machine: heavy builds and test suites as `xt build -- <command>` (quick
   commands directly), with nothing piped after it: its last line says how it ended.
-  Timings as `xt build --exclusive -- <command>`; things only one agent may use at a
-  time as `xt lock <name> -- <command>`.
+  Use `xt build --exclusive -- <command>` for timings. Short builds can run while it
+  waits for every slot. For shared tools use `xt lock <name> -- <command>`.
+  If the disk budget is short, trim your finished wire with `xt wire trim`.
 - If a write is refused inside a wire, or a program refuses a file it reaches through a
   link, run `xt own <path>` (`--deep` for a folder). Before a `git cherry-pick`, `merge`,
   `rebase` or `checkout` of another commit, run `xt own --for <commit>`.
@@ -1600,7 +1606,8 @@ that shares disk space with the others. Finished work reaches trunk only through
 ### Share the machine
 
 - Run heavy builds and test suites as `xt build -- <command>`, so agents take turns.
-  Slots are few and are given out in the order asked for; `xt build --queue` shows
+  An ordinary job gets a turn between exclusive runs. Jobs with a short history
+  can use idle slots while a timing waits. `xt build --queue` shows
   what is running and who is waiting. Keep quick commands out of it: anything that
   takes seconds and little CPU should be run directly, or it waits behind full builds.
 - `xt build` ends with a line that says how the command ended: `crosstalk: xt build:
@@ -1654,6 +1661,9 @@ that shares disk space with the others. Finished work reaches trunk only through
   ignores, stay in the slot's folder and are named: `--take <path>` brings one in.
   Ignored files a build made there are removed before another wire builds there.
   `xt build --here -- <command>` builds in your wire itself.
+  Use `xt build --warm -- <command>` for a script that wraps Cargo.
+  Builds and plug checks share a disk budget. If concurrent work would exceed it,
+  wait for that work to finish or use `xt wire trim` in your finished wire.
 - To use a built program outside `xt build`, have the build copy it into your wire
   while the slot is still yours: `xt build --take target/debug/app.exe -- cargo build`
   (`--take <path>=<where>` puts it elsewhere; repeatable). The command must write
@@ -1780,7 +1790,7 @@ that shares disk space with the others. Finished work reaches trunk only through
   another session that is still running.
 - Set-up and housekeeping (`xt init`, `xt agents install`, `xt volume` other than
   `status`, `xt gc`, `xt golden`, `xt unlock`, `xt check`, `xt wire migrate`,
-  `xt build --trim`, `xt cache --trim`) belong to the repository's owner: do not run them
+  `xt build --trim`, `xt build --trim-all`, `xt cache --trim`) belong to the repository's owner: do not run them
   unless asked (their `--help` and `--dry-run` are fine). Claude Code's hook refuses them.
   If one should run, hand the owner the exact command to run themselves; when the owner
   asked you in the conversation to run it and someone approves your commands, run it as
@@ -1868,6 +1878,7 @@ mod tests {
             ("xt agents install", Some("xt agents install")),
             ("xt wire migrate", Some("xt wire migrate")),
             ("xt build --trim", Some("xt build --trim")),
+            ("xt build --trim-all", Some("xt build --trim-all")),
             ("xt cache --trim", Some("xt cache --trim")),
             ("xt check", Some("xt check")),
             ("xt volume status", None),

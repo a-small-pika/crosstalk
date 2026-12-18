@@ -609,6 +609,9 @@ pub fn try_checks(repo: &Repo, p: &mut Preview, who: &str) -> Result<()> {
         return Ok(());
     }
     let slot = slots::acquire_slot_preferring(repo, who, &format!("plug --dry-run checks of {}", p.wire), None)?;
+    let folder = crate::warm::folder(repo, slot.index);
+    let commands: Vec<_> = run.iter().map(|c| c.run.as_str()).collect();
+    let mut budget = crate::budget::Budget::start(repo, slot.index, &folder, &commands, !folder.join("target").is_dir())?;
     let logs = repo.state.join("logs");
     fs::create_dir_all(&logs)?;
     let env = crate::cache::prepare(repo);
@@ -619,6 +622,9 @@ pub fn try_checks(repo: &Repo, p: &mut Preview, who: &str) -> Result<()> {
             eprintln!("crosstalk: dry run, check {} of {}: {}", i + 1, run.len(), check.run);
             let log = logs.join(format!("dry-run-{id}-{i}.log"));
             let (passed, note, seconds) = run_check_as(repo, who, check, at, &env, &log)?;
+            if let Some(b) = &mut budget {
+                b.finished(&check.run, passed);
+            }
             ran.push(Tried { command: check.run.clone(), passed, seconds, log, note });
         }
         Ok(ran)
@@ -1242,15 +1248,15 @@ fn in_lane(job: &Job, lane: &Path, commit: Option<&str>, made: Option<&wire::Mat
     let env = crate::cache::prepare(repo);
     // Acquire one build slot for the whole check run instead of re-queuing
     // between checks while holding the plug queue.
-    let _slot = match run.is_empty() {
-        true => None,
-        false => Some(slots::acquire_slot(repo, job.name, &format!("plug checks ({})", run.len()))?),
-    };
+    let _slot = slots::acquire_slot(repo, job.name, &format!("plug checks ({})", run.len()))?;
+    let commands: Vec<_> = run.iter().map(|c| c.run.as_str()).collect();
+    let mut budget = crate::budget::Budget::start(repo, _slot.index, lane, &commands, !lane.join("target").is_dir())?;
     for (i, check) in run.iter().enumerate() {
         // For whoever waits behind this plug.
         job.queue.say(&format!("check {} of {}: {}", i + 1, run.len(), check.run));
         let mut log = logs.join(format!("plug-{}-{i}.log", job.id));
         let (mut passed, mut note, mut seconds) = run_check(job, check, lane, &env, &log)?;
+        if let Some(b) = &mut budget { b.finished(&check.run, passed); }
         let own = !repo.cfg.checks.iter().any(|c| c.run == check.run && c.paths == check.paths)
             && job.own_checks.contains(check);
         let mut volume_full = !passed && crate::housekeep::log_says_disk_full(&log);

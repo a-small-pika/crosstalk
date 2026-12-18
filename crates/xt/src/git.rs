@@ -46,6 +46,11 @@ where
     let run = || {
         let mut c = base_command(cwd);
         c.args(&args);
+        // A read-only scan must not take index.lock for an optional
+        // stat refresh while the wire's owner is staging or committing.
+        if args.first().is_some_and(|arg| arg == "status") {
+            c.env("GIT_OPTIONAL_LOCKS", "0");
+        }
         for (k, v) in envs {
             c.env(k, v);
         }

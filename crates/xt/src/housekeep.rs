@@ -320,6 +320,9 @@ fn slot_target(repo: &Repo, index: usize) -> PathBuf {
 
 /// Trim build slot `index`'s warm folder. The caller holds the slot.
 pub fn trim_slot(repo: &Repo, index: usize) -> Freed {
+    if crate::links::is_link(&repo.cfg.xt_dir) || crate::links::is_link(&repo.cfg.xt_dir.join("slots")) {
+        return Freed::default();
+    }
     trim_target(&slot_target(repo, index), Some(DORMANT))
 }
 
@@ -328,6 +331,9 @@ pub fn trim_slot(repo: &Repo, index: usize) -> Freed {
 fn take_free_slots(repo: &Repo, holding: Option<usize>) -> (Vec<(usize, Option<crate::slots::Slot>)>, Vec<usize>) {
     let mut taken = Vec::new();
     let mut busy = Vec::new();
+    if crate::links::is_link(&repo.cfg.xt_dir) || crate::links::is_link(&repo.cfg.xt_dir.join("slots")) {
+        return (taken, busy);
+    }
     for index in 0..repo.build_slots() {
         if Some(index) == holding {
             taken.push((index, None));
@@ -352,6 +358,7 @@ pub fn trim_slots(repo: &Repo, all_state: bool) -> Freed {
     let mut out = Freed::default();
     for (index, _slot) in &taken {
         if all_state {
+            out.add(idle_profiles(&slot_target(repo, *index), DORMANT));
             for profile in crate::landed::profiles(&slot_target(repo, *index)) {
                 let Some(_held) = crate::landed::hold_cargo(&profile) else {
                     out.busy.push(profile.display().to_string());
@@ -441,6 +448,8 @@ pub enum Need {
     /// (`volume::Space::act`), and not again soon after a pass that ended
     /// short, unless room has fallen further since.
     Passing,
+    /// Anticipated growth in this and other occupied slots, with a margin.
+    Budget(u64),
     /// Now: a check stopped on a full disk, or the owner asked
     /// (`xt gc`, `xt cache --trim`). From the warning level, whatever came before.
     Now,
@@ -486,7 +495,7 @@ impl Room {
             (false, false) => "",
         };
         format!(
-            "The wires' volume had {} free, below its warning level; {what}. It now has {} free{stopped}.",
+            "The wires' volume had {} free before cleanup; {what}. It now has {} free{stopped}.",
             human(self.free_before),
             human(self.free_after),
         )
@@ -580,13 +589,17 @@ pub fn make_room(repo: &Repo, holding: Option<usize>, need: Need) -> Option<Room
     let go = match need {
         Need::Passing => space.needs_room() && !backing_off(repo, space.free),
         Need::Now => space.short(),
+        Need::Budget(bytes) => (space.needs_room() || space.free < bytes) && !backing_off(repo, space.free),
     };
     if !go {
         return None;
     }
     let wanted = match space.host_low {
         true => u64::MAX,
-        false => space.minimum.saturating_add(MARGIN),
+        false => space.minimum.saturating_add(MARGIN).max(match need {
+            Need::Budget(bytes) => bytes,
+            _ => 0,
+        }),
     };
     // What has been used within this long is kept.
     let keep = match space.low {
@@ -785,6 +798,21 @@ mod tests {
         assert!(!incremental.join("app-ccc").exists());
         assert!(incremental.join("quiet-ddd").exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_linked_target_is_never_a_cleanup_candidate() {
+        let dir = std::env::temp_dir().join(format!("xt-linked-target-{}-{}", std::process::id(), crate::repo::now_unix()));
+        let other = dir.join("other");
+        fs::create_dir_all(other.join("release/deps")).unwrap();
+        fs::write(other.join("release/deps/keep"), "test").unwrap();
+        let target = dir.join("target");
+        crate::links::make(&target, &other).unwrap();
+        let removed = idle_profiles(&target, Duration::ZERO);
+        crate::links::remove(&target).unwrap();
+        let preserved = other.join("release/deps/keep").exists();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(preserved && removed.profiles == 0);
     }
 
     #[test]

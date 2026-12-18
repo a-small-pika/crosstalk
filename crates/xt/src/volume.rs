@@ -381,11 +381,11 @@ pub fn advice(s: &Space) -> Vec<String> {
         human(s.total),
         human(s.minimum)
     ));
-    out.push("`xt du` shows what each wire owns; `xt gc --landed` removes wires whose work has landed; `xt wire trim` drops build output that is cheap to make again.".into());
+    out.push("`xt du` shows what each wire owns; use `xt wire trim` in your finished wire. The owner can run `xt gc --landed` to remove landed wires and idle surplus slots.".into());
     out.push(
         format!(
             "Builds and plugs give back room by themselves below {}: compiles the cache keeps and the build slots' incremental state, least recently used first, \
-             stopping when removing more would free little. `xt cache --trim` and `xt build --trim` do it now; what is left is in use.",
+             stopping when removing more would free little. Ask the owner to run `xt cache --trim` and `xt build --trim` for shared cleanup.",
             human(s.act)
         ),
     );

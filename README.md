@@ -67,7 +67,11 @@ flowchart LR
   did not test.
 - **Build sharing for Rust:** a compile cache shared by every wire, build folders that
   stay warm between agents, saved build output for new wires, and build slots so
-  agents take turns instead of all compiling at once.
+  agents take turns instead of all compiling at once. Short builds can use idle
+  slots while a benchmark waits. Once it starts, it holds every slot.
+- **Shared disk budget** for builds and checks. Crosstalk learns how much space
+  commands use and tries to reclaim idle build data before concurrent work fills
+  the wires' volume.
 - **Coordination:** shared notes, tasks with owners and progress, named locks, and a
   search across trunk, every wire and the notes that answers in milliseconds.
 - **Safety nets:** automatic checkpoints of uncommitted work, removal that never
@@ -160,6 +164,8 @@ xt wire new fix-login --description "Fix the login form so a wrong password show
 | `xt own <path>` | Makes a protected path in a wire writable |
 | `xt status` | Shows every wire, what it is doing and what uses it |
 | `xt build -- <command>` | Runs a heavy command in a build slot |
+| `xt build --queue` | Shows running jobs, upcoming turns and estimated waits |
+| `xt build --exclusive -- <command>` | Holds every slot for a benchmark and reports outside CPU use |
 | `xt note add <topic> "<text>"` | Leaves a note for other agents |
 | `xt task list` | Shows the shared tasks |
 | `xt task claim <id>` | Claims a task. Use `--takeover` only for an agreed handoff of an open assignment |

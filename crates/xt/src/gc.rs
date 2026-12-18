@@ -13,6 +13,7 @@ use crate::wire;
 #[derive(Default)]
 pub struct Report {
     pub lanes: usize,
+    pub surplus_slots: usize,
     pub staging: usize,
     /// Bases no wire links into, other than trunk's.
     pub bases: usize,
@@ -262,6 +263,7 @@ pub fn run(repo: &Repo, landed: bool) -> Result<Report> {
         }
     }
     // Build slots' warm folders and the compile cache.
+    report.surplus_slots = crate::warm::remove_idle(repo, repo.build_slots());
     report.build_data.add(crate::housekeep::trim_cache(repo));
     report.build_data.add(crate::housekeep::trim_slots(repo, false));
     report.bytes += report.build_data.bytes;

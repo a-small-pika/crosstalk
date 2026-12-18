@@ -104,7 +104,12 @@ Built:
   given, the wait and the slot; `slots::usual` takes the last five passing runs in any
   wire, a slowdown per extra build learned from history, or a guess by program and
   first two arguments that are not options; a lease from `slots::lease_for` when no
-  `--max-hold` is given; the newest 3,000 runs are kept), `xt lock` (named
+  `--max-hold` is given; the newest 3,000 runs are kept). `slots::dispatch`
+  takes all slots together for a timing, with a barrier across slot count changes.
+  `slots::waiting` gives an ordinary waiter a turn between timings and
+  `slots::backfill` admits a bounded number of short jobs while a timing waits.
+  `slots::Forecast` tracks typical durations and lease limits separately.
+  `xt lock` (named
   locks), `golden save` (Cargo build output for new
   wires). The gate lane is kept from plug to plug as a folder of real copies, like a
   build slot's (`warm::bring_lane`, `state/slots/held/lane.json`), so checks see what
@@ -203,7 +208,10 @@ Built:
   holding the volume's file has under 20 GB free (`volume::Space::host_low`), the
   file cannot shrink by itself, so the same removes everything idle for a day. A check that stops
   on a full disk is reported as that (`volume_full`), and run once more after making
-  room. `xt build --trim|--trim-all`.
+  room. `xt build --trim-all` also drops profiles idle for a day.
+  `budget.rs` tracks concurrent estimates and uncontended growth samples
+  in `state/growth.json` for builds and checks. `xt gc` reclaims verified idle
+  surplus slots after the slot count falls (`warm::remove_idle`).
 - **Storage:** `xt volume create|remove|status|grow|compact` (a ReFS Dev Drive in a
   file with 1 MB blocks, `volume::BLOCK_BYTES`; compact retrims the live volume and then
   compacts the detached file in Full mode; low-space warnings for the volume and the

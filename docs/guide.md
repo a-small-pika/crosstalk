@@ -771,7 +771,7 @@ it in the browser.
 `xt build -- <command>` runs a heavy command in a build slot, so agents take turns
 instead of all compiling at once. Checks use the same slots.
 
-Slots are given out in the order they were asked for. `xt build --queue` shows what
+The queue generally follows arrival order, with two exceptions described below. `xt build --queue` shows what
 is running in each slot and who is waiting, in order; `xt status` shows the same when
 anything is running or waiting, and a build that has to wait says how many are ahead
 of it. The number of slots defaults to one per 16 CPU cores, which is two on a
@@ -786,10 +786,20 @@ exit code of `tail`, and `head` cuts the last line off. Claude Code's hook says 
 when a build failed inside a command that did not.
 
 `xt build --exclusive -- <command>` is for a run that needs the machine to itself,
-such as a timing. It waits in the same line. Once it is first, it keeps each slot
-that comes free, nobody behind it can take one, and it starts when the builds that
-were already running have ended. Every other build waits while it runs, so:
+such as a timing. It waits in the same line and acquires every slot together.
+A waiting benchmark holds no partial set of slots. While it runs, no other build
+or check can take a slot, even if the configured slot count changes.
 
+- **Fair turns.** If another exclusive would start next, the oldest ordinary
+  waiter gets a turn first. Exclusive runs keep their order.
+- **Backfilling.** While an exclusive at the front waits on running work, idle
+  slots can take short jobs, oldest eligible first. At most one fewer than the
+  number of slots may pass that exclusive. Each must have a time limit and a
+  previous run of the same command. Up to five recent runs must all have passed
+  and fit within 60 seconds and two thirds of the estimated window. When the
+  blocker has no remaining estimate the cutoff is 10 seconds. If a short job
+  overruns, the benchmark waits for it to finish. A lease alone never opens a
+  long backfill window.
 - A wire may have one exclusive run in the line at a time. A second is refused, so a
   series of them is a series of turns with everyone else's builds in between.
 - `--max-hold 10m` (or `90s`, `2h`) stops the command, with everything it started,
@@ -839,7 +849,15 @@ How an estimate is made:
 - **Checked against what happened.** Each run is kept with what the queue would have
   said, and `xt build --queue` ends with how close the last day's estimates came.
 
-The history keeps the newest 3,000 runs.
+The history keeps the newest 3,000 runs. Queue time ends when the slots are
+acquired. Each exclusive slot shows the same start time. The build prints the
+queue wait and the child process ID when the program starts.
+
+If a command has passed its usual duration, the queue looks for at least
+three successful runs lasting longer than the elapsed time. It uses up to 25,
+preferring the same command and then other runs of the same class (exclusive
+or ordinary). This rough estimate appears separately from the lease limit.
+The interactive Builds view shows the same estimates. A rough estimate never sets a lease. The line can change as work arrives or finishes.
 
 When a non-exclusive `xt build` fails while other builds were running or other
 processes loaded the machine, `xt build` notes the contention so timeout failures are
@@ -1056,7 +1074,8 @@ its output is saved, removing only what no build reads again:
 
 Beyond that, room decides; see [Clean-up](#clean-up). `xt build --trim` trims every
 slot nothing is building in now; `xt build --trim-all` also removes all of their
-incremental state, after which each slot compiles each crate it edits in full once.
+incremental state and whole profiles idle for a day. Linked targets and linked profiles are skipped. A removed profile must
+be rebuilt from scratch. The owner can run either trim command.
 Incremental state stays on in the slots: it is what makes an edit to a large crate
 quick there.
 
@@ -1223,6 +1242,28 @@ in use is marked to go as soon as nothing uses it. It trims the build slots' fol
 and removes kept compiles of wires that are gone (see [Warm builds](#warm-builds) and
 [The shared compile cache](#the-shared-compile-cache)), and the older incremental
 sessions in every wire's `target`.
+
+After the owner reduces `--build-slots`, `xt gc` removes surplus warm worktrees
+it can verify are idle, detached and at the recorded commit. Use `--take` to
+save build output you need. Unknown folders and links are left alone.
+`xt du` skips junctions, including a junction at the root of a measured folder.
+
+**Shared disk budget.** Before a command or suite starts on the wires' volume,
+builds, warm-ups, plug checks, dry runs with checks and trunk checks compare
+their expected growth and other active estimates with free space. Each command
+uses the median of its last five recorded samples. A suite adds up its checks.
+A cold build slot or check folder without a `target` directory gets a minimum
+estimate of 2 GiB. Other commands with no samples have no known growth.
+
+Crosstalk leaves a 256 MiB margin and tries to reclaim idle data if needed.
+If two positive estimates still cannot fit together, the new command stops
+before starting. Retry after the other work finishes or free space. Otherwise
+a shortfall produces a warning. File locks release claims on process exit.
+`growth.json` keeps the latest 1,000 successful samples from runs that did
+not overlap another budgeted job. They measure net volume growth. Temporary
+peaks, unrelated writes and output on other drives can still cause failures.
+When redirected build stderr reports a disk-full error, the final verdict
+repeats it and gives the free space on the working volume.
 
 **When the volume is short.** Build data that makes builds fast is kept while there is
 room for it. Below the wires' volume's warning level (`xt init --min-free-gb`; by
@@ -1391,7 +1432,7 @@ resolved. `xt init --feedback off` stops new entries and keeps the old ones.
 | PostToolUse and PostToolUseFailure, for Bash and PowerShell | When a command failed and was refused a write, says whether a read-only link caused it and which `xt own` fixes it (for a Git command that stopped half way, also how to abort it and `xt own --for <commit>`); after a command that did not fail, only for an output line that reports a refusal and names a path that is read-only here. When a command failed saying that a path is outside its folder or behind a link, and names a path behind a read-only link, names the `xt own --deep` that makes the folder real. When `xt build` failed inside a command that did not (a pipe, `;` or `\|\| true` after it), says that the build failed and with which exit code. Once per session, after Cargo built or tested outside `xt build`, says to use it |
 
 The owner's commands (`xt init`, `xt agents install`, `xt volume` other than `status`,
-`xt gc`, `xt golden`, `xt unlock`, `xt check`, `xt wire migrate`, `xt build --trim`,
+`xt gc`, `xt golden`, `xt unlock`, `xt check`, `xt wire migrate`, `xt build --trim`, `xt build --trim-all`,
 `xt cache --trim`) run through the hook when `XT_OWNER=1` is set, in the environment or
 in front of the command (`$env:XT_OWNER=1; xt gc` in PowerShell). `XT_ALLOW_MAIN=1` lets
 a session in a wire edit the main folder.
@@ -1613,7 +1654,7 @@ and letter works with the existing settings; bases are rebuilt when next needed.
 | `xt whoami` | Shows, or with `--model`, `--session`, `--transcript` keeps, who is recorded as writing. `--env` prints `XT_*` lines |
 | `xt sync` | Merges the latest trunk into the wire; in the main folder, brings the folder up to trunk. `--from <wire, branch or commit>` merges that instead |
 | `xt own <path>...` | Makes protected paths editable. `--deep`, `--for <ref>` |
-| `xt build -- <command>` | Runs a command in a build slot, in the order asked; with warm builds on, `cargo` from a wire runs in the slot's warm folder, and `--take <path>[=<where>]` copies a built file into the wire. Ends with a line saying how the command ended and naming the files copied back into the wire. `--queue` shows the line with time estimates; `--exclusive` takes every slot and reports other processes' load; `--max-hold <time>` stops a command that runs too long, and without it a lease from the command's usual time stops one that hangs (`--max-hold none`: no limit); `--here`, `--warm`, `--warm-up`; `--trim` and `--trim-all` trim the slots' warm folders; `--repo <folder>` from outside the repository |
+| `xt build -- <command>` | Runs a command in a build slot with fair turns and short-job backfilling; with warm builds on, `cargo` from a wire runs in the slot's warm folder, and `--take <path>[=<where>]` copies a built file into the wire. Ends with a line saying how the command ended and naming the files copied back into the wire. `--queue` shows the line with time estimates; `--exclusive` takes every slot and reports other processes' load; `--max-hold <time>` stops a command that runs too long, and without it a lease from the command's usual time stops one that hangs (`--max-hold none`: no limit); `--here`, `--warm`, `--warm-up`; `--trim` and `--trim-all` trim the slots' warm folders; `--repo <folder>` from outside the repository |
 | `xt lock <name> -- <command>` | Runs a command while holding a named lock |
 | `xt search <words>` | Finds words and declared names in trunk, every wire and the notes. `--what`, `--in`, `--limit` |
 | `xt index` | Brings the search index up to date and shows what it holds. `--rebuild`, `--skipped` |
@@ -1627,7 +1668,7 @@ and letter works with the existing settings; bases are rebuilt when next needed.
 | `xt status` | Where you are, the state of each wire, and what the last plug ran. `--all` lists unmanaged worktrees |
 | `xt du` | What each wire owns alone, and the rest of Crosstalk's room |
 | `xt doctor` | Explains the storage mode, the checks, the saved build output, and anything limiting them |
-| `xt gc` | Removes leftovers, trims idle wires and the build slots, removes old kept files and kept compiles no wire can use. `--landed` also removes finished wires |
+| `xt gc` | Removes leftovers, trims idle wires and the build slots, reclaims idle surplus slots, removes old kept files and kept compiles no wire can use. `--landed` also removes finished wires |
 | `xt unlock <folder>` | Lifts the write protection of the bases under a folder so it can be deleted by hand. `--force` |
 | `xt update` | Checks GitHub releases/tags (`--check`) or upgrades `xt` and existing wires in place (`--tag <vX.Y.Z>`, `--from <file>`, `--no-sync`) |
 | `xt volume create` / `status` / `grow` / `compact` / `remove` | Makes, inspects, enlarges, compacts or deletes the shared volume |
@@ -1650,6 +1691,7 @@ and letter works with the existing settings; bases are rebuilt when next needed.
 | Record of the last 200 plugs | `<repository>/.git/crosstalk/landings.jsonl` |
 | Record of the last 100 trunk-check runs | `<repository>/.git/crosstalk/trunk-checks.jsonl` |
 | Evidence kept with landings | `<repository>/.git/crosstalk/evidence/<commit>/` |
+| Disk growth samples and active estimates | `<repository>/.git/crosstalk/growth.json` |
 | How long each build took, for the queue's estimates | `<repository>/.git/crosstalk/builds.jsonl` |
 | Feedback from agents, one file per entry | `<repository>/.git/crosstalk/feedback/` |
 | What `xt du` last measured, for `xt status` | `<repository>/.git/crosstalk/du.json` |

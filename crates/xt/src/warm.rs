@@ -765,6 +765,8 @@ pub fn warm_up(repo: &Repo, command: &[String], limit: Option<std::time::Duratio
         let _slot = crate::slots::acquire_index(repo, index, "warm-up", &command.join(" "))?;
         let began = std::time::Instant::now();
         let at = folder(repo, index);
+        let whole = command.join(" ");
+        let mut budget = crate::budget::Budget::start(repo, index, &at, &[&whole], !at.join("target").is_dir())?;
         bring(repo, index, &at, &commit, WARM_UP).with_context(|| format!("preparing slot {index}'s folder"))?;
         for failed in crate::seed::fill(repo, &at).failed {
             eprintln!("crosstalk: not seeded into slot {index}'s folder: {failed}");
@@ -772,6 +774,9 @@ pub fn warm_up(repo: &Repo, command: &[String], limit: Option<std::time::Duratio
         eprintln!("crosstalk: warming slot {index}'s folder ({})", at.display());
         let since = SystemTime::now();
         let code = crate::slots::run_in(repo, command, limit, Some(&at))?;
+        if let Some(b) = &mut budget {
+            b.finished(&whole, code == 0);
+        }
         let (made, held) = after_command(&at, &commit, since);
         keep_record(repo, index, held);
         note_made(&held_file(repo, index), &at, WARM_UP, made.ignored);
@@ -781,21 +786,43 @@ pub fn warm_up(repo: &Repo, command: &[String], limit: Option<std::time::Duratio
     Ok(out)
 }
 
-/// Remove every warm build folder, as when warm builds are turned off.
-/// Returns how many there were.
-pub fn remove_all(repo: &Repo) -> usize {
-    let Ok(dir) = fs::read_dir(repo.cfg.xt_dir.join("slots")) else { return 0 };
+/// Reclaim only detached worktrees we created, registered in this repo
+/// and still at the recorded commit. An arbitrary numeric folder or a
+/// junction under slots is never permission to remove its contents.
+pub fn remove_idle(repo: &Repo, keep: usize) -> usize {
+    let root = repo.cfg.xt_dir.join("slots");
+    if crate::links::is_link(&root) || crate::links::is_link(&repo.cfg.xt_dir) {
+        return 0;
+    }
+    let Ok(dir) = fs::read_dir(&root) else { return 0 };
     let mut removed = 0;
+    let mut users = None;
     for entry in dir.flatten() {
+        let Ok(i) = entry.file_name().to_string_lossy().parse::<usize>() else { continue };
         let path = entry.path();
-        let _ = crate::wire::remove_worktree(repo, &path);
-        let _ = fs::remove_dir_all(&path);
-        if !path.exists() {
+        if i < keep || path != folder(repo, i) || crate::links::is_link(&path) || crate::links::is_link(&path.join(".git")) {
+            continue;
+        }
+        let Ok(Some(_slot)) = crate::slots::try_index(repo, i, "xt", "reclaiming a warm folder") else { continue };
+        let record = held_file(repo, i);
+        let Some(held) = fs::read(&record).ok().and_then(|b| serde_json::from_slice::<Held>(&b).ok()) else { continue };
+        if head_of(&path).as_ref() != Some(&held.head)
+            || !crate::git::worktrees(&repo.main).is_ok_and(|trees| {
+                trees.iter().any(|w| w.branch.is_none() && w.head == held.head && crate::procs::fold(&w.path) == crate::procs::fold(&path))
+            })
+        {
+            continue;
+        }
+        if users.get_or_insert_with(|| crate::wire::Users::look(repo)).of(&path).is_some() {
+            continue;
+        }
+        // Git validates the registration again before deleting anything.
+        if git(&repo.main, ["worktree", "remove", "--force", "--force", &path.to_string_lossy()]).is_ok() {
+            let _ = fs::remove_file(made_file(&record));
+            let _ = fs::remove_file(record);
             removed += 1;
         }
     }
-    let _ = fs::remove_dir_all(repo.state.join("slots").join("last"));
-    let _ = fs::remove_dir_all(repo.state.join("slots").join("held"));
     removed
 }
 

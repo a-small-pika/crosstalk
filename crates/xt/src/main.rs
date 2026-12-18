@@ -1,4 +1,5 @@
 mod base;
+mod budget;
 mod cache;
 mod cargo;
 mod checkpoint;
@@ -399,7 +400,8 @@ enum Cmd {
         deep: bool,
     },
     /// Run a heavy command in a build slot, so agents take turns. Slots are
-    /// given out in the order they were asked for. The caller's environment is
+    /// shared fairly between ordinary builds and isolated timings. Proven
+    /// short jobs may use idle slots while a timing waits. The caller's environment is
     /// passed through, except that Crosstalk sets its configured cache and
     /// Rust build variables (`CARGO_HOME`, `TEMP`, `RUSTC_WRAPPER`, etc.) and
     /// clears `CARGO_TARGET_DIR` in a warm slot or when it points outside the
@@ -439,8 +441,8 @@ enum Cmd {
         /// stay as fast. Each build does this for its own slot.
         #[arg(long, conflicts_with_all = ["here", "warm", "exclusive", "warm_up"])]
         trim: bool,
-        /// As --trim, and remove all incremental state too: each slot's next
-        /// build compiles each crate it edits in full once.
+        /// As --trim, plus all incremental state and profiles idle for a day.
+        /// A removed profile needs a full rebuild.
         #[arg(long, conflicts_with_all = ["here", "warm", "exclusive", "warm_up"])]
         trim_all: bool,
         /// The repository whose build slots to use, when running from a
@@ -1403,7 +1405,7 @@ fn run() -> Result<i32> {
             init(&cwd, wires_root, xt_dir, link, link_all, link_auto, hardlink, real, checks, own, keep, build_slots, trunk_branch, default_cache, first)?;
             if warm_builds.as_deref() == Some("off") {
                 let repo = Repo::discover(&cwd)?;
-                let removed = warm::remove_all(&repo);
+                let removed = warm::remove_idle(&repo, 0);
                 if removed > 0 {
                     println!("  warm builds  off: removed {removed} warm build folder(s)");
                 }
@@ -1774,6 +1776,9 @@ fn run() -> Result<i32> {
                     "In use, so removed as soon as nothing uses them: {}. `xt status` names what uses them.",
                     r.marked.join(", ")
                 );
+            }
+            if r.surplus_slots > 0 {
+                println!("Removed {} idle surplus warm build folder(s).", r.surplus_slots);
             }
             if r.kept > 0 {
                 println!("Removed {} folder(s) of kept files older than {} days.", r.kept, repo.cfg.kept_days());
@@ -2598,6 +2603,9 @@ fn run() -> Result<i32> {
                         "" => println!("Nothing to trim in the build slots' warm folders."),
                         line => println!("Build slots' warm folders: {line}."),
                     }
+                    if trim_all && freed.profiles > 0 {
+                        println!("Profiles idle for a day were removed. Their next build recompiles from scratch.");
+                    }
                     if !freed.busy.is_empty() {
                         println!("Left alone, because a build is running there: {}. Run this again when it ends.", freed.busy.join(", "));
                     }
@@ -2631,12 +2639,19 @@ fn run() -> Result<i32> {
                 true => slots::acquire_all(&repo, &who, &command.join(" "), limit)?,
                 false => vec![slots::acquire_slot_with(&repo, &who, &command.join(" "), prefer, limit)?],
             };
+            let waited = asked.elapsed().as_secs();
             let began = std::time::Instant::now();
+            eprintln!("crosstalk: acquired {} slot(s) after {} in the queue", held.len(), slots::span(waited));
+            let index = held[0].index;
+            let at = if warm { warm::folder(&repo, index) } else { cwd.clone() };
+            let cold = warm && !at.join("target").is_dir();
+            let whole = command.join(" ");
+            let mut budget = budget::Budget::start(&repo, index, &at, &[&whole], cold)?;
             // Kept with the run, to see afterwards how good the estimate was.
-            let (said, load_then, waited) = {
+            let (said, load_then) = {
                 let mut job = slots::Job::new(&who, &command.join(" "));
                 job.exclusive = exclusive;
-                (slots::estimate_for(&repo, &job), slots::load_now(&repo), asked.elapsed().as_secs())
+                (slots::estimate_for(&repo, &job), slots::load_now(&repo))
             };
             // For `--exclusive`: monitor external CPU every second and tag the
             // child so escaped children of this run are not counted as
@@ -2692,6 +2707,7 @@ fn run() -> Result<i32> {
             let mut came_back = String::new();
             // Where a warm build left its output, for the last line.
             let mut output_in: Option<(usize, PathBuf)> = None;
+            slots::watch_errors();
             let code = match (warm, &wire_here) {
                 (true, Some((root, name))) => {
                     let index = held.iter().map(|s| s.index).min().unwrap_or(0);
@@ -2730,7 +2746,7 @@ fn run() -> Result<i32> {
                     if !warm && !in_place && wire_here.is_some() && repo.warm_builds_on() {
                         eprintln!(
                             "crosstalk: running in this wire ({}): only a command that starts with `cargo` builds in a \
-                             slot's warm folder.",
+                             slot's warm folder. Pass `--warm` for a script that runs Cargo.",
                             cwd.display()
                         );
                     }
@@ -2763,12 +2779,16 @@ fn run() -> Result<i32> {
                 }
             }
             let took = began.elapsed().as_secs();
+            if let Some(b) = &mut budget {
+                b.finished(&whole, code == 0);
+            }
+            drop(budget);
             if let Some(monitor) = monitor {
                 match monitor.finish(&tie.sample()) {
                     Some(c) => eprintln!("crosstalk: {}", c.describe()),
                     None => eprintln!("crosstalk: the load from other processes could not be measured"),
                 }
-            } else if code != 0 {
+            } else if code != 0 && !slots::disk_full() {
                 if let Some((others_start, before)) = before_normal {
                     let me = std::process::id();
                     let mut others_end: Vec<u32> =
@@ -2847,7 +2867,16 @@ fn run() -> Result<i32> {
                         ),
                         _ => String::new(),
                     };
-                    eprintln!("{}{came_back}{output}", slots::verdict(code, took, limit.is_some()))
+                    let disk = if code != 0 && slots::disk_full() {
+                        let free = fsclone::volume_info(&ran_in)
+                            .ok()
+                            .map(|v| format!(" ({} free on {})", human(v.free), v.root.display()))
+                            .unwrap_or_default();
+                        format!("; command reported disk full{free}. Inspect `xt du` and trim finished wires with `xt wire trim`.")
+                    } else {
+                        String::new()
+                    };
+                    eprintln!("{}{came_back}{output}{disk}", slots::verdict(code, took, limit.is_some()))
                 }
             }
             return Ok(code);
@@ -3355,6 +3384,9 @@ fn du(repo: &Repo, only: Option<&str>, json: bool) -> Result<()> {
     for (p, f) in scratch.iter().zip(&scratch_print) {
         println!("{:>10}  {:>10}  {:>8}  scratch {}", human(f.owned), human(f.logical), f.files, p.display());
     }
+    if only.is_none() {
+        println!("Warm folders are caches (`--build-slots`). Kept files are saved wire output (`--kept-days`). The owner can run `xt gc` for idle surplus slots and expired keeps.");
+    }
     match (repo.tier(), measured) {
         (Tier::Plain, _) => println!("Storage is PLAIN: each wire occupies what it holds."),
         (Tier::Shared, true) => println!(
@@ -3473,12 +3505,15 @@ fn beside(root: &Path, listed: &[String]) -> Vec<PathBuf> {
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
         for entry in entries.flatten() {
             let path = entry.path();
+            if links::is_link(&path) {
+                continue;
+            }
             let folded = procs::fold(&path);
             if listed.iter().any(|l| procs::within(&folded, l)) {
                 continue;
             }
             if listed.iter().any(|l| procs::within(l, &folded)) {
-                if entry.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink()) && !links::is_link(&path) {
+                if entry.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink()) {
                     stack.push(path);
                 }
                 continue;
@@ -3552,6 +3587,9 @@ mod tests {
             std::fs::create_dir_all(root.join(dir)).unwrap();
         }
         std::fs::write(root.join("loose.txt"), "x").unwrap();
+        links::make(&root.join("offload"), &root.join("cache")).unwrap();
+        std::fs::write(root.join("cache/elsewhere.txt"), "off-volume").unwrap();
+        let linked = fsclone::footprint(&root.join("offload")).files;
         let listed: Vec<String> =
             ["app/w/one", "app/xt/base", "cache"].iter().map(|p| procs::fold(&root.join(p))).collect();
         let found: Vec<String> = beside(&root, &listed)
@@ -3559,6 +3597,7 @@ mod tests {
             .map(|p| p.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/"))
             .collect();
         let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(linked, 0, "du followed the root junction");
         assert_eq!(found, ["app/w/.cargo", "app/xt/staging", "builds", "loose.txt"]);
     }
 

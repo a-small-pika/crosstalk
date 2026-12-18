@@ -182,6 +182,12 @@ pub fn run(repo: &Repo, if_due: bool) -> Result<std::result::Result<Run, String>
     } else {
         None
     };
+    let mut budget = if let Some(slot) = &_slot {
+        let commands: Vec<_> = wanted.iter().map(|c| c.run.as_str()).collect();
+        crate::budget::Budget::start(repo, slot.index, &at, &commands, !at.join("target").is_dir())?
+    } else {
+        None
+    };
     for (i, check) in wanted.iter().enumerate() {
         let log = logs.join(format!("trunk-check-{id}-{i}.log"));
         let out = fs::File::create(&log)?;
@@ -213,6 +219,9 @@ pub fn run(repo: &Repo, if_due: bool) -> Result<std::result::Result<Run, String>
             std::thread::sleep(Duration::from_millis(250));
         };
         let seconds = began.elapsed().as_secs();
+        if let Some(b) = &mut budget {
+            b.finished(&check.run, passed);
+        }
         let slot_job = slots::Job::new("trunk", &format!("trunk check: {}", check.run));
         slots::remember(repo, &slot_job, seconds, if passed { 0 } else { 1 });
         ran.push(CheckRun {

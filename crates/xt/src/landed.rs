@@ -264,15 +264,26 @@ pub struct Trimmed {
 /// lock file. Cargo 1.100's layout has no `deps` folder: each unit's output
 /// is in `build/<package>/<hash>/out` instead.
 pub(crate) fn profiles(target: &Path) -> Vec<PathBuf> {
-    let is_profile = |p: &Path| p.join("deps").is_dir() || p.join(".cargo-lock").is_file();
+    // A junction may point at a different wire's active output. Never
+    // descend through one while finding or trimming a Cargo profile.
+    if crate::links::is_link(target) || target.parent().is_some_and(crate::links::is_link) {
+        return Vec::new();
+    }
+    let is_profile = |p: &Path| {
+        (p.join("deps").is_dir() || p.join(".cargo-lock").is_file())
+            && !crate::links::is_link(p)
+            && !["deps", "incremental"].iter().any(|name| crate::links::is_link(&p.join(name)))
+    };
     let mut out = Vec::new();
     let Ok(dir) = fs::read_dir(target) else { return out };
     for entry in dir.flatten().filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false)) {
         let path = entry.path();
         if is_profile(&path) {
             out.push(path);
-        } else if let Ok(inner) = fs::read_dir(&path) {
-            out.extend(inner.flatten().map(|e| e.path()).filter(|p| is_profile(p)));
+        } else if !path.join("deps").exists() && !path.join(".cargo-lock").exists() && !crate::links::is_link(&path) {
+            if let Ok(inner) = fs::read_dir(&path) {
+                out.extend(inner.flatten().map(|e| e.path()).filter(|p| is_profile(p)));
+            }
         }
     }
     out

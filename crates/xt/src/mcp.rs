@@ -264,7 +264,7 @@ fn base_tools() -> Value {
         },
         {
             "name": "build_queue",
-            "description": "Show what is currently running in the repository's build slots, who is waiting in order with time estimates and --max-hold bounds, and any named locks currently held. Read-only and instant.",
+            "description": "Show what is currently running in the repository's build slots, who is waiting in fair dispatch order, estimated starts, backfill opportunities and separate lease limits, and any named locks currently held. Read-only and instant.",
             "inputSchema": { "type": "object", "properties": {} }
         }
     ])
@@ -294,7 +294,8 @@ another. Heavy builds and anything only one agent may use at a time are not tool
 `xt build -- <command>` and `xt lock <name> -- <command>`, with nothing piped after `xt build`: its last line says how \
 the command ended. A timing that needs the machine to itself is \
 `xt build --exclusive -- <command>`: every other build waits for it, so keep it short, and it says whether other \
-processes loaded the machine meanwhile.";
+processes loaded the machine meanwhile. Short jobs may run while it waits. Use build_queue to see expected starts. \
+If concurrent work exceeds the disk budget, wait or run `xt wire trim` in a finished wire.";
 
 fn resolve(cwd: &Path, p: &str) -> PathBuf {
     if Path::new(p).is_absolute() {

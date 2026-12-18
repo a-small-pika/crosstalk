@@ -854,6 +854,20 @@ fn drop_keeps_a_branch_until_its_commits_are_on_trunk() {
 }
 
 #[test]
+fn status_does_not_refresh_the_index_under_another_agent() {
+    let lab = Lab::new("optional-lock");
+    lab.ok(&lab.repo, &["init"]);
+    let wire = lab.wire("alpha");
+    let index = PathBuf::from(lab.git(&wire, &["rev-parse", "--absolute-git-dir"])).join("index");
+    let before = fs::read(&index).unwrap();
+    let file = fs::OpenOptions::new().write(true).open(wire.join("src/lib.txt")).unwrap();
+    file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(20)).unwrap();
+    drop(file);
+    lab.ok(&lab.repo, &["status"]);
+    assert!(fs::read(&index).unwrap() == before, "status wrote a wire's index");
+}
+
+#[test]
 fn status_says_where_you_are_and_how_each_wire_stands() {
     let lab = Lab::new("status");
     lab.ok(&lab.repo, &["init"]);
@@ -2010,6 +2024,66 @@ fn a_build_can_be_given_a_limit_on_how_long_it_holds_its_slot() {
 
 #[cfg(windows)]
 #[test]
+fn build_preserves_disk_errors_and_names_them_in_the_verdict() {
+    let lab = Lab::new("disk-error");
+    lab.ok(&lab.repo, &["init"]);
+    let out = lab.xt(&lab.repo, &["build", "--", "cmd", "/C", "echo write failed (os error 112) 1>&2 & exit /b 9"]);
+    assert_eq!(out.status.code(), Some(9), "{}", text(&out));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("os error 112") && err.contains("started cmd"), "{err}");
+    let last = err.lines().last().unwrap();
+    assert!(last.contains("FAILED (exit 9)") && last.contains("disk full"), "{err}");
+}
+
+#[cfg(windows)]
+#[test]
+fn ordinary_build_gets_a_turn_between_exclusives() {
+    let lab = Lab::new("fair");
+    lab.ok(&lab.repo, &["init", "--build-slots", "2"]);
+    let wire = lab.wire("other");
+    let run = |at: &Path, opts: &[&str], script: &str| {
+        Command::new(env!("CARGO_BIN_EXE_xt"))
+            .current_dir(at)
+            .arg("build")
+            .args(opts)
+            .args(["--", "powershell", "-NoProfile", "-Command", script])
+            .env("ORDER", lab.root.join("order.txt"))
+            .env("GO", lab.root.join("go"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let until = |needle: &str| {
+        for _ in 0..100 {
+            if lab.ok(&lab.repo, &["build", "--queue"]).contains(needle) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        panic!("missing {needle}");
+    };
+    let mut first = run(&lab.repo, &["--exclusive", "--max-hold", "90s"],
+        "Add-Content $env:ORDER first; while (!(Test-Path $env:GO)) { Start-Sleep -Milliseconds 100 }");
+    until("  exclusive ");
+    // The new slot must also wait, even though it did not exist when
+    // the benchmark took the exclusive lock.
+    lab.ok(&lab.repo, &["init", "--build-slots", "3"]);
+    until("3 of 3 in use");
+    let mut next = run(&wire, &["--exclusive"], "Add-Content $env:ORDER second");
+    until("1 waiting");
+    let mut ordinary = run(&lab.repo, &[], "Add-Content $env:ORDER ordinary");
+    until("2 waiting");
+    fs::write(lab.root.join("go"), "").unwrap();
+    for child in [&mut first, &mut next, &mut ordinary] {
+        assert!(child.wait().unwrap().success());
+    }
+    let order = fs::read_to_string(lab.root.join("order.txt")).unwrap();
+    assert_eq!(order.lines().collect::<Vec<_>>(), ["first", "ordinary", "second"]);
+}
+
+#[cfg(windows)]
+#[test]
 fn an_exclusive_build_takes_every_slot_when_its_turn_comes() {
     let lab = Lab::new("exclusive");
     lab.ok(&lab.repo, &["init", "--build-slots", "2"]);
@@ -2045,7 +2119,7 @@ fn an_exclusive_build_takes_every_slot_when_its_turn_comes() {
     };
 
     // An ordinary build is running in one of the two slots.
-    let mut jobs = vec![build(&[], &["powershell", "-NoProfile", "-Command", &hold("first", "go1.txt")])];
+    let mut jobs = vec![build(&["--max-hold", "120s"], &["powershell", "-NoProfile", "-Command", &hold("first", "go1.txt")])];
     let line = until("1 of 2 in use, 0 waiting");
     assert!(line.contains("(pid "), "the line names each process: {line}");
     // Holding the slot comes before PowerShell has started and said so.
@@ -2056,13 +2130,26 @@ fn an_exclusive_build_takes_every_slot_when_its_turn_comes() {
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
 
-    // An exclusive run takes the free slot and waits for the other. A build
-    // that arrives later waits behind it, although a slot was free a moment ago.
-    jobs.push(build(&["--exclusive"], &["powershell", "-NoProfile", "-Command", &hold("alone", "go2.txt")]));
-    until("[exclusive: holds 1 of 2 slots, the first for ");
+    // A known short job may use the idle slot while the benchmark waits.
+    let quick = ["cmd", "/C", "echo quick>>quick.txt"];
+    assert!(build(&[], &quick).wait().unwrap().success());
+    jobs.push(build(&["--exclusive", "--max-hold", "120s"], &["powershell", "-NoProfile", "-Command", &hold("alone", "go2.txt")]));
+    until("[exclusive: waits for all 2 slots]");
+    let mut backfill = build(&[], &quick);
+    for _ in 0..100 {
+        if backfill.try_wait().unwrap().is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(backfill.try_wait().unwrap().is_some_and(|s| s.success()));
+    assert_eq!(fs::read_to_string(lab.repo.join("quick.txt")).unwrap().lines().count(), 2);
+    // A second short job and an unknown duration must wait for the
+    // benchmark. One idle slot grants just one exception per ticket.
+    jobs.push(build(&[], &quick));
     jobs.push(build(&[], &["cmd", "/C", "echo late>>order.txt"]));
-    let line = until("2 waiting");
-    assert!(line.contains("2 of 2 in use") && line.find("waiting 1").unwrap() < line.find("echo late").unwrap(), "{line}");
+    let line = until("3 waiting");
+    assert!(line.contains("1 of 2 in use") && line.find("waiting 1").unwrap() < line.find("echo late").unwrap(), "{line}");
     assert_eq!(order(), ["first"], "nothing else has started");
 
     // One exclusive run at a time from one place.
@@ -2073,7 +2160,7 @@ fn an_exclusive_build_takes_every_slot_when_its_turn_comes() {
     // The first build ends: the exclusive run has every slot and starts.
     fs::write(lab.repo.join("go1.txt"), "go\n").unwrap();
     let line = until("  exclusive ");
-    assert!(line.contains("2 of 2 in use, 1 waiting"), "{line}");
+    assert!(line.contains("2 of 2 in use, 2 waiting"), "{line}");
     for _ in 0..100 {
         if order().len() == 2 {
             break;
@@ -2081,12 +2168,14 @@ fn an_exclusive_build_takes_every_slot_when_its_turn_comes() {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     assert_eq!(order(), ["first", "alone"], "the late build is still waiting");
+    assert_eq!(fs::read_to_string(lab.repo.join("quick.txt")).unwrap().lines().count(), 2);
 
     fs::write(lab.repo.join("go2.txt"), "go\n").unwrap();
     for mut job in jobs {
         assert!(job.wait().unwrap().success());
     }
     assert_eq!(order(), ["first", "alone", "late"]);
+    assert_eq!(fs::read_to_string(lab.repo.join("quick.txt")).unwrap().lines().count(), 3);
     assert!(lab.ok(&lab.repo, &["build", "--queue"]).contains("all 2 free"));
 }
 
@@ -3153,6 +3242,62 @@ fn wires_share_what_they_compile_through_the_rust_cache() {
     assert!(lab.ok(r, &["cache"]).contains("0 compile(s) kept"));
     let off = lab.ok(r, &["init", "--rust-cache", "off"]);
     assert!(off.contains("removed"), "{off}");
+}
+
+#[test]
+fn trim_all_removes_a_day_old_profile_but_keeps_recent_output() {
+    let lab = Lab::new("profile-age");
+    lab.ok(&lab.repo, &["init", "--build-slots", "1"]);
+    let target = lab.root.join("repo.xt/slots/0/target");
+    for name in ["release", "debug"] {
+        let profile = target.join(name);
+        fs::create_dir_all(profile.join("deps")).unwrap();
+        fs::write(profile.join(".cargo-lock"), "").unwrap();
+        fs::write(profile.join("deps/sample.rlib"), "cache").unwrap();
+        if name == "release" {
+            let old = std::time::SystemTime::now() - std::time::Duration::from_secs(36 * 3600);
+            for p in ["deps/sample.rlib", ".cargo-lock", "deps", ""] {
+                let mut opts = fs::OpenOptions::new();
+                opts.write(true);
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::OpenOptionsExt;
+                    opts.access_mode(0x100).custom_flags(0x02000000);
+                }
+                #[cfg(not(windows))]
+                if profile.join(p).is_dir() {
+                    opts.write(false).read(true);
+                }
+                opts.open(profile.join(p)).unwrap().set_modified(old).unwrap();
+            }
+        }
+    }
+    lab.ok(&lab.repo, &["build", "--trim-all"]);
+    assert!(!target.join("release").exists());
+    assert!(target.join("debug/deps/sample.rlib").is_file());
+}
+
+#[test]
+fn gc_reclaims_only_idle_managed_surplus_slots() {
+    let lab = Lab::new("surplus");
+    let r = &lab.repo;
+    lab.ok(r, &["init", "--warm-builds", "on", "--build-slots", "2"]);
+    lab.ok(r, &["build", "--warm-up", "--", "git", "--version"]);
+    let slots = lab.root.join("repo.xt/slots");
+    assert!(slots.join("1/.git").is_file());
+    fs::create_dir_all(slots.join("2")).unwrap();
+    fs::write(slots.join("2/keep"), "unknown").unwrap();
+    lab.ok(r, &["init", "--build-slots", "1"]);
+    let lock = fs::OpenOptions::new().write(true).open(r.join(".git/crosstalk/slots/1.lock")).unwrap();
+    lock.lock().unwrap();
+    lab.ok(r, &["gc"]);
+    assert!(slots.join("1/.git").is_file());
+    drop(lock);
+    let report = lab.ok(r, &["gc"]);
+    assert!(!slots.join("1").exists(), "{report}");
+    assert!(slots.join("0/.git").is_file());
+    assert!(slots.join("2/keep").is_file());
+    assert!(!r.join(".git/crosstalk/slots/held/1.json").exists());
 }
 
 #[test]

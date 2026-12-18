@@ -3,6 +3,39 @@
 Crosstalk is a preview. Versions before 1.0 may change commands and the layout of
 `.git\crosstalk` between minor versions; the notes below say when one does.
 
+## 0.21.0
+
+This release combines the 0.20 build queue improvements with disk budgeting
+and safer cleanup.
+
+### Build queue
+
+- Exclusive benchmarks acquire every slot together. While a benchmark waits,
+  a bounded number of proven short builds can use idle slots. The oldest
+  ordinary waiter gets a turn between consecutive exclusives.
+- `xt build --queue` separates time waiting from time holding slots and gives
+  a rough estimate from longer runs alongside lease limits. Build output now
+  names the wait, program start and PID, and suggests `--warm` for scripts.
+- Build history rotation and writes are serialized. A shared lock protects
+  benchmark isolation even when the slot count changes.
+- The interactive Builds view shows expected starts and distinguishes
+  waiting for an exclusive run from holding every slot.
+
+### Disk space and recovery
+
+- Builds and checks estimate growth together, reclaim idle cache data when
+  needed and refuse concurrent work that still exceeds the shared budget.
+  A failed build that reported disk exhaustion on redirected stderr repeats
+  that diagnosis on its final line and preserves the exit code.
+- `xt status` avoids optional Git index writes during read-only scans.
+- Cargo cleanup skips linked targets and profile paths.
+- `xt du` skips root junctions. After reducing the slot count, `xt gc`
+  reclaims idle surplus warm worktrees. Disabling warm builds also checks
+  ownership and active use before removing folders.
+- `xt build --trim-all` now removes whole profiles idle for a day alongside
+  incremental state. Claude Code treats it as owner housekeeping. Low-space
+  advice distinguishes wire-local cleanup from owner commands.
+
 ## 0.19.1
 
 - **A wait behind a lease is an upper bound, and says so.** A build with no history
