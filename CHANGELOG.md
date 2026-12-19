@@ -3,7 +3,10 @@
 Crosstalk is a preview. Versions before 1.0 may change commands and the layout of
 `.git\crosstalk` between minor versions; the notes below say when one does.
 
-## 0.27.0
+## 0.27.1
+
+Windows Cargo receipts recognize short and long spellings of the same
+checkout. The v0.27.0 tag failed this check before publication.
 
 This Windows preview combines the planned changes from 0.24.1 through 0.27.
 

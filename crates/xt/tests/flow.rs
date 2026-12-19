@@ -5500,9 +5500,23 @@ fn in_place_cargo_executable_has_fresh_receipts() {
     lab.commit_all(r, "a program");
     lab.ok(r, &["init"]);
     let a = lab.wire("probe");
+    // Windows hosted runners often start tools below an 8.3 TEMP alias.
+    // Also exercise an alias locally on volumes that generate short names.
+    #[cfg(windows)]
+    let build_from = {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let input: Vec<u16> = a.as_os_str().encode_wide().chain([0]).collect();
+        let mut buf = vec![0u16; 32768];
+        let n = unsafe {
+            windows_sys::Win32::Storage::FileSystem::GetShortPathNameW(input.as_ptr(), buf.as_mut_ptr(), buf.len() as u32)
+        } as usize;
+        if n > 0 && n < buf.len() { PathBuf::from(std::ffi::OsString::from_wide(&buf[..n])) } else { a.clone() }
+    };
+    #[cfg(not(windows))]
+    let build_from = a.clone();
     let path = if cfg!(windows) { "target/debug/probe.exe" } else { "target/debug/probe" };
     for state in ["cargo-built", "cargo-fresh"] {
-        lab.ok(&a, &["build", "--here", "--", "cargo", "build", "--offline"]);
+        lab.ok(&build_from, &["build", "--here", "--", "cargo", "build", "--offline"]);
         let info = lab.ok(&a, &["artifact", "inspect", path]);
         assert!(info.contains(state), "{info}");
         lab.ok(&a, &["artifact", "verify", path]);

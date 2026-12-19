@@ -570,13 +570,16 @@ impl Outputs {
                             Some("compiler-artifact") => {
                                 for file in msg["filenames"].as_array().into_iter().flatten().chain([&msg["executable"]]) {
                                     if let Some(path) = file.as_str() {
-                                        let file = Path::new(path);
+                                        // Cargo inherits the shell's spelling of the working directory.
+                                        // Keep the same long path as the wire record, including when
+                                        // Windows TEMP or the user profile is an 8.3 alias.
+                                        let long = crate::procs::long_name(Path::new(path));
+                                        let file = long.as_ref();
+                                        let internal = file.parent().and_then(Path::file_name)
+                                            .is_some_and(|n| n == "deps" || n == "build");
                                         if (msg["executable"].as_str() == Some(path)
                                             || file.extension().is_some_and(|e| e.eq_ignore_ascii_case("dll")))
-                                            && !file
-                                                .components()
-                                                .any(|c| c.as_os_str() == "build" || c.as_os_str() == "deps")
-                                            && !self.programs.iter().any(|p| p == file)
+                                            && !internal && !self.programs.iter().any(|p| p == file)
                                         {
                                             self.programs.push(file.to_owned());
                                         }
