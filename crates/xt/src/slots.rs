@@ -42,6 +42,14 @@ pub enum Class {
 pub struct Job {
     #[serde(default)]
     pub class: Class,
+    #[serde(default)]
+    pub hint: Option<u64>,
+    #[serde(default)]
+    pub peak_bytes: u64,
+    #[serde(default)]
+    pub cpu_ms: u64,
+    #[serde(default)]
+    pub io_bytes: u64,
     pub pid: u32,
     /// The wire it runs in, or `main`.
     pub who: String,
@@ -89,6 +97,10 @@ impl Job {
             affinity: None,
             reused: false,
             class: Class::Ordinary,
+            hint: None,
+            peak_bytes: 0,
+            cpu_ms: 0,
+            io_bytes: 0,
             pid: std::process::id(),
             who: who.to_string(),
             what,
@@ -164,6 +176,14 @@ pub fn describe_lease(repo: &Repo) -> String {
 /// of the same kind will take.
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct Past {
+    #[serde(default)]
+    pub class: Class,
+    #[serde(default)]
+    pub peak_bytes: u64,
+    #[serde(default)]
+    pub cpu_ms: u64,
+    #[serde(default)]
+    pub io_bytes: u64,
     pub who: String,
     pub what: String,
     pub seconds: u64,
@@ -219,6 +239,10 @@ pub fn remember(repo: &Repo, job: &Job, seconds: u64, code: i32) {
 pub fn remember_with(repo: &Repo, job: &Job, o: Outcome) {
     use std::io::Write;
     let past = Past {
+        class: job.class,
+        cpu_ms: job.cpu_ms,
+        peak_bytes: job.peak_bytes,
+        io_bytes: job.io_bytes,
         who: job.who.clone(),
         what: job.what.clone(),
         seconds: o.seconds,
@@ -351,6 +375,9 @@ fn load_of(busy: &[Job]) -> u32 {
 /// the same command, a guess from runs of the same program and first two
 /// arguments.
 fn usual(past: &[Past], job: &Job, load: u32) -> Option<Usual> {
+    if let Some(secs) = job.hint {
+        return Some(Usual { secs, guess: true });
+    }
     let ok: Vec<&Past> = past.iter().filter(|p| p.code == 0).collect();
     let same: Vec<&Past> = ok.iter().copied().filter(|p| same_command(p, job)).collect();
     let matches: Vec<_> = same
@@ -515,6 +542,15 @@ pub fn waiting(repo: &Repo) -> Vec<(String, Job)> {
     // ordinary waiter ahead of the next exclusive. Project the same order
     // for queue displays and ETA calculation as for actual dispatch.
     let mut after_exclusive = slots_dir(repo).join("last-exclusive").exists();
+    // One priority turn per ordinary admission, within the leading
+    // non-exclusive run only. Never displace the post-timing fair turn.
+    if !after_exclusive && !slots_dir(repo).join("last-gate").exists() {
+        if let Some(i) =
+            out.iter().take_while(|(_, j)| !j.exclusive).position(|(_, j)| j.what.starts_with("plug checks ("))
+        {
+            out[..=i].rotate_right(1);
+        }
+    }
     for i in 0..out.len() {
         if after_exclusive && out[i].1.exclusive {
             let Some(next) = out[i..].iter().position(|(_, j)| !j.exclusive) else { break };
@@ -1041,8 +1077,12 @@ fn dispatch(repo: &Repo, job: &Job, prefer: Option<usize>) -> Result<Vec<Slot>> 
     let mut last_told: Option<std::time::Instant> = None;
     // A long queue must not reparse thousands of history lines at every poll.
     let mut recent = None;
+    let mut initial_eta = None;
+    let mut idle_ms = 0u64;
+    let mut last = std::time::Instant::now();
     loop {
         let pressure = crate::procs::pressure(&mut counters);
+        let available = crate::procs::available_ram();
         let turn = acquire_quiet(repo, DISPATCH_LOCK)?;
         let line = waiting(repo);
         let Some(place) = line.iter().position(|(name, _)| *name == ticket.name) else {
@@ -1054,11 +1094,22 @@ fn dispatch(repo: &Repo, job: &Job, prefer: Option<usize>) -> Result<Vec<Slot>> 
             continue;
         };
         let busy = running(repo);
+        let forecast = &line[0].1;
+        let predicted_cpu = busy.iter().fold(forecast.cpu_ms, |sum, j| sum.saturating_add(j.cpu_ms));
+        let capacity = std::thread::available_parallelism().map_or(u64::MAX, |n| n.get() as u64 * 900);
+        let pressure = pressure
+            || predicted_cpu > capacity
+            || forecast.peak_bytes.saturating_add(2 << 30) > available
+            || busy.iter().any(|j| j.io_bytes > 2 << 30) && forecast.io_bytes > 2 << 30;
         let due = last_told.is_none_or(|t| t.elapsed() >= WAIT_LINE_EVERY);
         let could_fill = !job.exclusive && place > 0 && line[0].1.exclusive && !busy.is_empty() && busy.len() < count;
         if could_fill && (recent.is_none() || due) {
             recent = Some(history(repo));
         }
+        if place == 0 && !busy.is_empty() && !line.is_empty() && line.len() > 1 {
+            idle_ms += last.elapsed().as_millis() as u64 * count.saturating_sub(busy.len()) as u64;
+        }
+        last = std::time::Instant::now();
         if admission(&line, &busy, count, pressure) == Some(place)
             || (could_fill && backfill(repo, &line, &busy, count, recent.as_deref().unwrap_or_default()) == Some(place))
         {
@@ -1089,13 +1140,33 @@ fn dispatch(repo: &Repo, job: &Job, prefer: Option<usize>) -> Result<Vec<Slot>> 
                     } else {
                         let _ = fs::remove_file(last);
                     }
+                    let gate = slots_dir(repo).join("last-gate");
+                    if job.what.starts_with("plug checks (") {
+                        let _ = crate::repo::atomic_write(gate, "1");
+                    } else if !job.exclusive {
+                        let _ = fs::remove_file(gate);
+                    }
                     drop(ticket);
+                    drop(turn);
+                    crate::metrics::emit(
+                        repo,
+                        "decision",
+                        serde_json::json!({"key":job.key,"class":job.class,"backfill":could_fill,"pressure":pressure,"idle_slot_ms":idle_ms,"eta":initial_eta,"ahead":place,"wait":now_unix().saturating_sub(job.since)}),
+                    );
                     return Ok(slots);
                 }
             }
         }
         drop(turn);
         if due {
+            if last_told.is_none() {
+                let past = history(repo);
+                let mut forecast = Forecast::new(&busy, count, &past, now_unix());
+                for (_, prior) in &line[..place] {
+                    forecast.next(prior, usual(&past, prior, load_of(&busy)), &past);
+                }
+                initial_eta = forecast.typical.start(job.exclusive).map(|p| p.0).filter(|s| *s > 0);
+            }
             last_told = Some(std::time::Instant::now());
             let eta = if constrained(line[0].1.class) && admission(&line, &busy, count, pressure) != Some(0) {
                 if line[0].1.class == Class::LowContention || busy.iter().any(|j| j.class == Class::LowContention) {
@@ -1192,6 +1263,13 @@ pub fn acquire_build(
 ) -> Result<Vec<Slot>> {
     job.max_hold = max_hold.map(|d| d.as_secs());
     job.lease = job.max_hold.is_some() && leased();
+    if job.class == Class::Heavy {
+        let past = history(repo);
+        let samples: Vec<_> = past.iter().rev().filter(|p| p.key == job.key && p.code == 0).take(5).collect();
+        job.peak_bytes = samples.iter().map(|p| p.peak_bytes).max().unwrap_or(0);
+        job.io_bytes = median(samples.iter().map(|p| p.io_bytes).collect()).unwrap_or(0);
+        job.cpu_ms = median(samples.iter().map(|p| p.cpu_ms / p.seconds.max(1)).collect()).unwrap_or(0);
+    }
     dispatch(repo, job, prefer)
 }
 
@@ -1406,8 +1484,9 @@ pub fn parse_duration(text: &str) -> Result<Duration> {
         "h" => 3600,
         _ => bail!("`{text}` is not a length of time: write it as 90s, 10m or 2h"),
     };
-    let number: u64 = number.parse().ok().filter(|n| *n > 0).with_context(|| format!("`{text}` is not a length of time"))?;
-    Ok(Duration::from_secs(number * scale))
+    let number: u64 =
+        number.parse().ok().filter(|n| *n > 0).with_context(|| format!("`{text}` is not a length of time"))?;
+    Ok(Duration::from_secs(number.checked_mul(scale).context("duration too large")?))
 }
 
 /// Options for running a command through a build slot or named lock.
@@ -1589,6 +1668,91 @@ pub fn shell(line: &str) -> Command {
     }
 }
 
+/// Skip optional global maintenance while an exclusive is waiting. Sharing
+/// the same barrier as builds closes the race with a timing starting.
+pub fn maintenance(repo: &Repo) -> Result<Option<std::sync::Arc<File>>> {
+    if waiting(repo).iter().any(|(_, j)| j.exclusive) {
+        return Ok(None);
+    }
+    barrier(repo, false)
+}
+pub fn background(repo: &Repo) -> Result<std::sync::Arc<File>> {
+    let mut told = false;
+    loop {
+        if let Some(lock) = maintenance(repo)? {
+            return Ok(lock);
+        }
+        if !told {
+            eprintln!("crosstalk: deferring background work for an exclusive timing");
+            told = true
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+pub fn explain(repo: &Repo) -> String {
+    let (busy, line) = snapshot(repo);
+    let count = repo.build_slots();
+    let past = history(repo);
+    let fill = backfill(repo, &line, &busy, count, &past);
+    let mut out=format!("Admission: {} slots. Heavy limit {} ({} under pressure). A timing needs every slot. Short backfill uses one wave of at most {} jobs per timing.\n",count,heavy_limit(count,false),heavy_limit(count,true),count.saturating_sub(1));
+    for (i, (_, job)) in line.iter().enumerate() {
+        let why = if busy.iter().any(|j| j.exclusive) {
+            "exclusive running, all slots isolated"
+        } else if busy.len() >= count {
+            "all slots occupied"
+        } else if fill == Some(i) {
+            "eligible for backfill"
+        } else if job.exclusive {
+            "draining ordinary work for all slots"
+        } else if i > 0 && line[0].1.exclusive {
+            if filled(repo, &line[0].0) >= count.saturating_sub(1) {
+                "backfill budget spent"
+            } else if job.class == Class::Ordinary && !past.iter().any(|p| p.key == job.key) {
+                "no exact history, use --short TIME for an enforced limit"
+            } else {
+                "waiting for a suitable backfill window or earlier ticket"
+            }
+        } else if admission(&line, &busy, count, false) != Some(i) {
+            "earlier ticket or heavy limit"
+        } else {
+            "ready subject to pressure and locks"
+        };
+        let mut times: Vec<u64> =
+            past.iter().rev().filter(|p| p.key == job.key && p.code == 0).take(20).map(|p| p.seconds).collect();
+        times.sort_unstable();
+        let range = if times.len() >= 3 {
+            format!(", recent p10-p90 {}-{}s (n={})", times[times.len() / 10], times[times.len() * 9 / 10], times.len())
+        } else {
+            ", limited history".into()
+        };
+        out.push_str(&format!("  {}: {why}{range}\n", job.who));
+    }
+    out
+}
+
+/// Replay a FIFO baseline against recorded durations without executing
+/// commands. Model exclusive jobs as barriers across the whole machine.
+pub fn replay(past: &[Past]) -> serde_json::Value {
+    let mut jobs: Vec<_> = past.iter().filter(|p| p.slot.is_some() && p.waited.is_some()).collect();
+    let arrival = |p: &Past| p.ended.saturating_sub(p.seconds).saturating_sub(p.waited.unwrap_or_default());
+    jobs.sort_by_key(|p| arrival(p));
+    let count = jobs.iter().filter_map(|p| p.slot).max().unwrap_or(0).saturating_add(1).clamp(1, 256);
+    let mut slots = vec![0u64; count];
+    let mut wait = 0;
+    for j in &jobs {
+        slots.sort_unstable();
+        let start = arrival(j).max(slots[if j.exclusive { count - 1 } else { 0 }]);
+        wait += start - arrival(j);
+        slots[0] = start.saturating_add(j.seconds);
+        if j.exclusive {
+            let end = slots[0];
+            slots.fill(end);
+        }
+    }
+    serde_json::json!({"model":"FIFO, recorded durations, observed slot count, excludes unrecorded work","slots":count,"jobs":jobs.len(),"fifo_wait_seconds":wait,"actual_wait_seconds":jobs.iter().filter_map(|j|j.waited).sum::<u64>()})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1675,6 +1839,10 @@ mod tests {
             affinity: None,
             reused: false,
             class: Class::Ordinary,
+            hint: None,
+            peak_bytes: 0,
+            cpu_ms: 0,
+            io_bytes: 0,
             key: String::new(),
         };
         let busy = vec![
@@ -1723,6 +1891,10 @@ mod tests {
             affinity: None,
             reused: false,
             class: Class::Ordinary,
+            hint: None,
+            peak_bytes: 0,
+            cpu_ms: 0,
+            io_bytes: 0,
             key: String::new(),
         };
         // It usually takes 30 s and has run for 60: nothing says when it ends.

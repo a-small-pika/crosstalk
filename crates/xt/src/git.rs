@@ -48,7 +48,7 @@ where
         c.args(&args);
         // A read-only scan must not take index.lock for an optional
         // stat refresh while the wire's owner is staging or committing.
-        if args.first().is_some_and(|arg| arg == "status") {
+        if args.first().is_some_and(|arg| matches!(arg.to_str(), Some("status" | "diff" | "diff-index" | "ls-files"))) {
             c.env("GIT_OPTIONAL_LOCKS", "0");
         }
         for (k, v) in envs {
@@ -60,6 +60,31 @@ where
         out
     };
     let mut out = run()?;
+    if args.first().is_some_and(|a| matches!(a.to_str(), Some("status" | "diff" | "diff-index" | "ls-files"))) {
+        for ms in [100, 300, 900] {
+            if out.status.success() || !String::from_utf8_lossy(&out.stderr).contains("index.lock") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+            out = run()?;
+        }
+    }
+    if !out.status.success()
+        && args.first().is_some_and(|a| a != "rev-parse")
+        && String::from_utf8_lossy(&out.stderr).contains("index.lock")
+    {
+        let lock = crate::git::git(cwd, ["rev-parse", "--git-path", "index.lock"]).unwrap_or_default();
+        if !lock.is_empty() {
+            let path = crate::procs::fold(&cwd.join(&lock));
+            for (pid, _) in crate::procs::open_under(&[path]) {
+                eprintln!("crosstalk: index.lock is open in PID {pid}");
+            }
+            eprintln!(
+                "crosstalk: Git index busy at {}. Wait for the writer before retrying. No lock was removed.",
+                cwd.join(lock).display()
+            );
+        }
+    }
     // Git refused a wire for its owner, before doing anything: given back,
     // the command runs again.
     if !out.status.success() && crate::owner::after_refusal(&String::from_utf8_lossy(&out.stderr)) {

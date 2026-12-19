@@ -6,8 +6,8 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 pub struct Take {
-    source: PathBuf,
-    dest: PathBuf,
+    pub(crate) source: PathBuf,
+    pub(crate) dest: PathBuf,
     replace: bool,
 }
 

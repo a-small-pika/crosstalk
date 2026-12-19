@@ -132,10 +132,17 @@ pub fn materialize(
     verify: bool,
     build_output: bool,
 ) -> Result<Materialized> {
+    let stage = |text: &str| {
+        if let Some(name) = branch.and_then(|s| s.strip_prefix("wire/")) {
+            step(repo, name, text);
+        }
+    };
+    stage("preparing base");
     let (base, delta) = {
         let _t = crate::trace::span("base ready");
         base::choose(repo, commit)?
     };
+    stage("materializing files");
     match materialize_from(repo, path, commit, branch, full, verify, build_output, &base, delta.as_ref()) {
         // The quick way did not work for this commit: take the sure one.
         Err(e) if delta.is_some() && format!("{e:#}").contains(DELTA_FAILED) => {
@@ -277,6 +284,11 @@ fn materialize_from(
         }
         // Build output is a bonus: a failure here never fails the wire.
         let _t = crate::trace::span("build output");
+        if build_output {
+            if let Some(name) = branch.and_then(|s| s.strip_prefix("wire/")) {
+                step(repo, name, "restoring build output");
+            }
+        }
         let warmed = if build_output { cargo::restore(repo, path).unwrap_or(None) } else { None };
         Ok((stats, warmed))
     })();
@@ -495,6 +507,7 @@ pub struct Purpose {
     pub no_build_output: bool,
     /// Leave out the seed list's files (`--light`); `xt wire seed` adds them.
     pub no_seed: bool,
+    pub selection: Vec<String>,
 }
 
 /// Create a wire named `name` from `from` (trunk when `None`).
@@ -507,6 +520,8 @@ pub struct Making {
     pub path: PathBuf,
     pub pid: u32,
     pub started_unix: u64,
+    #[serde(default)]
+    pub stage: String,
 }
 
 fn making_dir(repo: &Repo) -> PathBuf {
@@ -539,7 +554,13 @@ pub fn making_lines(repo: &Repo) -> Vec<String> {
     for m in list {
         let ago = now_unix().saturating_sub(m.started_unix);
         if running.contains(&m.pid) {
-            out.push(format!("Wire {} is being made at {} (pid {}, for {ago} s).", m.name, m.path.display(), m.pid));
+            out.push(format!(
+                "Wire {} is being made at {} (pid {}, for {ago} s, {}).",
+                m.name,
+                m.path.display(),
+                m.pid,
+                m.stage
+            ));
         } else if m.path.exists() {
             out.push(format!(
                 "Wire {} was left half made at {}: the process making it (pid {}) has ended. `xt wire drop {}` removes                  it; then make it again.",
@@ -557,7 +578,7 @@ pub fn making_lines(repo: &Repo) -> Vec<String> {
 
 /// What a new wire gets after its files and build output are in place: the
 /// owned paths, the seed list's files, and large-file pointers.
-fn fill_rest(repo: &Repo, path: &Path, no_seed: bool) -> (crate::seed::Seeded, Vec<String>) {
+fn fill_rest(repo: &Repo, path: &Path, no_seed: bool, selection: &[String]) -> (crate::seed::Seeded, Vec<String>) {
     {
         let _t = crate::trace::span("owned paths");
         own_listed(repo, path);
@@ -567,7 +588,12 @@ fn fill_rest(repo: &Repo, path: &Path, no_seed: bool) -> (crate::seed::Seeded, V
         false => {
             let about = crate::seed::state(repo).map(|s| format!(", about {} file(s)", s.files())).unwrap_or_default();
             crate::trace::progress(&format!("  cloning the seed list's files{about}..."));
-            crate::seed::fill(repo, path)
+            if selection.is_empty() {
+                crate::seed::fill(repo, path)
+            } else {
+                crate::seed::selected(repo, path, selection, false)
+                    .unwrap_or_else(|e| crate::seed::Seeded { failed: vec![e.to_string()], ..Default::default() })
+            }
         }
     };
     let lfs = {
@@ -589,6 +615,8 @@ pub fn create(repo: &Repo, name: &str, from: Option<&str>, verify: bool, full: b
     if !valid_name(name) {
         bail!("`{name}` is not a usable wire name: use letters, digits, `.`, `_`, `-` and `/`");
     }
+    crate::metrics::begin_wire();
+    let _quiet = crate::slots::background(repo)?;
     crate::rustcache::ensure(repo);
     // A description that is given must be one; none at all is recorded as such.
     let description = purpose.description.as_deref().map(crate::repo::check_description).transpose()?;
@@ -605,19 +633,48 @@ pub fn create(repo: &Repo, name: &str, from: Option<&str>, verify: bool, full: b
     crate::trace::progress(&format!("making wire {name} at {} from {}", path.display(), &commit[..commit.len().min(10)]));
     let _making = {
         let note = making_dir(repo).join(format!("{}.json", dir_name(name)));
-        let m = Making { name: name.to_string(), path: path.clone(), pid: std::process::id(), started_unix: now_unix() };
+        let m = Making {
+            stage: "preparing base".into(),
+            name: name.to_string(),
+            path: path.clone(),
+            pid: std::process::id(),
+            started_unix: now_unix(),
+        };
         fs::create_dir_all(making_dir(repo)).ok();
         let _ = fs::write(&note, serde_json::to_vec(&m).unwrap_or_default());
+        let watch = note.clone();
+        let _ = std::thread::Builder::new().name("wire progress".into()).spawn(move || {
+            let started = Instant::now();
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(20));
+                let Some(current) = fs::read(&watch).ok().and_then(|b| serde_json::from_slice::<Making>(&b).ok())
+                else {
+                    break;
+                };
+                if current.pid != std::process::id() || current.started_unix != m.started_unix {
+                    break;
+                }
+                crate::trace::progress(&format!(
+                    "  {}: {} ({} s elapsed)",
+                    current.name,
+                    current.stage,
+                    started.elapsed().as_secs()
+                ));
+            }
+        });
         MakingNote(note)
     };
-    let made = materialize(repo, &path, &commit, Some(&branch), full, verify, !purpose.no_build_output).map_err(|e| {
-        if format!("{e:#}").contains("already exists") {
-            anyhow::anyhow!("branch {branch} already exists; pick another name or delete the branch")
-        } else {
-            e
-        }
-    })?;
-    let (seeded, lfs_pointers) = fill_rest(repo, &path, purpose.no_seed);
+    let made =
+        materialize(repo, &path, &commit, Some(&branch), full, verify, !purpose.no_build_output).map_err(|e| {
+            if format!("{e:#}").contains("already exists") {
+                anyhow::anyhow!("branch {branch} already exists; pick another name or delete the branch")
+            } else {
+                e
+            }
+        })?;
+    step(repo, name, "preparing owned paths, seeds and LFS");
+    let (seeded, lfs_pointers) = fill_rest(repo, &path, purpose.no_seed, &purpose.selection);
+    step(repo, name, "registering wire");
     let mut record = WireRecord {
         name: name.to_string(),
         path,
@@ -660,18 +717,23 @@ pub fn create(repo: &Repo, name: &str, from: Option<&str>, verify: bool, full: b
     }
     repo.save_record(&record)?;
     let _ = crate::web::write(repo);
+    if let Some(gold) = &made.cargo {
+        if let Err(e) = crate::provenance::restored(repo, name, &record.path, gold) {
+            eprintln!("crosstalk: could not record restored executables: {e:#}")
+        }
+    }
+    step(repo, name, "ready");
     Ok(Created { record, base_built: made.base_built, cargo: made.cargo, seeded, lfs_pointers })
 }
 
 /// Bring the seed list's files into an existing wire that lacks some: one
 /// made before they were on the list, say. Files it has are left alone.
-pub fn seed(repo: &Repo, name: &str) -> Result<(WireRecord, crate::seed::Seeded)> {
+pub fn seed(repo: &Repo, name: &str, selection: &[String]) -> Result<(WireRecord, crate::seed::Seeded)> {
     let mut rec = record_named(repo, name)?;
     require_seed_list(repo)?;
+    let _quiet = crate::slots::background(repo)?;
     // Asked for: look at the main folder now, whatever was found lately.
-    let looked = crate::seed::look(repo)?;
-    let mut seeded = crate::seed::fill_after(repo, &rec.path, &looked);
-    looked.tally_into(&mut seeded);
+    let seeded = crate::seed::selected(repo, &rec.path, selection, true)?;
     crate::seed::mark(&mut rec, &seeded);
     repo.save_record(&rec)?;
     Ok((rec, seeded))
@@ -3550,6 +3612,106 @@ pub fn usage(repo: &Repo, only: Option<&str>) -> Result<Vec<Usage>> {
             }
         })
         .collect())
+}
+
+fn step(repo: &Repo, name: &str, stage: &str) {
+    let note = making_dir(repo).join(format!("{}.json", dir_name(name)));
+    let Some(mut m) = fs::read(&note).ok().and_then(|b| serde_json::from_slice::<Making>(&b).ok()) else { return };
+    if m.pid != std::process::id() {
+        return;
+    }
+    m.stage = stage.into();
+    let _ = crate::repo::atomic_write(&note, serde_json::to_vec(&m).unwrap_or_default());
+    crate::trace::progress(&format!("  {stage}..."));
+    crate::metrics::emit(
+        repo,
+        "wire",
+        serde_json::json!({"wire":name,"stage":stage,"elapsed_ms":crate::metrics::elapsed()}),
+    );
+}
+
+fn creation_file(repo: &Repo, name: &str) -> PathBuf {
+    repo.state.join("creation").join(format!("{}.json", dir_name(name)))
+}
+
+/// A detached worker owns the lock through carry/own and publishes the
+/// result before release. Never infer completion from a directory appearing.
+pub fn launch(repo: &Repo, name: &str, background: bool, run: impl FnOnce() -> Result<i32>) -> Result<i32> {
+    if !valid_name(name) {
+        bail!("invalid wire name")
+    }
+    let file = creation_file(repo, name);
+    let flag = "XT_BACKGROUND_CREATION";
+    let worker = std::env::var_os(flag).is_some();
+    std::env::remove_var(flag);
+    let lock = format!("new-{}", dir_name(name));
+    let _guard = if worker {
+        crate::slots::acquire_quiet(repo, &lock)?
+    } else {
+        crate::slots::try_named(repo, &lock)?.context("wire creation already in progress")?
+    };
+    if repo.record(name).is_some_and(|r| r.path.is_dir()) {
+        bail!("wire {name} already exists")
+    }
+    fs::create_dir_all(file.parent().unwrap())?;
+    if background && !worker {
+        crate::repo::atomic_write(&file, "starting")?;
+        let mut cmd = std::process::Command::new(std::env::current_exe()?);
+        cmd.args(std::env::args_os().skip(1)).env(flag, "1");
+        crate::procs::spawn_detached(&mut cmd)?;
+        println!("Creating {name} in the background. Run xt wire wait {name} before editing.");
+        return Ok(0);
+    }
+    crate::repo::atomic_write(&file, "running")?;
+    let result = run();
+    let state = match &result {
+        Ok(0) => "ready".to_string(),
+        Ok(c) => format!("exit {c}"),
+        Err(e) => format!("{e:#}"),
+    };
+    crate::repo::atomic_write(&file, state)?;
+    result
+}
+
+pub fn wait(repo: &Repo, name: &str) -> Result<PathBuf> {
+    if !valid_name(name) {
+        bail!("invalid wire name")
+    }
+    let start = Instant::now();
+    let mut stage = String::new();
+    let mut last = Instant::now();
+    loop {
+        let running = making(repo).into_iter().find(|m| m.name == name);
+        let state = fs::read_to_string(creation_file(repo, name)).unwrap_or_default();
+        if state != "starting" {
+            if let Some(_guard) = crate::slots::try_named(repo, &format!("new-{}", dir_name(name)))? {
+                if let Some(m) = &running {
+                    if !crate::procs::list().iter().any(|p| p.pid == m.pid) {
+                        bail!("creation interrupted. Inspect {} before retrying", m.path.display())
+                    }
+                } else {
+                    let state = fs::read_to_string(creation_file(repo, name)).unwrap_or_default();
+                    if !state.is_empty() && state != "ready" {
+                        bail!("wire creation failed or interrupted: {state}")
+                    }
+                    return repo
+                        .record(name)
+                        .filter(|r| r.removing.is_none() && r.path.join(".git").exists())
+                        .map(|r| r.path)
+                        .context("wire is not ready");
+                }
+            }
+        } else if start.elapsed().as_secs() > 60 {
+            bail!("background worker did not start")
+        }
+        let current = running.map(|m| m.stage).unwrap_or_else(|| state.clone());
+        if stage != current || last.elapsed().as_secs() >= 15 {
+            eprintln!("crosstalk: {name}: {current} ({} s)", start.elapsed().as_secs());
+            stage = current;
+            last = Instant::now();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250))
+    }
 }
 
 #[cfg(test)]

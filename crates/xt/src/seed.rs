@@ -764,3 +764,95 @@ pub fn ignored_inputs_in(root: &Path) -> Vec<String> {
     out.dedup();
     out
 }
+
+/// Select only entries from the owner's list. The shared copy and its
+/// refresh state must always describe the complete list.
+pub fn selection(repo: &Repo, groups: &[String], paths: &[String]) -> Result<Vec<String>> {
+    let mut chosen = paths.to_vec();
+    for name in groups {
+        let entries =
+            repo.cfg.seed_groups.get(name).with_context(|| format!("unknown seed group {name}. See xt init --show"))?;
+        if entries.is_empty() {
+            anyhow::bail!("empty seed group {name}")
+        }
+        chosen.extend(entries.iter().cloned());
+    }
+    for path in &mut chosen {
+        *path = path.replace('\\', "/").trim_end_matches('/').to_string();
+        if path.is_empty() || !repo.cfg.seed.contains(path) {
+            anyhow::bail!("{path} is not on the repository seed list")
+        }
+    }
+    chosen.sort();
+    chosen.dedup();
+    Ok(chosen)
+}
+
+pub fn selected(repo: &Repo, path: &Path, patterns: &[String], refresh: bool) -> Result<Seeded> {
+    let mut looked = look_with(repo, refresh)?;
+    if !patterns.is_empty() {
+        looked.roots = crate::wire::kept_among(&repo.main, &looked.roots, patterns);
+    }
+    let mut seeded = fill_after(repo, path, &looked);
+    looked.tally_into(&mut seeded);
+    Ok(seeded)
+}
+
+fn includes(pat: &str, rel: &str) -> bool {
+    let path = rel.trim_end_matches('/');
+    crate::checks::matches(pat, path) || path.starts_with(&format!("{pat}/"))
+}
+
+pub fn groups(repo: &Repo, state: &State, missing: &[String]) -> Vec<String> {
+    let absent: std::collections::HashSet<_> = missing.iter().map(String::as_str).collect();
+    repo.cfg
+        .seed_groups
+        .iter()
+        .map(|(group, patterns)| {
+            let mut total = 0;
+            let mut need = 0;
+            for root in &state.roots {
+                if patterns.iter().any(|p| includes(p, &root.path)) {
+                    total += 1;
+                    if absent.contains(root.path.trim_end_matches('/')) {
+                        need += 1
+                    }
+                }
+            }
+            if total == 0 {
+                format!("{group} (no matching inputs in main)")
+            } else if need == 0 {
+                format!("{group} ready")
+            } else {
+                format!("{group} ({need}/{total} missing, xt wire seed --group {group})")
+            }
+        })
+        .collect()
+}
+
+pub fn required(repo: &Repo, root: &Path, cwd: &Path, paths: &[PathBuf]) -> Result<()> {
+    for path in paths {
+        if path.as_os_str().is_empty()
+            || path
+                .components()
+                .any(|part| !matches!(part, std::path::Component::Normal(_) | std::path::Component::CurDir))
+        {
+            anyhow::bail!("--require-input needs a relative path inside the working directory")
+        }
+        let abs = cwd.join(path);
+        if abs.try_exists()? {
+            continue;
+        }
+        let rel = abs.strip_prefix(root).unwrap_or(path).to_string_lossy().replace('\\', "/");
+        let fix =
+            if let Some((group, _)) = repo.cfg.seed_groups.iter().find(|(_, p)| p.iter().any(|s| includes(s, &rel))) {
+                format!("xt wire seed --group {group}")
+            } else if covers(repo, &rel) {
+                "xt wire seed".into()
+            } else {
+                "generate it or ask the owner to add it to the seed list".into()
+            };
+        anyhow::bail!("required input {rel} is missing at {}. Try {fix}", abs.display())
+    }
+    Ok(())
+}

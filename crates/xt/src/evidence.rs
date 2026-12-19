@@ -54,15 +54,15 @@ pub fn validate(files: &[PathBuf]) -> Result<()> {
 
 /// Keep copies of `files` with the landing of `commit`. Returns where each
 /// one is kept. A name already kept there gets a number.
-pub fn add(repo: &Repo, commit: &str, files: &[PathBuf]) -> Result<Vec<PathBuf>> {
-    let kept = add_quiet(repo, commit, files)?;
+pub fn add(repo: &Repo, commit: &str, files: &[PathBuf], alias: Option<&str>) -> Result<Vec<PathBuf>> {
+    let kept = copy_into(&folder(repo, commit), files, alias)?;
     let _ = crate::web::write(repo);
     Ok(kept)
 }
 
 /// As [`add`], without rewriting the notes web page (for callers that write it once).
 pub fn add_quiet(repo: &Repo, commit: &str, files: &[PathBuf]) -> Result<Vec<PathBuf>> {
-    copy_into(&folder(repo, commit), files)
+    copy_into(&folder(repo, commit), files, None)
 }
 
 /// Where evidence given in a wire waits until the wire lands.
@@ -71,8 +71,8 @@ fn waiting_folder(repo: &Repo, wire: &str) -> PathBuf {
 }
 
 /// Keep copies of `files` with `wire` until it lands; see [`land_waiting`].
-pub fn add_waiting(repo: &Repo, wire: &str, files: &[PathBuf]) -> Result<Vec<PathBuf>> {
-    copy_into(&waiting_folder(repo, wire), files)
+pub fn add_waiting(repo: &Repo, wire: &str, files: &[PathBuf], alias: Option<&str>) -> Result<Vec<PathBuf>> {
+    copy_into(&waiting_folder(repo, wire), files, alias)
 }
 
 /// Keep `text` as a note of evidence: with the landing of `commit`, or
@@ -89,7 +89,7 @@ pub fn add_note(repo: &Repo, to: Target, text: &str) -> Result<PathBuf> {
     fs::write(&file, format!("{text}\n"))?;
     let kept = match to {
         Target::Landing(commit) => add_quiet(repo, commit, std::slice::from_ref(&file)),
-        Target::Waiting(wire) => add_waiting(repo, wire, std::slice::from_ref(&file)),
+        Target::Waiting(wire) => add_waiting(repo, wire, std::slice::from_ref(&file), None),
     };
     let _ = fs::remove_dir_all(&scratch);
     Ok(kept?.remove(0))
@@ -116,7 +116,7 @@ pub fn land_waiting(repo: &Repo, wire: &str, commit: &str) -> Vec<PathBuf> {
     if files.is_empty() {
         return Vec::new();
     }
-    match copy_into(&folder(repo, commit), &files) {
+    match copy_into(&folder(repo, commit), &files, None) {
         Ok(kept) => {
             let _ = fs::remove_dir_all(&from);
             kept
@@ -133,13 +133,26 @@ pub fn forget_waiting(repo: &Repo, wire: &str) {
     let _ = fs::remove_dir_all(waiting_folder(repo, wire));
 }
 
-fn copy_into(dir: &Path, files: &[PathBuf]) -> Result<Vec<PathBuf>> {
+fn copy_into(dir: &Path, files: &[PathBuf], alias: Option<&str>) -> Result<Vec<PathBuf>> {
+    if let Some(n) = alias {
+        if files.len() != 1
+            || n.is_empty()
+            || n.contains(['/', '\\', ':'])
+            || n.ends_with([' ', '.'])
+            || n.chars().any(char::is_control)
+        {
+            bail!("--name requires one file and a plain filename");
+        }
+    }
     validate(files)?;
     let dir = dir.to_path_buf();
     fs::create_dir_all(&dir)?;
     let mut kept = Vec::new();
     for file in files {
-        let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "evidence".into());
+        let name = alias
+            .map(String::from)
+            .or_else(|| file.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "evidence".into());
         let mut dest = dir.join(&name);
         let mut n = 2;
         while dest.exists() {

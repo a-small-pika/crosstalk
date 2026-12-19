@@ -612,6 +612,10 @@ impl Tie {
     }
 
     /// The machine's CPU time and this run's, now.
+    pub fn resources(&self) -> (u64, u64, u64) {
+        let (peak, io) = self.0.resources();
+        (self.0.cpu().unwrap_or(0) / 10_000, peak, io)
+    }
     pub fn sample(&self) -> LoadSample {
         let wall_ticks = now_filetime_ticks();
         let (busy, total, others) = imp::system_times();
@@ -1238,6 +1242,28 @@ mod imp {
 
         /// The CPU time of every process that has been in the job, in
         /// 100 ns units. `None` when this process is not in it.
+        pub fn resources(&self) -> (u64, u64) {
+            if self.0.is_null() {
+                return (0, 0);
+            }
+            unsafe {
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                if QueryInformationJobObject(
+                    self.0,
+                    JobObjectExtendedLimitInformation,
+                    &mut info as *mut _ as *mut c_void,
+                    std::mem::size_of_val(&info) as u32,
+                    std::ptr::null_mut(),
+                ) == 0
+                {
+                    return (0, 0);
+                }
+                (
+                    info.PeakJobMemoryUsed as u64,
+                    info.IoInfo.ReadTransferCount.saturating_add(info.IoInfo.WriteTransferCount),
+                )
+            }
+        }
         pub fn cpu(&self) -> Option<u64> {
             if self.0.is_null() || JOB.load(std::sync::atomic::Ordering::Relaxed) != self.0 as usize {
                 return None;
@@ -1314,6 +1340,9 @@ mod imp {
 
         pub fn let_go(&self) {}
 
+        pub fn resources(&self) -> (u64, u64) {
+            (0, 0)
+        }
         pub fn cpu(&self) -> Option<u64> {
             None
         }
@@ -1345,6 +1374,19 @@ pub fn pressure(prev: &mut Option<(u64, u64)>) -> bool {
 #[cfg(not(windows))]
 pub fn pressure(_: &mut Option<(u64, u64)>) -> bool {
     false
+}
+
+pub fn available_ram() -> u64 {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut m: MEMORYSTATUSEX = std::mem::zeroed();
+        m.dwLength = std::mem::size_of_val(&m) as u32;
+        if GlobalMemoryStatusEx(&mut m) != 0 {
+            return m.ullAvailPhys;
+        }
+    }
+    u64::MAX
 }
 
 #[cfg(test)]

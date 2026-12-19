@@ -1002,9 +1002,28 @@ fn mcp_offers_every_tool_and_acts_on_a_named_wire_from_the_main_folder() {
     assert_eq!(
         names,
         [
-            "status", "wire_new", "plug", "sync", "own", "checkpoint", "note_add", "note_search", "search", "task_list",
-            "task_add", "task_update", "wire_drop", "wire_checks", "scratch_add", "evidence_add", "wire_describe", "wire_ready",
-            "wire_seed", "build_queue"
+            "status",
+            "wire_new",
+            "plug",
+            "sync",
+            "own",
+            "checkpoint",
+            "note_add",
+            "note_search",
+            "search",
+            "task_list",
+            "task_add",
+            "task_update",
+            "wire_drop",
+            "wire_checks",
+            "scratch_add",
+            "evidence_add",
+            "wire_describe",
+            "wire_ready",
+            "wire_seed",
+            "build_queue",
+            "metrics",
+            "artifact"
         ]
     );
     for t in tools {
@@ -1024,6 +1043,9 @@ fn mcp_offers_every_tool_and_acts_on_a_named_wire_from_the_main_folder() {
             ("note_search", json!({ "query": "wombat" })),
             ("search", json!({ "query": "wombat" })),
             ("search", json!({ "skipped": true })),
+            ("metrics", json!({"replay":true})),
+            ("artifact", json!({"wire":"viamcp"})),
+            ("build_queue", json!({"explain":true})),
         ],
     );
     for (i, (text, failed)) in first.iter().enumerate() {
@@ -4430,6 +4452,17 @@ fn a_registration_left_by_a_gone_folder_does_not_stop_a_new_wire() {
 }
 
 #[test]
+fn named_evidence_stays_inside_the_wire_record() {
+    let lab = Lab::new("evidence-alias");
+    lab.ok(&lab.repo, &["init"]);
+    let a = lab.wire("a");
+    fs::write(a.join("shot.bmp"), "image").unwrap();
+    lab.ok(&a, &["evidence", "add", "shot.bmp", "--name", "before.bmp"]);
+    assert!(lab.ok(&a, &["evidence", "list"]).contains("before.bmp"));
+    assert!(!lab.xt(&a, &["evidence", "add", "shot.bmp", "--name", "../outside"]).status.success());
+}
+
+#[test]
 fn evidence_given_in_a_wire_goes_with_its_landing() {
     let lab = Lab::new("evidence-waits");
     lab.ok(&lab.repo, &["init"]);
@@ -5246,4 +5279,232 @@ fn refresh_migrates_exact_legacy_instructions_past_an_interrupted_removal() {
     assert!(fs::read_to_string(a.join("AGENTS.md")).unwrap().contains("--takeover"));
     assert!(fs::read_to_string(b.join("AGENTS.md")).unwrap().contains("additional wire rules"));
     assert_eq!(fs::read_dir(leftover).unwrap().count(), 0);
+}
+
+#[test]
+fn wire_can_defer_named_seed_inputs() {
+    let lab = Lab::new("group-seeds");
+    let r = &lab.repo;
+    fs::write(r.join(".gitignore"), "media/\nweb/\n").unwrap();
+    lab.commit_all(r, "ignored inputs");
+    for name in ["media", "web"] {
+        fs::create_dir(r.join(name)).unwrap();
+        fs::write(r.join(name).join("x"), name).unwrap();
+    }
+    lab.ok(r, &["init", "--seed", "web", "--seed", "media", "--seed-group", "ui=web"]);
+    lab.ok(
+        r,
+        &[
+            "wire",
+            "new",
+            "front",
+            "--seed-group",
+            "ui",
+            "--description",
+            "Check selective web dependencies without installing all media assets",
+        ],
+    );
+    let a = r.join(".claude/worktrees/front");
+    assert!(a.join("web/x").is_file() && !a.join("media").exists());
+    lab.ok(r, &["wire", "seed", "--wire", "front", "--path", "media"]);
+    assert!(a.join("media/x").is_file());
+    lab.ok(
+        r,
+        &["wire", "new", "skip", "--no-seed", "--description", "Skip the large media packages for this compiler fix"],
+    );
+    let b = r.join(".claude/worktrees/skip");
+    assert!(!b.join("media").exists() && !b.join("web").exists());
+    lab.ok(r, &["wire", "seed", "--wire", "skip", "--group", "ui"]);
+    assert!(b.join("web/x").is_file() && !b.join("media").exists());
+    assert!(!lab.xt(r, &["wire", "seed", "--wire", "skip", "--path", "../outside"]).status.success());
+    let c = lab.wire("default");
+    assert!(c.join("web/x").is_file() && c.join("media/x").is_file());
+}
+
+#[test]
+fn wire_wait_observes_finished_inputs() {
+    let lab = Lab::new("wait-wire");
+    let r = &lab.repo;
+    lab.ok(r, &["init"]);
+    lab.ok(
+        r,
+        &[
+            "wire",
+            "new",
+            "bg",
+            "--background",
+            "--light",
+            "--description",
+            "Inspect this checkout asynchronously and report once all inputs are ready",
+        ],
+    );
+    let out = lab.ok(r, &["wire", "wait", "bg"]);
+    assert!(out.contains("ready") && r.join(".claude/worktrees/bg/src/lib.txt").is_file(), "{out}");
+    assert!(!lab.xt(r, &["wire", "wait", "nonexistent"]).status.success());
+}
+
+#[test]
+fn queue_explains_bounded_probes_and_quiet_timings() {
+    let lab = Lab::new("quiet");
+    let r = &lab.repo;
+    lab.ok(r, &["init", "--build-slots", "3"]);
+    lab.ok(r, &["build", "--short", "30s", "--estimate", "8s", "--", "git", "--version"]);
+    let out = lab.ok(r, &["build", "--queue", "--explain"]);
+    assert!(out.contains("backfill"), "{out}");
+    assert!(!lab.xt(r, &["build", "--short", "61s", "--", "git", "--version"]).status.success());
+    let t = std::time::Instant::now();
+    lab.ok(r, &["build", "--exclusive", "--quiet-before", "1s", "--", "git", "--version"]);
+    assert!(t.elapsed().as_secs() >= 1);
+    let report = lab.ok(r, &["metrics", "--json"]);
+    let metrics: serde_json::Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(metrics["builds"], 2);
+    assert_eq!(metrics["exclusive"], 1);
+}
+
+#[test]
+fn group_plug_checks_the_combined_tree_once() {
+    let lab = Lab::new("group-gate");
+    let r = &lab.repo;
+    lab.ok(r, &["init", "--check", "git --version"]);
+    let a = lab.wire("first");
+    let b = lab.wire("second");
+    for (w, name) in [(&a, "one"), (&b, "two")] {
+        fs::write(w.join(name), name).unwrap();
+        lab.commit_all(w, name);
+    }
+    lab.ok(&b, &["wire", "checks", "--add", "git show HEAD:absent"]);
+    let denied = lab.xt(&a, &["plug", "--group", "second", "--keep-wire"]);
+    assert_eq!(denied.status.code(), Some(3), "{}", text(&denied));
+    assert!(!r.join("one").exists() && !r.join("two").exists() && b.join("two").exists());
+    lab.ok(&b, &["wire", "checks", "--remove", "all"]);
+    lab.ok(&b, &["wire", "checks", "--add", "git show HEAD:one"]);
+    lab.ok(&a, &["plug", "--group", "second", "--keep-wire", "--check", "git show HEAD:two"]);
+    assert!(r.join("one").exists() && r.join("two").exists() && b.join("two").exists());
+}
+
+#[test]
+fn waiting_plug_can_only_be_withdrawn_by_its_session() {
+    let lab = Lab::new("cancel-own");
+    let r = &lab.repo;
+    lab.ok(r, &["init"]);
+    let a = lab.wire("a");
+    fs::write(a.join("data"), "new").unwrap();
+    lab.commit_all(&a, "new change");
+    let lock = fs::File::create(r.join(".git/crosstalk/locks/plug-queue.lock")).unwrap();
+    lock.lock().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_xt"))
+        .current_dir(&a)
+        .args(["--session", "mine", "plug", "--keep-wire"])
+        .spawn()
+        .unwrap();
+    for _ in 0..100 {
+        if lab.ok(r, &["plug", "--queue"]).contains("waiting") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let other = lab.xt(&a, &["--session", "other", "plug", "--cancel"]);
+    let mine = lab.xt(&a, &["--session", "mine", "plug", "--cancel"]);
+    drop(lock);
+    assert!(!child.wait().unwrap().success());
+    assert!(!other.status.success() && mine.status.success(), "{}", text(&mine));
+    assert!(!r.join("data").exists() && a.join("data").is_file());
+}
+
+#[test]
+fn artifact_verification_detects_source_and_binary_drift() {
+    let lab = Lab::new("artifact-info");
+    let r = &lab.repo;
+    fs::write(r.join(".gitignore"), "*.bin\n").unwrap();
+    lab.commit_all(r, "ignore build outputs");
+    lab.ok(r, &["init"]);
+    let a = lab.wire("from-source");
+    let mut cmd = vec!["build", "--here", "--take", "a.bin", "--take", "b.bin", "--"];
+    if cfg!(windows) {
+        cmd.extend(["cmd", "/C", "echo one>a.bin && echo two>b.bin"])
+    } else {
+        cmd.extend(["sh", "-c", "echo one>a.bin && echo two>b.bin"])
+    }
+    lab.ok(&a, &cmd);
+    let out = lab.ok(&a, &["artifact", "inspect", "a.bin", "--json"]);
+    let info: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(info["wire"], "from-source");
+    assert_eq!(info["sha256"].as_str().unwrap().len(), 64);
+    lab.ok(&a, &["artifact", "verify", "a.bin", "b.bin"]);
+    fs::write(a.join("b.bin"), "stale").unwrap();
+    assert!(!lab.xt(&a, &["artifact", "verify", "b.bin"]).status.success());
+    fs::write(a.join("src/lib.txt"), "new inputs").unwrap();
+    assert!(!lab.xt(&a, &["artifact", "verify", "a.bin"]).status.success());
+    assert!(lab.ok(&a, &["artifact", "list"]).contains("b.bin"));
+}
+
+#[test]
+fn required_inputs_are_checked_before_acquisition() {
+    let lab = Lab::new("input-list");
+    let r = &lab.repo;
+    fs::write(r.join(".gitignore"), "assets/\n").unwrap();
+    lab.commit_all(r, "ignore assets");
+    fs::create_dir(r.join("assets")).unwrap();
+    fs::write(r.join("assets/required"), "data").unwrap();
+    lab.ok(r, &["init", "--seed", "assets", "--seed-group", "audio=assets"]);
+    lab.ok(
+        r,
+        &[
+            "wire",
+            "new",
+            "audio",
+            "--no-seed",
+            "--description",
+            "Test ignored input diagnostics before performing expensive benchmark work",
+        ],
+    );
+    let a = r.join(".claude/worktrees/audio");
+    let args = ["build", "--require-input", "assets/required", "--", "git", "--version"];
+    let denied = lab.xt(&a, &args);
+    assert!(
+        !denied.status.success() && text(&denied).contains("--group audio") && !text(&denied).contains("acquired "),
+        "{}",
+        text(&denied)
+    );
+    lab.ok(&a, &["wire", "seed", "--group", "audio"]);
+    lab.ok(&a, &args);
+}
+
+#[test]
+fn reusable_gate_requires_the_identical_tree_and_policy() {
+    let lab = Lab::new("reuse-gate");
+    let r = &lab.repo;
+    let check = "git show HEAD:src/lib.txt";
+    lab.ok(r, &["init", "--check", check, "--reuse-tree-check", check]);
+    for n in 0..3 {
+        let a = lab.wire(&format!("revision-{n}"));
+        if n == 2 {
+            fs::write(a.join("src/lib.txt"), "other").unwrap();
+            lab.commit_all(&a, "different");
+        } else {
+            lab.git(&a, &["commit", "--allow-empty", "-m", "empty"]);
+        }
+        let output = lab.xt(&a, &["plug", "--keep-wire"]);
+        assert!(output.status.success(), "{}", text(&output));
+        assert_eq!(text(&output).contains("reusing gate result"), n == 1, "{}", text(&output));
+    }
+}
+
+#[test]
+fn in_place_cargo_executable_has_fresh_receipts() {
+    let lab = Lab::new("cargo-stamp");
+    let r = &lab.repo;
+    fs::write(r.join("Cargo.toml"), "[package]\nname='probe'\nversion='0.1.0'\nedition='2021'\n").unwrap();
+    fs::write(r.join("src/main.rs"), "fn main() {}").unwrap();
+    fs::write(r.join(".gitignore"), "target/\nCargo.lock\n").unwrap();
+    lab.commit_all(r, "a program");
+    lab.ok(r, &["init"]);
+    let a = lab.wire("probe");
+    let path = if cfg!(windows) { "target/debug/probe.exe" } else { "target/debug/probe" };
+    for state in ["cargo-built", "cargo-fresh"] {
+        lab.ok(&a, &["build", "--here", "--", "cargo", "build", "--offline"]);
+        let info = lab.ok(&a, &["artifact", "inspect", path]);
+        assert!(info.contains(state), "{info}");
+        lab.ok(&a, &["artifact", "verify", path]);
+    }
 }

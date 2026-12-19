@@ -225,6 +225,8 @@ pub fn run(repo: &Repo, if_due: bool) -> Result<std::result::Result<Run, String>
         let slot_job = slots::Job::new("trunk", &format!("trunk check: {}", check.run));
         slots::remember(repo, &slot_job, seconds, if passed { 0 } else { 1 });
         ran.push(CheckRun {
+            tree_key: None,
+            reused_from: None,
             command: check.run.clone(),
             seconds,
             passed,

@@ -69,7 +69,13 @@ pub fn worktree_create() -> Result<()> {
     }
     // Asked for by a session in the main folder; it says what the wire is
     // for itself, once it is in it (the session note asks it to).
-    let purpose = wire::Purpose { description: None, author: Some(author_of(&repo, &input, "main")), no_build_output: false, no_seed: false };
+    let purpose = wire::Purpose {
+        description: None,
+        author: Some(author_of(&repo, &input, "main")),
+        no_build_output: false,
+        no_seed: false,
+        selection: vec![],
+    };
     let made = wire::create(&repo, name, None, false, false, purpose)?;
     let stats = made.record.stats.clone().unwrap_or_default();
     eprintln!(
@@ -1000,7 +1006,7 @@ pub fn context_for(cwd: &Path, model_known: bool) -> Option<String> {
             ),
         };
         if !compact {
-            text.push_str(" Use `xt plug --queue` for landing order and `xt build --queue` for estimates. Use --short only for commands that can stop after 10s, --heavy for compiler scripts or --low-contention for sensitive tests. Check --take destinations first. Use --replace only for disposable output folders. Expand seed and drop previews with --verbose. If disk space is short, use `xt wire trim` in a finished wire or ask the owner for shared cleanup.");
+            text.push_str(" Use `xt plug --queue` for landing order and `xt build --queue` for estimates. Use --short TIME for enforced probes (10s default, max 60s), --estimate for a hint, --gpu for shared GPU tests, --quiet-before with --exclusive, --require-input to preflight assets, --heavy for compiler scripts or --low-contention for sensitive tests. Check --take destinations first. Use --replace only for disposable output folders. Use --no-seed or --seed-group on wire new, xt wire wait after --background, xt wire seed --group or --path to hydrate. Check xt build --queue --explain and xt metrics. Use xt plug --group only for agreed combined checks, --cancel for your waiting ticket, xt evidence add --name for an alias, xt artifact verify for related outputs. Expand seed and drop previews with --verbose. If disk space is short, use `xt wire trim` in a finished wire or ask the owner for shared cleanup.");
         }
         if !rec.checks.is_empty() {
             text.push_str(&format!(" This wire's plug also runs: {}.", rec.checks.join("; ")));
@@ -1446,9 +1452,19 @@ its own branch that shares disk space with the others. Work reaches trunk only t
 - Share the machine: heavy builds and test suites as `xt build -- <command>` (quick
   commands directly), with nothing piped after it: its last line says how it ended.
   Use `xt build --exclusive -- <command>` for timings. Short builds can run while it
-  waits for every slot. Use `xt build --short -- <command>` only with a 10s timeout,
+  waits for every slot. `xt build --short 30s -- <command>` enforces the time limit
+  (10s if omitted, maximum 60s). Use `--estimate` for hints, `--gpu` to serialize
+  GPU work or `--quiet-before 3s` with `--exclusive`. Use
   `--heavy` for compiler scripts or `--low-contention` for sensitive tests. Repeat
   `--take` for a set of outputs. Use `--replace` only for disposable folders.
+  Check required assets with `--require-input <path>`. Verify related outputs
+  together with `xt artifact verify <file> <file>`. `xt build --queue --explain`
+  and `xt metrics` explain waits. Use `xt wire new <name> --no-seed` to keep
+  saved builds without copying assets, or `--seed-group <group>`. After
+  `--background`, run `xt wire wait <name>` before editing. Hydrate missing
+  inputs with `xt wire seed --group <group>` or `--path <configured-path>`.
+  Use `xt plug --group <wire>` only for agreed combined landings. Withdraw
+  your waiting ticket with `xt plug --cancel`. Name evidence with `--name`.
   See `xt plug --queue` for progress, `xt status --verbose` for seeds and
   `xt wire drop <name> --dry-run --verbose` for all links. For shared tools use `xt lock <name> -- <command>`.
   If the disk budget is short, trim your finished wire with `xt wire trim`.
@@ -1624,10 +1640,26 @@ that shares disk space with the others. Finished work reaches trunk only through
   Use `xt status --verbose` and `xt wire drop <name> --dry-run --verbose` for full lists.
 - Cargo compiles automatically count as heavy. Use `xt build --heavy -- <command>`
   for scripts that compile. Use `--low-contention` to run beside light commands
-  only, or `--short` for probes that can be stopped after 10 seconds. Use
+  only, or `--short 30s` for probes that can be stopped at their limit
+  (up to 60 seconds, default 10). `--estimate 20s` only gives a hint. Use
+  `--gpu` to serialize GPU jobs and `--exclusive --quiet-before 3s` to observe
+  load before a timing. Inspect `xt build --queue --explain` or
+  `xt metrics --replay` for waits. Check inputs with `--require-input <path>`.
+  Use
   repeated `--take` to stage related artifacts together. A destination ending
   in / receives a file under its original name. `--replace` allows a whole
   existing generated folder to be replaced. Rebuild restored executables.
+  `xt artifact list`, `xt artifact inspect <file>` and `xt artifact verify <file>`
+  show receipts, hash and Git input checks. Pass multiple files to check one run.
+- `xt wire new <name> --no-seed` keeps build output. Choose `--seed-group <group>`
+  for specific assets. Wait for a background wire with `xt wire wait <name>`.
+  Hydrate with `xt wire seed --group <group>` or `--path <configured-path>`.
+  The owner defines groups with `xt init --seed-group <group>=<pattern>`.
+- Preview a combined landing with `xt plug --dry-run --group <wire>`. Get
+  agreement from each wire owner before landing it with `xt plug --group <wire>`.
+  `xt plug --cancel` withdraws your session's waiting ticket. Only the owner
+  should declare a tree-only check with `xt init --reuse-tree-check <command>`.
+  `xt evidence add <file> --name <alias>` keeps a file under a distinct name.
 - `xt build --queue` also says how long each build usually takes and when each waiter
   should start, from earlier runs of the same command: decide from it whether to wait
   or do something else first.

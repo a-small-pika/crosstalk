@@ -505,7 +505,16 @@ pub fn preview(repo: &Repo, root: &Path, name: &str, extra: &[String], with: &[S
         merged: None,
         ran: Vec::new(),
     };
-    if commits == 0 {
+    if commits == 0 && !with.is_empty() {
+        preview.commits = with
+            .iter()
+            .filter_map(|n| repo.record(n))
+            .filter_map(|r| {
+                git(&r.path, ["rev-list", "--count", &format!("{}..HEAD", from.onto)]).ok()?.parse::<u64>().ok()
+            })
+            .sum();
+    }
+    if commits == 0 && with.is_empty() {
         return Ok(preview);
     }
     preview.overlaps = ready_overlaps(repo, name, &from.onto, &changes_since(repo, &from.onto, &head), with);
@@ -557,7 +566,11 @@ pub fn preview(repo: &Repo, root: &Path, name: &str, extra: &[String], with: &[S
             .ok()
             .map(|out| out.split('\0').filter(|f| !f.is_empty()).map(String::from).collect()),
     };
-    let all = all_checks(repo, &own_checks(repo, name, extra));
+    let mut mine = own_checks(repo, name, extra);
+    for other in with {
+        mine.extend(own_checks(repo, other, &[]));
+    }
+    let all = all_checks(repo, &mine);
     let limited = all.iter().any(|c| !c.paths.is_empty());
     let cov = match &changed {
         Some(changed) => cover(all.clone(), changed),
@@ -621,7 +634,7 @@ pub fn try_checks(repo: &Repo, p: &mut Preview, who: &str) -> Result<()> {
         for (i, check) in run.iter().enumerate() {
             eprintln!("crosstalk: dry run, check {} of {}: {}", i + 1, run.len(), check.run);
             let log = logs.join(format!("dry-run-{id}-{i}.log"));
-            let (passed, note, seconds) = run_check_as(repo, who, check, at, &env, &log)?;
+            let (passed, note, seconds) = run_check_as(repo, who, check, at, &env, &log, None)?;
             if let Some(b) = &mut budget {
                 b.finished(&check.run, passed);
             }
@@ -790,6 +803,7 @@ pub fn describe_preview(p: &Preview) -> String {
 /// How a plug is asked to run, beyond the repository's settings.
 #[derive(Default, Clone)]
 pub struct PlugOptions {
+    pub group: Vec<String>,
     pub author: crate::ident::Author,
     pub keep_wire: bool,
     /// Checks for this plug only, beside the repository's and the wire's.
@@ -803,7 +817,36 @@ pub struct PlugOptions {
 }
 
 /// What one plug is doing, for the steps that share it.
+#[derive(PartialEq, Eq)]
+struct Member {
+    name: String,
+    head: String,
+    checks: Vec<String>,
+}
+
+fn members(repo: &Repo, primary: &str, group: &[String]) -> Result<Vec<Member>> {
+    let mut set = std::collections::HashSet::from([primary.to_lowercase()]);
+    let mut out = Vec::new();
+    for name in group {
+        let rec = repo.record(name).with_context(|| format!("unknown group wire {name}"))?;
+        if !set.insert(name.to_lowercase())
+            || rec.name != *name
+            || rec.removing.is_some()
+            || !rec.path.join(".git").is_file()
+        {
+            bail!("duplicate or unavailable group member {name}")
+        }
+        if !wire::status(&rec.path, &[])?.trim().is_empty() {
+            bail!("group wire {name} has uncommitted changes")
+        }
+        let head = git(&rec.path, ["rev-parse", "HEAD"])?;
+        out.push(Member { name: name.clone(), head, checks: rec.checks });
+    }
+    Ok(out)
+}
+
 struct Job<'a> {
+    group: &'a [Member],
     repo: &'a Repo,
     /// The wire's folder.
     root: &'a Path,
@@ -882,12 +925,22 @@ impl Job<'_> {
     /// check has passed, and only if nobody moved it since the merge was made.
     fn land(&self, commit: &str, checks: Vec<CheckRun>, cov: Coverage, build_output: String) -> Result<Outcome> {
         let (repo, from) = (self.repo, self.from);
+        let _quiet = if checks.is_empty() { Some(slots::background(repo)?) } else { None };
         let zero = "0".repeat(40);
         let expected = if from.trunk.is_empty() { &zero } else { &from.trunk };
         let landing = Instant::now();
         let mut phases = self.phases.get();
         if checks.is_empty() {
             phases.preparation_ms = millis(self.started).saturating_sub(phases.queue_ms);
+        }
+        if !self.group.is_empty() {
+            let names: Vec<_> = self.group.iter().map(|m| m.name.clone()).collect();
+            if members(repo, self.name, &names)? != self.group
+                || git(self.root, ["rev-parse", "HEAD"])? != self.head
+                || !wire::status(self.root, &[])?.trim().is_empty()
+            {
+                bail!("group changed during checks. Trunk was left unchanged")
+            }
         }
         self.queue.say("advancing trunk");
         git(&repo.main, ["update-ref", "-m", &self.message, TRUNK_REF, commit, expected])
@@ -899,6 +952,9 @@ impl Job<'_> {
         // fails a plug that passed.
         // What was given in the wire before it plugged goes with it too.
         let mut evidence = crate::evidence::land_waiting(repo, self.name, commit);
+        for m in self.group {
+            evidence.extend(crate::evidence::land_waiting(repo, &m.name, commit));
+        }
         if !self.evidence.is_empty() {
             evidence.extend(crate::evidence::add_quiet(repo, commit, &self.evidence).unwrap_or_else(|e| {
                 eprintln!("crosstalk: the evidence could not be kept: {e:#}");
@@ -983,15 +1039,8 @@ pub fn plug(repo: &Repo, root: &Path, name: &str, options: &PlugOptions) -> Resu
     }
     let head = git(root, ["rev-parse", "HEAD"]).ok();
     let mut outcome = plug_in_queue(repo, root, name, options)?;
-    if let Outcome::Landed {
-        commit,
-        wire_followed,
-        wire_note,
-        wire_after,
-        trunk_check_started,
-        ..
-    } = &mut outcome
-    {
+    if let Outcome::Landed { commit, wire_followed, wire_note, wire_after, trunk_check_started, .. } = &mut outcome {
+        let _maintenance = slots::background(repo)?;
         // Other wires that were waiting to be removed may be free now.
         crate::landed::sweep(repo);
         let after = crate::landed::after_landing(repo, root, name, commit, keep_wire);
@@ -1057,6 +1106,10 @@ fn millis(since: Instant) -> u64 {
 
 #[derive(Clone, Serialize, serde::Deserialize)]
 pub struct Entry {
+    #[serde(default)]
+    owner: String,
+    #[serde(default)]
+    pub expected_end: Option<u64>,
     pub wire: String,
     head: String,
     pub since: u64,
@@ -1095,6 +1148,10 @@ pub fn queue(repo: &Repo) -> Vec<Entry> {
     for (_, row) in &mut rows {
         row.eta_secs = if row.started.is_some() { None } else { eta };
         let ran = row.started.map_or(0, |s| now_unix().saturating_sub(s));
+        if let Some(end) = row.expected_end {
+            eta = end.checked_sub(now_unix()).filter(|s| *s > 0);
+            continue;
+        }
         eta = eta.zip(typical).and_then(|(e, t)| (t > ran).then(|| e.saturating_add(t - ran)));
     }
     rows.into_iter().map(|(_, e)| e).collect()
@@ -1136,6 +1193,7 @@ struct Turn {
     guard: slots::Named,
     ticket: slots::Ticket,
     entry: Entry,
+    expected: std::cell::Cell<Option<u64>>,
 }
 
 impl Turn {
@@ -1143,14 +1201,40 @@ impl Turn {
         self.guard.say(stage);
         eprintln!("crosstalk: plug {}: {stage}", self.entry.wire);
         let mut entry = self.entry.clone();
+        entry.expected_end = self.expected.get();
         entry.stage = stage.chars().take(160).collect();
         if let Ok(bytes) = serde_json::to_vec(&entry) {
             let _ = crate::repo::atomic_write(&self.ticket.note, bytes);
         }
     }
 
-    fn join(repo: &Repo, name: &str, head: &str) -> Result<Self> {
+    fn checks_start(&self, repo: &Repo, run: &[Check]) {
+        let past = checks::records(repo);
+        let mut total = 0;
+        for c in run {
+            let mut times: Vec<_> = past
+                .iter()
+                .rev()
+                .flat_map(|r| &r.checks)
+                .filter(|p| p.passed && p.reused_from.is_none() && p.command == c.run)
+                .take(7)
+                .map(|p| p.seconds)
+                .collect();
+            times.sort_unstable();
+            let Some(t) = times.get(times.len() / 2) else { return };
+            total += (*t).max(1);
+        }
+        let mut landing: Vec<_> =
+            past.iter().rev().filter_map(|r| r.phases.map(|p| p.landing_ms / 1000)).take(10).collect();
+        landing.sort_unstable();
+        total += landing.get(landing.len() / 2).copied().unwrap_or_default();
+        self.expected.set(Some(now_unix() + total));
+    }
+
+    fn join(repo: &Repo, name: &str, head: &str, session: &str) -> Result<Self> {
         let mut entry = Entry {
+            owner: session_key(session),
+            expected_end: None,
             wire: name.into(),
             head: head.into(),
             since: now_unix(),
@@ -1174,12 +1258,20 @@ impl Turn {
                 std::thread::sleep(Duration::from_millis(250));
                 continue;
             };
-            if i == 0 {
-                if let Some(guard) = slots::try_named_as(repo, "plug-queue", name, "merging")? {
-                    entry.started = Some(now_unix());
-                    let turn = Self { guard, ticket, entry };
-                    turn.say("merging");
-                    return Ok(turn);
+            {
+                let _turn = slots::acquire_quiet(repo, ".plug-join")?;
+                let cancel = ticket.note.with_extension("cancel");
+                if cancel.exists() {
+                    let _ = fs::remove_file(cancel);
+                    bail!("plug withdrawn by its agent session")
+                }
+                if i == 0 {
+                    if let Some(guard) = slots::try_named_as(repo, "plug-queue", name, "merging")? {
+                        entry.started = Some(now_unix());
+                        let turn = Self { guard, ticket, entry, expected: Default::default() };
+                        turn.say("merging");
+                        return Ok(turn);
+                    }
                 }
             }
             let state = (i, rows[0].0.clone(), rows[0].1.stage.clone());
@@ -1234,9 +1326,10 @@ fn plug_in_queue(repo: &Repo, root: &Path, name: &str, options: &PlugOptions) ->
     let tasks = crate::tasks::list(repo).unwrap_or_default();
     let head = git(root, ["rev-parse", "HEAD"])?;
 
+    let group = members(repo, name, &options.group)?;
     // One plug at a time, across every agent.
     let queued = Instant::now();
-    let queue = Turn::join(repo, name, &head)?;
+    let queue = Turn::join(repo, name, &head, &options.author.session)?;
     let queue_ms = millis(queued);
     if git(root, ["rev-parse", "HEAD"])? != head || !wire::status(root, &[])?.trim().is_empty() {
         bail!("wire changed while waiting to plug. Review the new work and plug again");
@@ -1244,7 +1337,25 @@ fn plug_in_queue(repo: &Repo, root: &Path, name: &str, options: &PlugOptions) ->
     // Holding the queue means no lane is in use: any that exist are debris.
     crate::gc::stale_lanes(repo);
     let from = start(repo)?;
+    let mut onto = from.onto.clone();
+    let mut mine = own_checks(repo, name, &options.checks);
+    if !group.is_empty() {
+        if members(repo, name, &options.group)? != group {
+            bail!("group changed while waiting to plug")
+        }
+        for member in &group {
+            queue.say(&format!("merging group member {}", member.name));
+            let tree = match wire::merge_in_store(&repo.main, &onto, &member.head) {
+                wire::Merged::Conflict(files) => return Ok(Outcome::Conflict { files }),
+                wire::Merged::CannotTell => bail!("grouped plugs require Git 2.38 or newer"),
+                wire::Merged::Clean(t) => t,
+            };
+            onto = commit_of(repo, &tree, &[&onto, &member.head])?;
+            mine.extend(member.checks.iter().map(|c| Check::always(c)));
+        }
+    }
     let job = Job {
+        group: &group,
         repo,
         root,
         queue: &queue,
@@ -1254,10 +1365,14 @@ fn plug_in_queue(repo: &Repo, root: &Path, name: &str, options: &PlugOptions) ->
         name,
         head: &head,
         from: &from,
-        message: format!("Plug wire {name}"),
+        message: if group.is_empty() {
+            format!("Plug wire {name}")
+        } else {
+            format!("Plug wire {name} with {}", options.group.join(", "))
+        },
         id: format!("{}-{}", now_unix(), std::process::id()),
         started,
-        own_checks: own_checks(repo, name, &options.checks),
+        own_checks: mine,
         retries: options.retries,
         evidence: options.evidence.clone(),
         evidence_notes: options.evidence_notes.clone(),
@@ -1266,20 +1381,24 @@ fn plug_in_queue(repo: &Repo, root: &Path, name: &str, options: &PlugOptions) ->
     // Two questions for Git, asked at the same time: is there anything to
     // plug, and does it merge.
     let (nothing_new, merged) = std::thread::scope(|s| {
-        let ancestor = s.spawn(|| head == from.onto || git_ok(&repo.main, ["merge-base", "--is-ancestor", &head, &from.onto]));
-        let merged = wire::merge_in_store(&repo.main, &from.onto, &head);
+        let ancestor =
+            s.spawn(|| head == from.onto || git_ok(&repo.main, ["merge-base", "--is-ancestor", &head, &from.onto]));
+        let merged = wire::merge_in_store(&repo.main, &onto, &head);
         (ancestor.join().unwrap_or(false), merged)
     });
-    if nothing_new {
+    if nothing_new && group.iter().all(|m| git_ok(&repo.main, ["merge-base", "--is-ancestor", &m.head, &from.onto])) {
         return Ok(Outcome::UpToDate);
     }
     if let wire::Merged::Conflict(files) = merged {
         return Ok(Outcome::Conflict { files });
     }
+    if !group.is_empty() && matches!(merged, wire::Merged::CannotTell) {
+        bail!("Git could not prepare the grouped merge")
+    }
     // The merge is in the object store already; it only has to become a commit.
     let commit = match &merged {
         wire::Merged::Clean(tree) => Some(
-            git(&repo.main, ["commit-tree", tree, "-p", &from.onto, "-p", &head, "-m", &job.message])
+            git(&repo.main, ["commit-tree", tree, "-p", &onto, "-p", &head, "-m", &job.message])
                 .context("recording the merge")?,
         ),
         _ => None,
@@ -1323,12 +1442,15 @@ fn plug_in_queue(repo: &Repo, root: &Path, name: &str, options: &PlugOptions) ->
     // the lane's own, which is how their times are told from the base's.
     let before = SystemTime::now();
     let lane = cargo::lane_path(repo);
+    let preparing = slots::background(repo)?;
     let made = crate::warm::bring_lane(repo, &lane, commit.as_deref().unwrap_or(&from.onto), name)
         .context("preparing the gate lane")?;
     if let Some(made) = &made {
         let _ = crate::repo::atomic_write(lane_base_file(repo), made.base_commit.as_bytes());
     }
+    drop(preparing);
     let outcome = in_lane(&job, &lane, commit.as_deref(), made.as_ref(), before);
+    let _quiet = slots::background(repo)?;
     match &outcome {
         // What the checks left is put on record, so that the next plug
         // rewrites it; after an error what the lane holds is unknown.
@@ -1447,10 +1569,52 @@ fn in_lane(job: &Job, lane: &Path, commit: Option<&str>, made: Option<&wire::Mat
     let prep = Instant::now();
     let mut budget = crate::budget::Budget::start(repo, _slot.index, lane, &commands, !lane.join("target").is_dir())?;
     phases.preparation_ms += millis(prep);
+    job.queue.checks_start(repo, &run);
     let checking = Instant::now();
+    let eligible = job.retries == 0 && !repo.cfg.reuse_tree_checks.is_empty();
+    let prior = if eligible { checks::records(repo) } else { Vec::new() };
+    let tree = if eligible { git(lane, ["rev-parse", "HEAD^{tree}"]).ok() } else { None };
     for (i, check) in run.iter().enumerate() {
         // For whoever waits behind this plug.
         job.queue.say(&format!("check {} of {}: {}", i + 1, run.len(), check.run));
+        // Only owner-declared, tree-pure checks qualify. Invalidate on
+        // policy/version changes, retries and wire-specific overrides.
+        let tree_key = tree
+            .as_ref()
+            .filter(|_| {
+                repo.cfg.reuse_tree_checks.contains(&check.run)
+                    && repo.cfg.checks.contains(check)
+                    && !job.own_checks.iter().any(|c| c.run == check.run)
+            })
+            .map(|tree| {
+                use sha2::{Digest, Sha256};
+                format!(
+                    "{:x}",
+                    Sha256::digest(serde_json::to_vec(&(env!("CARGO_PKG_VERSION"), tree, check, &repo.cfg)).unwrap())
+                )
+            });
+        if let Some(key) = &tree_key {
+            let last = prior.iter().rev().find_map(|r| {
+                r.checks.iter().find(|c| c.tree_key.as_ref() == Some(key) && c.reused_from.is_none()).map(|c| (r, c))
+            });
+            if let Some((r, c)) = last
+                .filter(|(r, c)| r.state == "landed" && c.passed && c.runs == 1 && c.failures == 0 && c.log.is_file())
+            {
+                job.queue.say(&format!("reusing gate result from {} for {}", r.commit, check.run));
+                ran.push(CheckRun {
+                    tree_key,
+                    reused_from: Some(r.commit.clone()),
+                    command: check.run.clone(),
+                    seconds: 0,
+                    passed: true,
+                    log: c.log.clone(),
+                    runs: 0,
+                    failures: 0,
+                    own: false,
+                });
+                continue;
+            }
+        }
         let mut log = logs.join(format!("plug-{}-{i}.log", job.id));
         let (mut passed, mut note, mut seconds) = run_check(job, check, lane, &env, &log)?;
         if let Some(b) = &mut budget { b.finished(&check.run, passed); }
@@ -1495,7 +1659,17 @@ fn in_lane(job: &Job, lane: &Path, commit: Option<&str>, made: Option<&wire::Mat
         }
         phases.checks_ms = millis(checking);
         job.phases.set(phases);
-        ran.push(CheckRun { command: check.run.clone(), seconds, passed, log: log.clone(), runs, failures, own });
+        ran.push(CheckRun {
+            tree_key,
+            reused_from: None,
+            command: check.run.clone(),
+            seconds,
+            passed,
+            log: log.clone(),
+            runs,
+            failures,
+            own,
+        });
         if !passed {
             job.record(if volume_full { "volume_full" } else { "failed" }, &merged, &ran, &cov, &build_output);
             let history = checks::history_line(repo, &check.run, job.name, &merged);
@@ -1557,8 +1731,14 @@ fn in_lane(job: &Job, lane: &Path, commit: Option<&str>, made: Option<&wire::Mat
 
 /// Run one check in the lane (caller holds a build slot), with its output in `log`.
 /// Returns whether it passed, a note when it was stopped, and its seconds.
-fn run_check(job: &Job, check: &Check, lane: &Path, env: &[(&'static str, PathBuf)], log: &Path) -> Result<(bool, String, u64)> {
-    run_check_as(job.repo, job.name, check, lane, env, log)
+fn run_check(
+    job: &Job,
+    check: &Check,
+    lane: &Path,
+    env: &[(&'static str, PathBuf)],
+    log: &Path,
+) -> Result<(bool, String, u64)> {
+    run_check_as(job.repo, job.name, check, lane, env, log, Some(job.queue))
 }
 
 /// Run one check in `lane` for wire `who`, with its output in `log`.
@@ -1569,6 +1749,7 @@ fn run_check_as(
     lane: &Path,
     env: &[(&'static str, PathBuf)],
     log: &Path,
+    queue: Option<&Turn>,
 ) -> Result<(bool, String, u64)> {
     let file = fs::File::create(log)?;
     let slot_job = slots::Job::new(who, &format!("plug check: {}", check.run));
@@ -1590,7 +1771,32 @@ fn run_check_as(
     });
     let began = Instant::now();
     let mut note = String::new();
+    let mut heartbeat = Instant::now();
+    let mut last_bytes = 0;
+    let mut activity = Instant::now();
     let passed = loop {
+        if heartbeat.elapsed().as_secs() >= 30 {
+            heartbeat = Instant::now();
+            let bytes = fs::metadata(log).map_or(0, |m| m.len());
+            if last_bytes != bytes {
+                last_bytes = bytes;
+                activity = Instant::now();
+            }
+            let idle = activity.elapsed().as_secs();
+            let status = if idle >= 90 { "possible stall, inspect log" } else { "running" };
+            let msg = format!(
+                "check {status}, pid {}, {}s of {}s, no new output for {idle}s. {}",
+                child.id(),
+                began.elapsed().as_secs(),
+                limit.as_secs(),
+                log.display()
+            );
+            if let Some(q) = queue {
+                q.say(&msg)
+            } else {
+                eprintln!("crosstalk: {msg}")
+            }
+        }
         if let Some(status) = child.try_wait()? {
             break status.success();
         }
@@ -1707,6 +1913,32 @@ pub fn describe(outcome: &Outcome) -> String {
             log.display()
         ),
     }
+}
+
+fn session_key(session: &str) -> String {
+    if session.is_empty() || session == crate::ident::NOT_GIVEN {
+        String::new()
+    } else {
+        slots::key_of(session)
+    }
+}
+
+pub fn withdraw(repo: &Repo, name: &str, session: &str) -> Result<()> {
+    let owner = session_key(session);
+    if owner.is_empty() {
+        bail!("identify the session that started the plug with --session")
+    }
+    let _guard = slots::acquire_quiet(repo, ".plug-join")?;
+    let mut matches =
+        line(repo).into_iter().filter(|(_, row)| row.wire == name && row.owner == owner && row.started.is_none());
+    let Some((key, _)) = matches.next() else {
+        bail!("no waiting plug for this wire and session. Active checks cannot be withdrawn")
+    };
+    if matches.next().is_some() {
+        bail!("multiple waiting plugs for the same session")
+    }
+    crate::repo::atomic_write(repo.state.join("plug-line").join(format!("{key}.cancel")), "withdraw")?;
+    Ok(())
 }
 
 #[cfg(test)]

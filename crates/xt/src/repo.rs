@@ -34,6 +34,8 @@ pub struct Config {
     /// Commands a plug must pass before it lands, run in the merged tree.
     #[serde(default)]
     pub checks: Vec<crate::checks::Check>,
+    #[serde(default)]
+    pub reuse_tree_checks: Vec<String>,
     /// Paths that programs write to inside linked folders, such as the output
     /// a test leaves beside its input. They are made real in every new wire
     /// and in the gate lane. `*` stands for every folder at that place, and a
@@ -56,6 +58,8 @@ pub struct Config {
     /// keep list in reverse. Patterns as for `keep`.
     #[serde(default)]
     pub seed: Vec<String>,
+    #[serde(default)]
+    pub seed_groups: std::collections::BTreeMap<String, Vec<String>>,
     /// How many heavy builds may run at once. 0 picks a default from the CPU count.
     #[serde(default)]
     pub build_slots: usize,
@@ -510,6 +514,7 @@ impl Repo {
             hard: false,
             real: Vec::new(),
             checks: Vec::new(),
+            reuse_tree_checks: Vec::new(),
             owned: Vec::new(),
             keep: Vec::new(),
             build_slots: 0,
@@ -524,6 +529,7 @@ impl Repo {
             kept_days: None,
             keep_limit_gb: None,
             seed: Vec::new(),
+            seed_groups: Default::default(),
             min_free_gb: None,
             cargo_incremental: None,
             sccache: false,

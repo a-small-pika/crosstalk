@@ -19,10 +19,12 @@ mod landed;
 mod links;
 mod mainfollow;
 mod mcp;
+mod metrics;
 mod notes;
 mod owner;
 mod plug;
 mod procs;
+mod provenance;
 mod repo;
 mod rustcache;
 mod seed;
@@ -159,6 +161,10 @@ enum Cmd {
         /// fails does so before a long build) or `given`.
         #[arg(long, value_name = "fastest|given")]
         check_order: Option<String>,
+        /// Declare a configured check deterministic on the Git tree alone.
+        /// Repeat for multiple commands, or use none to clear.
+        #[arg(long, value_name = "COMMAND")]
+        reuse_tree_check: Vec<String>,
         /// A path programs write to inside a linked folder, made real in every
         /// new wire (repeatable; `none` clears the list; the gate lane and
         /// build slots hold real copies of everything). `*` stands for every
@@ -228,6 +234,9 @@ enum Cmd {
         /// on the wires' volume and each wire gets clones of it.
         #[arg(long)]
         seed: Vec<String>,
+        /// Name a set of existing seed patterns. Repeat for multiple entries.
+        #[arg(long, value_name = "GROUP=PATTERN")]
+        seed_group: Vec<String>,
         /// Add a path to the seed list, keeping the rest (repeatable).
         #[arg(long, value_name = "PATH")]
         add_seed: Vec<String>,
@@ -288,6 +297,17 @@ enum Cmd {
     },
     /// Report the storage tier and anything that limits it.
     Doctor,
+    /// List, inspect or verify published build artifacts.
+    Artifact {
+        #[command(subcommand)]
+        cmd: provenance::Command,
+    },
+    /// Summarize queue, benchmark, wire and landing observations.
+    Metrics {
+        /// Simulate FIFO with recorded durations, without running commands.
+        #[arg(long)]
+        replay: bool,
+    },
     /// Where you are, and the state of every wire.
     Status {
         /// Also list worktrees that Crosstalk does not manage.
@@ -312,6 +332,12 @@ enum Cmd {
         /// Show running and waiting plugs in order, without landing anything.
         #[arg(long, conflicts_with_all = ["keep_wire","checks","retries","evidence","evidence_note","dry_run","with","run_checks"])]
         queue: bool,
+        /// Withdraw the waiting ticket for this wire and agent session.
+        #[arg(long,conflicts_with_all=["queue","group","dry_run","keep_wire","checks","retries","evidence","evidence_note"])]
+        cancel: bool,
+        /// Also merge this clean wire and run its checks on the combined tree (repeatable).
+        #[arg(long,conflicts_with_all=["with","queue"])]
+        group: Vec<String>,
         /// Keep the wire after it lands.
         #[arg(long)]
         keep_wire: bool,
@@ -422,9 +448,24 @@ enum Cmd {
         /// runs: for timings. It waits its turn, then for running builds to end.
         #[arg(long)]
         exclusive: bool,
-        /// A short command. Enforces a maximum runtime of ten seconds.
-        #[arg(long, conflicts_with_all = ["heavy","exclusive","warm_up","queue","trim","trim_all"])]
-        short: bool,
+        /// Enforced short runtime (default 10s, maximum 60s).
+        #[arg(long,num_args=0..=1,default_missing_value="10s", conflicts_with_all = ["heavy","exclusive","warm_up","queue","trim","trim_all"])]
+        short: Option<String>,
+        /// Expected runtime. Does not grant admission or extend a timeout.
+        #[arg(long, conflicts_with = "queue")]
+        estimate: Option<String>,
+        /// Explain admission, backfill and recent runtime ranges.
+        #[arg(long, requires = "queue")]
+        explain: bool,
+        /// Serialize GPU jobs independently of CPU builds.
+        #[arg(long,conflicts_with_all=["queue","warm_up","trim","trim_all"])]
+        gpu: bool,
+        /// Observe a quiet period after acquiring all slots.
+        #[arg(long, requires = "exclusive")]
+        quiet_before: Option<String>,
+        /// Refuse to run without this relative input (repeatable).
+        #[arg(long,conflicts_with_all=["queue","warm_up","trim","trim_all"])]
+        require_input: Vec<PathBuf>,
         /// Apply the compile concurrency limit to a script or other heavy job.
         #[arg(long, conflicts_with_all = ["exclusive","warm_up","queue","trim","trim_all"])]
         heavy: bool,
@@ -633,6 +674,8 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum WireCmd {
+    /// Wait until creation, carry and own are complete.
+    Wait { name: String },
     /// Create a wire by cloning the base.
     New {
         name: String,
@@ -658,6 +701,15 @@ enum WireCmd {
         /// loses nothing, since build slots have the seed list's files of their own
         #[arg(long)]
         light: bool,
+        /// Start creation asynchronously. Use wire wait before editing.
+        #[arg(long)]
+        background: bool,
+        /// Skip seeds but retain saved build output.
+        #[arg(long, conflicts_with = "seed_group")]
+        no_seed: bool,
+        /// Only clone inputs in this configured group (repeatable).
+        #[arg(long, conflicts_with = "light")]
+        seed_group: Vec<String>,
         /// With `--from <wire>`: block-clone this ignored file or folder (such
         /// as a built binary or generated bundle) from the source wire into
         /// the new wire (repeatable).
@@ -747,6 +799,12 @@ enum WireCmd {
     /// Default: this wire; `--all` seeds every existing wire, idle build slot,
     /// and the gate lane.
     Seed {
+        /// Only hydrate this seed group (repeatable).
+        #[arg(long, conflicts_with = "all")]
+        group: Vec<String>,
+        /// Only hydrate this configured seed path (repeatable).
+        #[arg(long, conflicts_with = "all")]
+        path: Vec<String>,
         /// The wire, by name.
         #[arg(long, conflicts_with = "all")]
         wire: Option<String>,
@@ -975,6 +1033,9 @@ enum EvidenceCmd {
     Add {
         #[arg(required_unless_present = "note")]
         files: Vec<PathBuf>,
+        /// Store a single file under this filename.
+        #[arg(long)]
+        name: Option<String>,
         /// A few words of what was verified and how, kept as a note.
         #[arg(long, value_name = "TEXT")]
         note: Option<String>,
@@ -1181,6 +1242,7 @@ fn run() -> Result<i32> {
             add_check_when,
             remove_check,
             check_order,
+            reuse_tree_check,
             own,
             add_own,
             remove_own,
@@ -1197,6 +1259,7 @@ fn run() -> Result<i32> {
             kept_days,
             keep_limit_gb,
             seed,
+            seed_group,
             add_seed,
             remove_seed,
             min_free_gb,
@@ -1257,6 +1320,25 @@ fn run() -> Result<i32> {
                 repo.cfg.guard_main = on_off(v, "guard-main")?;
                 changed = true;
             }
+            if !reuse_tree_check.is_empty() {
+                let declared = if reuse_tree_check.iter().any(|s| s == "none") { Vec::new() } else { reuse_tree_check };
+                for c in &declared {
+                    if !repo.cfg.checks.iter().any(|k| &k.run == c)
+                        && !check.contains(c)
+                        && !add_check.contains(c)
+                        && !check_when
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .chain(add_check_when.as_chunks::<2>().0.iter())
+                            .any(|p| &p[1] == c)
+                    {
+                        bail!("--reuse-tree-check must name a configured check")
+                    }
+                }
+                repo.cfg.reuse_tree_checks = declared;
+                changed = true;
+            }
             if let Some(v) = &check_order {
                 repo.cfg.checks_in_given_order = match v.as_str() {
                     "fastest" => false,
@@ -1308,6 +1390,26 @@ fn run() -> Result<i32> {
                 repo.cfg.seed = list;
                 changed = true;
             }
+            for entry in seed_group {
+                let (group, path) = entry.split_once('=').context("use --seed-group NAME=PATTERN")?;
+                if !repo::valid_name(group) {
+                    bail!("invalid seed group name")
+                }
+                if path == "none" {
+                    repo.cfg.seed_groups.remove(group);
+                } else {
+                    let paths = seed::selection(&repo, &[], &[path.into()])?;
+                    let list = repo.cfg.seed_groups.entry(group.to_string()).or_default();
+                    list.extend(paths);
+                    list.sort();
+                    list.dedup();
+                }
+                changed = true;
+            }
+            repo.cfg.seed_groups.retain(|_, list| {
+                list.retain(|p| repo.cfg.seed.contains(p));
+                !list.is_empty()
+            });
             if let Some(gb) = min_free_gb {
                 repo.cfg.min_free_gb = Some(gb);
                 changed = true;
@@ -1886,31 +1988,54 @@ fn run() -> Result<i32> {
                 println!("CLI commands, hooks, and existing wires use {to_ver} immediately; no work was modified.");
             }
         }
+        Cmd::Metrics { replay } => {
+            println!("{}", serde_json::to_string_pretty(&metrics::report(&Repo::open(&cwd)?, replay))?)
+        }
+        Cmd::Artifact { cmd } => {
+            let repo = Repo::open(&cwd)?;
+            let root = here(&repo, &cwd).map(|w| w.0).unwrap_or_else(|_| repo.main.clone());
+            provenance::show(&repo, &root, &cwd, cmd, cli.json)?
+        }
         Cmd::Doctor => doctor::run(&Repo::discover(&cwd)?)?,
         Cmd::Status { all, quick, verbose } => status(&Repo::open(&cwd)?, &cwd, cli.json, all, quick, verbose)?,
         Cmd::Wire { cmd } => {
             let repo = Repo::open(&cwd)?;
             match cmd {
-                WireCmd::New { name, description, from, verify, full, no_build_output, light, carry, own } => {
-                    let inputs = wire::Inputs::validate(&repo, from.as_deref(), &carry, &own)?;
-                    // Landed wires that were waiting for their session to end.
-                    for gone in landed::sweep(&repo) {
-                        eprintln!("crosstalk: removed landed wire {gone}, which nothing uses any more");
-                    }
-                    let purpose =
-                        wire::Purpose {
+                WireCmd::Wait { name } => println!("Wire {name} ready at {}", wire::wait(&repo, &name)?.display()),
+                WireCmd::New {
+                    name,
+                    background,
+                    description,
+                    from,
+                    verify,
+                    full,
+                    no_build_output,
+                    light,
+                    carry,
+                    own,
+                    no_seed,
+                    seed_group,
+                } => {
+                    return wire::launch(&repo, &name, background, || {
+                        let inputs = wire::Inputs::validate(&repo, from.as_deref(), &carry, &own)?;
+                        // Landed wires that were waiting for their session to end.
+                        for gone in landed::sweep(&repo) {
+                            eprintln!("crosstalk: removed landed wire {gone}, which nothing uses any more");
+                        }
+                        let purpose = wire::Purpose {
                             description: description.clone(),
                             author: Some(author_here(&repo)),
                             no_build_output: no_build_output || light,
-                            no_seed: light,
+                            no_seed: light || no_seed,
+                            selection: seed::selection(&repo, &seed_group, &[])?,
                         };
-                    trace::progress_on();
-                    let made = wire::create(&repo, &name, from.as_deref(), verify, full, purpose)?;
-                    let (carried, owned) = inputs.apply(&made.record)?;
-                    let owned_names: Vec<String> = owned.iter().map(|(p, _)| p.clone()).collect();
-                    if description.is_none() {
-                        eprintln!(
-                            "crosstalk: wire {name} has no description. Say what it is for in 8 to 32 words: \
+                        trace::progress_on();
+                        let made = wire::create(&repo, &name, from.as_deref(), verify, full, purpose)?;
+                        let (carried, owned) = inputs.apply(&made.record)?;
+                        let owned_names: Vec<String> = owned.iter().map(|(p, _)| p.clone()).collect();
+                        if description.is_none() {
+                            eprintln!(
+                                "crosstalk: wire {name} has no description. Say what it is for in 8 to 32 words: \
                              `xt wire describe \"<what this wire is for and what done looks like>\" --wire {name}`"
                         );
                     }
@@ -2014,10 +2139,15 @@ fn run() -> Result<i32> {
                             checks::ago(repo::now_unix().saturating_sub(c.saved_unix)),
                             c.reset
                         );
-                        for exe in cargo::restored_executables(&made.record.path) {
-                            println!("  {exe}{from}. Rebuild before running or benchmarking this wire.");
+                            for exe in cargo::restored_executables(&made.record.path) {
+                                println!(
+                                    "  restored executable {}{from}. Rebuild before running or benchmarking this wire.",
+                                    exe.display()
+                                );
+                            }
                         }
-                    }
+                        Ok(0)
+                    });
                 }
                 WireCmd::List => {
                     let all = wire::list(&repo)?;
@@ -2053,7 +2183,7 @@ fn run() -> Result<i32> {
                         print!("{}", wire::describe_ready(&rec));
                     }
                 }
-                WireCmd::Seed { wire: named, all } => {
+                WireCmd::Seed { wire: named, all, group, path } => {
                     if all {
                         let done = wire::seed_all(&repo)?;
                         for failed in &done.failed {
@@ -2093,7 +2223,7 @@ fn run() -> Result<i32> {
                         Some(n) => n,
                         None => here(&repo, &cwd).context("name the wire with --wire, pass --all, or run this inside a wire")?.1,
                     };
-                    let (rec, seeded) = wire::seed(&repo, &name)?;
+                    let (rec, seeded) = wire::seed(&repo, &name, &seed::selection(&repo, &group, &path)?)?;
                     for failed in &seeded.failed {
                         eprintln!("crosstalk: not seeded: {failed}");
                     }
@@ -2370,7 +2500,19 @@ fn run() -> Result<i32> {
                 Err(why) => println!("Nothing run: {why}."),
             }
         }
-        Cmd::Plug { queue, keep_wire, checks, retries, evidence, evidence_note, dry_run, with, run_checks } => {
+        Cmd::Plug {
+            queue,
+            cancel,
+            group,
+            keep_wire,
+            checks,
+            retries,
+            evidence,
+            evidence_note,
+            dry_run,
+            with,
+            run_checks,
+        } => {
             let repo = Repo::open(&cwd)?;
             if queue {
                 if cli.json {
@@ -2381,8 +2523,14 @@ fn run() -> Result<i32> {
                 return Ok(0);
             }
             let (root, name) = here(&repo, &cwd)?;
+            if cancel {
+                plug::withdraw(&repo, &name, &ident::Author::here(Some(&repo), &name).session)?;
+                println!("Withdrew waiting plug for {name}.");
+                return Ok(0);
+            }
             if dry_run {
-                let mut preview = plug::preview(&repo, &root, &name, &checks, &with)?;
+                let mut preview =
+                    plug::preview(&repo, &root, &name, &checks, if group.is_empty() { &with } else { &group })?;
                 if run_checks {
                     // Checks must not keep running if this process is killed.
                     let tie = procs::Tie::new();
@@ -2398,8 +2546,13 @@ fn run() -> Result<i32> {
             }
             let evidence = evidence.into_iter().map(|p| if p.is_absolute() { p } else { cwd.join(p) }).collect();
             let options = plug::PlugOptions {
+                group,
                 author: ident::Author::here(Some(&repo), &name),
-                keep_wire, checks, retries, evidence, evidence_notes: evidence_note,
+                keep_wire,
+                checks,
+                retries,
+                evidence,
+                evidence_notes: evidence_note,
             };
             // Checks must not keep running if this process is killed.
             let tie = procs::Tie::new();
@@ -2419,7 +2572,7 @@ fn run() -> Result<i32> {
         Cmd::Evidence { cmd } => {
             let repo = Repo::open(&cwd)?;
             match cmd {
-                EvidenceCmd::Add { files, note, landing } => {
+                EvidenceCmd::Add { files, note, landing, name: alias } => {
                     let files: Vec<PathBuf> =
                         files.into_iter().map(|p| if p.is_absolute() { p } else { cwd.join(p) }).collect();
                     // In a wire, its own coming landing: the last landing is
@@ -2429,7 +2582,7 @@ fn run() -> Result<i32> {
                     match (landing.as_deref(), wire_here) {
                         (None, Some(name)) => {
                             evidence::validate(&files)?;
-                            kept.extend(evidence::add_waiting(&repo, &name, &files)?);
+                            kept.extend(evidence::add_waiting(&repo, &name, &files, alias.as_deref())?);
                             if let Some(text) = &note {
                                 kept.push(evidence::add_note(&repo, evidence::Target::Waiting(&name), text)?);
                             }
@@ -2441,7 +2594,7 @@ fn run() -> Result<i32> {
                         (which, _) => {
                             let record = evidence::landing(&repo, which)?;
                             evidence::validate(&files)?;
-                            kept.extend(evidence::add(&repo, &record.commit, &files)?);
+                            kept.extend(evidence::add(&repo, &record.commit, &files, alias.as_deref())?);
                             if let Some(text) = &note {
                                 kept.push(evidence::add_note(&repo, evidence::Target::Landing(&record.commit), text)?);
                             }
@@ -2574,6 +2727,9 @@ fn run() -> Result<i32> {
         }
         Cmd::Own { paths, for_ref, deep } => {
             let repo = Repo::open(&cwd)?;
+            if let Some(m) = wire::being_made_at(&repo, &cwd) {
+                bail!("wire still being made. Run xt wire wait {}", m.name)
+            }
             let mut total = wire::Owned::default();
             if let Some(reference) = for_ref {
                 let (root, _) = wire::locate(&repo, &cwd).context("run `xt own --for` inside a wire")?;
@@ -2603,6 +2759,11 @@ fn run() -> Result<i32> {
             queue,
             exclusive,
             short,
+            estimate,
+            explain,
+            gpu,
+            quiet_before,
+            require_input,
             heavy,
             low_contention,
             max_hold,
@@ -2631,6 +2792,9 @@ fn run() -> Result<i32> {
                     "" => println!("Build slots: all {} free, nobody waiting.", repo.build_slots()),
                     line => print!("{line}"),
                 }
+                if explain {
+                    print!("{}", slots::explain(&repo));
+                }
                 print!("{}", plug::describe_queue(&repo, false));
                 print!("{}", slots::describe_locks(&repo));
                 return Ok(0);
@@ -2655,14 +2819,20 @@ fn run() -> Result<i32> {
             }
             // How long the build may hold its slots: what it asked for, or a
             // lease, so that a build that hangs does not hold one for ever.
+            let cap = short.as_deref().map(slots::parse_duration).transpose()?;
+            let quiet = quiet_before.as_deref().map(slots::parse_duration).transpose()?;
+            let hint = estimate.as_deref().map(slots::parse_duration).transpose()?.map(|v| v.as_secs());
+            if quiet.is_some_and(|v| v.as_secs() > 60) {
+                bail!("quiet period cannot exceed 60s")
+            }
             let limit = match max_hold.as_deref().map(str::trim) {
                 Some("none" | "off") => None,
                 Some(text) => Some(slots::parse_duration(text)?),
-                None if short => Some(std::time::Duration::from_secs(10)),
+                None if cap.is_some() => cap,
                 None => slots::lease_for(&repo, &command.join(" ")),
             };
-            if short && limit.is_none_or(|d| d.is_zero() || d > std::time::Duration::from_secs(10)) {
-                anyhow::bail!("--short requires a positive --max-hold of at most 10s");
+            if cap.is_some_and(|d| d.as_secs() > 60 || limit.is_none_or(|l| l > d)) {
+                bail!("--short permits at most 60s and requires --max-hold no longer than the short limit");
             }
             // If this process is killed, the build must not outlive its slot.
             let tie = procs::Tie::new();
@@ -2678,6 +2848,15 @@ fn run() -> Result<i32> {
             let who = wire_here.as_ref().map(|(_, n)| n.clone()).unwrap_or_else(|| "main".into());
             // Cargo from a wire builds in the slot's warm folder, when the repository says so.
             let warm = !in_place && wire_here.is_some() && (warm_asked || warm::wanted(&repo, &command));
+            if let Some(m) = wire::being_made_at(&repo, &cwd) {
+                bail!("wire still being made. Run xt wire wait {}", m.name)
+            }
+            seed::required(
+                &repo,
+                wire_here.as_ref().map(|w| w.0.as_path()).unwrap_or(&repo.main),
+                &cwd,
+                &require_input,
+            )?;
             let plan = artifact::plan(&cwd, &take, replace, warm)?;
             let last = if warm { warm::last_slot(&repo, &who) } else { None };
             let asked = std::time::Instant::now();
@@ -2702,7 +2881,9 @@ fn run() -> Result<i32> {
             };
             let mut job = slots::Job::new(&who, &command.join(" "));
             job.exclusive = exclusive;
-            if short {
+            job.hint = hint;
+            let _gpu = if gpu { Some(slots::acquire_named(&repo, "gpu", &who, &job.what)?) } else { None };
+            if cap.is_some() {
                 job.class = slots::Class::Short;
             } else if low_contention {
                 job.class = slots::Class::LowContention;
@@ -2717,6 +2898,17 @@ fn run() -> Result<i32> {
             job.reused = !compatible.is_empty();
             let held = slots::acquire_build(&repo, &mut job, prefer, limit)?;
             let waited = asked.elapsed().as_secs();
+            if let Some(duration) = quiet {
+                for attempt in 1..=3 {
+                    let before = tie.sample();
+                    std::thread::sleep(duration);
+                    let load = procs::contamination(&before, &tie.sample());
+                    if load.as_ref().is_some_and(|c| c.share < 0.05) {
+                        break;
+                    }
+                    eprintln!("crosstalk: quiet sample {attempt}/3 above 5% external CPU or unavailable. Verify the final contamination report.");
+                }
+            }
             let began = std::time::Instant::now();
             eprintln!("crosstalk: acquired {} slot(s) after {} in the queue", held.len(), slots::span(waited));
             let index = held[0].index;
@@ -2743,8 +2935,24 @@ fn run() -> Result<i32> {
                     .unwrap_or(0);
                 format!("{}-{nanos}", std::process::id())
             });
-            let extra_env_owned: Vec<(&str, String)> =
+            let mut extra_env_owned: Vec<(&str, String)> =
                 run_token.iter().map(|t| (procs::BUILD_RUN_VAR, t.clone())).collect();
+            if compile
+                && !exclusive
+                && std::env::var_os("CARGO_BUILD_JOBS").is_none()
+                && !command.iter().any(|a| a.starts_with("-j") || a.starts_with("--jobs"))
+            {
+                let cores = std::thread::available_parallelism().map_or(1, usize::from);
+                let others = slots::running(&repo)
+                    .into_iter()
+                    .filter(|j| j.pid != job.pid && j.class == slots::Class::Heavy)
+                    .count();
+                if others > 0 {
+                    let jobs = (cores / (others + 1)).max(1);
+                    extra_env_owned.push(("CARGO_BUILD_JOBS", jobs.to_string()));
+                    eprintln!("crosstalk: using {jobs} Cargo workers beside {others} other compiles");
+                }
+            }
             let extra_env: Vec<(&str, &str)> = extra_env_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
             let monitor = exclusive.then(|| tie.monitor(run_token.clone()));
             let before_normal = (!exclusive).then(|| {
@@ -2769,6 +2977,14 @@ fn run() -> Result<i32> {
             }
             // The limit is on holding the slots, so it starts once they are held.
             // Where the command ran, which is where `--take` reads from.
+            let source_root = wire_here.as_ref().map(|w| w.0.as_path()).unwrap_or(&repo.main);
+            let automatic = plan.is_empty()
+                && !warm
+                && compile
+                && command.iter().take_while(|s| *s != "--").any(|s| s == "build" || s == "b");
+            let mut capture = ((!plan.is_empty() || automatic) && cwd.starts_with(source_root))
+                .then(|| provenance::Capture::begin(source_root, &command, warm));
+            let mut local_outputs = warm::Outputs::new();
             let mut ran_in = cwd.clone();
             let mut outputs = None;
             let mut came_back = String::new();
@@ -2785,12 +3001,25 @@ fn run() -> Result<i32> {
                          build may replace it: `--take <path>` copies a built file into this wire; `--here` builds in the wire.",
                         warm::folder(&repo, index).display()
                     );
-                    match warm::run(&repo, root, name, index, &command, limit, &extra_env, !take.is_empty()) {
+                    match warm::run(
+                        &repo,
+                        root,
+                        name,
+                        index,
+                        &command,
+                        limit,
+                        &extra_env,
+                        !take.is_empty(),
+                        &require_input,
+                    ) {
                         Ok((code, done)) => {
                             eprint!("{}", warm::describe(&done));
                             came_back = warm::summary(&done);
                             output_in = Some((index, done.folder.clone()));
                             ran_in = done.ran_in;
+                            if let Some(c) = &mut capture {
+                                c.warm(&done.snapshot);
+                            }
                             outputs = Some(done.outputs);
                             code
                         }
@@ -2819,21 +3048,42 @@ fn run() -> Result<i32> {
                             cwd.display()
                         );
                     }
-                    slots::run_with(
-                        &repo,
-                        &command,
-                        slots::RunOptions { limit, cwd: None, keep_target_dir, extra_env: &extra_env },
-                    )?
+                    let opts = slots::RunOptions { limit, cwd: None, keep_target_dir, extra_env: &extra_env };
+                    if (automatic || !plan.is_empty()) && compile {
+                        local_outputs.build(&repo, &command, opts)?
+                    } else {
+                        slots::run_with(&repo, &command, opts)?
+                    }
                 }
             };
             // Taken while the slot is still held, so no other build has
             // written there since; never from a build that failed.
             let mut code = code;
+            if automatic && code == 0 {
+                if let Some(c) = &capture {
+                    if let Err(e) = c.programs(&repo, &who, &command, &local_outputs) {
+                        eprintln!("crosstalk: could not record Cargo receipts: {e:#}");
+                    }
+                }
+            }
             let mut take_failed = false;
             if !take.is_empty() {
+                let _publishing = slots::acquire_quiet(&repo, &format!("publish-{}", repo::dir_name(&who)))?;
                 match code {
                     0 => match artifact::publish(&ran_in, &plan, outputs.as_ref()) {
                         Ok(done) => {
+                            if let Some(c) = capture {
+                                if let Err(e) = c.record(
+                                    &repo,
+                                    &who,
+                                    &command,
+                                    &plan,
+                                    &ran_in,
+                                    Some(outputs.as_ref().unwrap_or(&local_outputs)),
+                                ) {
+                                    eprintln!("crosstalk: outputs installed but artifact receipts incomplete: {e:#}");
+                                }
+                            }
                             for item in done {
                                 eprintln!("crosstalk: took {item}");
                             }
@@ -2853,8 +3103,19 @@ fn run() -> Result<i32> {
             }
             drop(budget);
             if let Some(monitor) = monitor {
-                match monitor.finish(&tie.sample()) {
-                    Some(c) => eprintln!("crosstalk: {}", c.describe()),
+                let measured = monitor.finish(&tie.sample());
+                metrics::emit(
+                    &repo,
+                    "exclusive",
+                    serde_json::json!({"contaminated":measured.as_ref().map(|c|c.share>=0.05),"external_cpu":measured.as_ref().map(|c|c.share)}),
+                );
+                match measured {
+                    Some(c) => {
+                        if c.top.iter().any(|(name,_)|name.eq_ignore_ascii_case("xt.exe")||name=="xt"){
+                            eprintln!("crosstalk: another xt process contributed to external CPU use");
+                        }
+                        eprintln!("crosstalk: {}", c.describe());
+                    },
                     None => eprintln!("crosstalk: the load from other processes could not be measured"),
                 }
             } else if code != 0 && !slots::disk_full() {
@@ -2884,6 +3145,7 @@ fn run() -> Result<i32> {
                 }
             }
             {
+                (job.cpu_ms, job.peak_bytes, job.io_bytes) = tie.resources();
                 let outcome = slots::Outcome {
                     seconds: took,
                     code,
@@ -2908,7 +3170,11 @@ fn run() -> Result<i32> {
                 }
             }
             drop(held);
-            let (global_freed, room) = housekeep::after_build_global(&repo, index);
+            let (global_freed, room) = if let Ok(Some(_guard)) = slots::maintenance(&repo) {
+                housekeep::after_build_global(&repo, index)
+            } else {
+                Default::default()
+            };
             freed.add(global_freed);
             if let Some(room) = &room {
                 eprintln!("crosstalk: {}", room.describe());
@@ -3145,6 +3411,16 @@ fn show_setup(repo: &Repo) -> String {
                     false => format!("--check-when {} {}", quote(&c.paths.join(",")), quote(&c.run)),
                 });
             }
+        }
+    }
+    for check in &repo.cfg.reuse_tree_checks {
+        out.push_str(&format!("Reusable tree-only check: {check}\n"));
+        command.push(format!("--reuse-tree-check {}", quote(check)));
+    }
+    for (group, patterns) in &repo.cfg.seed_groups {
+        out.push_str(&format!("Seed group {group}: {}\n", patterns.join(", ")));
+        for pat in patterns {
+            command.push(format!("--seed-group {}", quote(&format!("{group}={pat}"))));
         }
     }
     let lists: [(&str, &str, &[String]); 4] = [

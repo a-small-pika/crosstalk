@@ -123,6 +123,10 @@ pub fn matches(pattern: &str, file: &str) -> bool {
 /// One check as a plug ran it.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct CheckRun {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reused_from: Option<String>,
     pub command: String,
     pub seconds: u64,
     #[serde(default = "yes")]
@@ -251,6 +255,9 @@ pub fn history(repo: &Repo) -> Vec<History> {
     let mut out: Vec<History> = Vec::new();
     for record in records(repo) {
         for c in &record.checks {
+            if c.reused_from.is_some() {
+                continue;
+            }
             let h = match out.iter_mut().position(|h| h.command == c.command) {
                 Some(i) => &mut out[i],
                 None => {
@@ -442,6 +449,7 @@ pub fn describe_last(record: &Record, evidence: &[PathBuf], now: u64) -> String 
     let ran = |runs: &[CheckRun]| {
         runs.iter()
             .map(|c| match (c.runs > 1, c.own) {
+                _ if c.reused_from.is_some() => format!("{} (reused tree check)", c.command),
                 (true, _) => format!("`{}` ({} s, failed {} of {} runs)", c.command, c.seconds, c.failures, c.runs),
                 (false, true) => format!("`{}` ({} s, the wire's own)", c.command, c.seconds),
                 (false, false) => format!("`{}` ({} s)", c.command, c.seconds),

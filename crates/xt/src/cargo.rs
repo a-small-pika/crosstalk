@@ -623,7 +623,7 @@ pub fn affinity(root: &Path, cwd: &Path, cmd: &[String]) -> Option<String> {
     Some(format!("{:x}", h.finalize())[..24].to_string())
 }
 
-pub fn restored_executables(root: &Path) -> Vec<String> {
+pub fn restored_executables(root: &Path) -> Vec<PathBuf> {
     let target = root.join("target");
     walkdir::WalkDir::new(&target)
         .min_depth(2)
@@ -632,7 +632,6 @@ pub fn restored_executables(root: &Path) -> Vec<String> {
         .filter_entry(|e| !matches!(e.file_name().to_str(), Some("deps" | "incremental" | "build" | ".fingerprint")))
         .flatten()
         .filter(|e| e.file_type().is_file() && e.path().extension().is_some_and(|s| s.eq_ignore_ascii_case("exe")))
-        .take(12)
-        .map(|e| format!("restored executable {}", e.path().strip_prefix(root).unwrap_or(e.path()).display()))
+        .map(|e| e.path().strip_prefix(root).unwrap_or(e.path()).to_path_buf())
         .collect()
 }

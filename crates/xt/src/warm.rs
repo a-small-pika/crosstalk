@@ -456,6 +456,7 @@ fn in_commit(root: &Path, commit: &str, paths: &[String]) -> Vec<bool> {
 
 /// What a warm build did beside running the command.
 pub struct Warm {
+    pub snapshot: String,
     pub folder: PathBuf,
     /// Where in that folder the command ran: the same place inside it as
     /// the command was started from in the wire.
@@ -525,10 +526,24 @@ impl std::error::Error for SlotFault {}
 pub struct Outputs {
     since: SystemTime,
     artifacts: std::collections::HashSet<String>,
+    fresh: std::collections::HashSet<String>,
+    pub programs: Vec<PathBuf>,
 }
 
 impl Outputs {
-    fn build(&mut self, repo: &Repo, command: &[String], opts: crate::slots::RunOptions<'_>) -> Result<i32> {
+    pub fn new() -> Self {
+        Self {
+            since: SystemTime::now(),
+            artifacts: Default::default(),
+            fresh: Default::default(),
+            programs: Vec::new(),
+        }
+    }
+    pub fn cargo_origin(&self, path: &Path) -> Option<&'static str> {
+        let k = crate::procs::fold(path);
+        self.artifacts.contains(&k).then(|| if self.fresh.contains(&k) { "cargo-fresh" } else { "cargo-built" })
+    }
+    pub fn build(&mut self, repo: &Repo, command: &[String], opts: crate::slots::RunOptions<'_>) -> Result<i32> {
         use std::io::{BufRead, BufReader, Write};
         let end = command.iter().position(|a| a == "--").unwrap_or(command.len());
         let args = &command[..end];
@@ -555,7 +570,21 @@ impl Outputs {
                             Some("compiler-artifact") => {
                                 for file in msg["filenames"].as_array().into_iter().flatten().chain([&msg["executable"]]) {
                                     if let Some(path) = file.as_str() {
-                                        self.artifacts.insert(crate::procs::fold(Path::new(path)));
+                                        let file = Path::new(path);
+                                        if (msg["executable"].as_str() == Some(path)
+                                            || file.extension().is_some_and(|e| e.eq_ignore_ascii_case("dll")))
+                                            && !file
+                                                .components()
+                                                .any(|c| c.as_os_str() == "build" || c.as_os_str() == "deps")
+                                            && !self.programs.iter().any(|p| p == file)
+                                        {
+                                            self.programs.push(file.to_owned());
+                                        }
+                                        let key = crate::procs::fold(file);
+                                        if msg["fresh"] == true {
+                                            self.fresh.insert(key.clone());
+                                        }
+                                        self.artifacts.insert(key);
                                     }
                                 }
                                 show = forward;
@@ -607,6 +636,7 @@ pub fn run(
     limit: Option<std::time::Duration>,
     extra_env: &[(&str, &str)],
     taking: bool,
+    required: &[PathBuf],
 ) -> Result<(i32, Warm)> {
     // One look at the wire serves the snapshot and, through the times of its
     // uncommitted files, the copy back: a file the wire changed while the
@@ -638,13 +668,10 @@ pub fn run(
     // Compiles here keep their incremental state (see `rustcache`).
     std::env::set_var("XT_KEEP_INCREMENTAL", "1");
     let run_at = if run_at.is_dir() { run_at } else { at.clone() };
+    crate::seed::required(repo, &at, &run_at, required)?;
     let opts = crate::slots::RunOptions { limit, cwd: Some(&run_at), keep_target_dir: false, extra_env };
-    let mut outputs = Outputs { since, artifacts: Default::default() };
-    let code = if taking {
-        outputs.build(repo, command, opts)?
-    } else {
-        crate::slots::run_with(repo, command, opts)?
-    };
+    let mut outputs = Outputs { since, artifacts: Default::default(), fresh: Default::default(), programs: Vec::new() };
+    let code = if taking { outputs.build(repo, command, opts)? } else { crate::slots::run_with(repo, command, opts)? };
     let (made, held) = after_command(&at, &commit, since);
     keep_record(repo, index, held);
     // New files, ignored or not, stay in the folder: test output and
@@ -667,6 +694,7 @@ pub fn run(
         Vec::new()
     };
     let mut warm = Warm {
+        snapshot: commit.clone(),
         folder: at.clone(),
         ran_in: run_at,
         outputs,

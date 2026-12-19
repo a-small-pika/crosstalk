@@ -111,7 +111,7 @@ Built:
   `slots::waiting` gives an ordinary waiter a turn between timings and
   `slots::backfill` admits a bounded number of short jobs while a timing waits.
   `slots::Forecast` tracks typical durations and lease limits separately.
-  `--short` caps runtime at 10 seconds. `slots::admission` handles heavy Cargo
+  `--short [TIME]` caps runtime at 10 seconds by default and 60 at most. `slots::admission` handles heavy Cargo
   builds, `--heavy` wrappers and `--low-contention` under CPU and memory pressure.
   `cargo::target_lock` serializes in-place compiles before slot acquisition.
   `xt lock` (named
@@ -226,11 +226,26 @@ Built:
   disk holding its file in `status` and `doctor`), and `xt unlock` (lifts the
   write protection of bases so a folder can be deleted by hand).
 
+- **Wire setup and queue diagnostics (0.27):** `seed::selection` restricts groups
+  and paths to configured patterns. `wire::launch`, `step` and `wait` track
+  background creation. `--require-input` checks the working folder and warm
+  build folder. `slots::maintenance` shares the timing barrier. `--quiet-before`
+  samples after acquisition. `--gpu` takes a named lock before dispatch.
+  `metrics.rs` tracks wire times, pressure, decisions and contamination.
+  `xt metrics --replay` uses `slots::replay`. MCP exposes metrics and artifact.
+- **Combined plugs:** `plug::members` validates additional wires before and
+  after waiting and before landing. Their checks run against one combined
+  candidate. Only owner-declared deterministic tree checks are eligible for
+  reuse. `plug::withdraw` is for a waiting ticket with a matching session.
+- **Provenance:** `provenance.rs` records successful `--take` outputs and
+  restored executables. Verification covers Git inputs, file hashes and the
+  shared run identifier. It cannot attest ignored inputs or external tools.
+
 Not built or not verified: packaging;
 Codex, Gemini CLI and opencode; Antigravity's hooks, and its MCP server in a real
 Antigravity session; re-attaching the volume after a real reboot; `xt volume grow`
 and `compact` on a real volume; sccache; `xt wire migrate` and trunk checks on a real
-repository; batching plugs; Linux and macOS.
+repository; automatic batching of independent plugs; Linux and macOS.
 
 ### Text that agents read
 

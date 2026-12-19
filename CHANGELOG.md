@@ -3,6 +3,54 @@
 Crosstalk is a preview. Versions before 1.0 may change commands and the layout of
 `.git\crosstalk` between minor versions; the notes below say when one does.
 
+## 0.27.0
+
+This Windows preview combines the planned changes from 0.24.1 through 0.27.
+
+### Reliability and wire setup
+
+- Name a single attachment with `xt evidence add <file> --name <alias>`.
+  Read-only Git scans avoid optional locks and retry transient index locks.
+- Define named sets of existing seeds with `xt init --seed-group NAME=PATTERN`.
+  Keep restored build output with `xt wire new <name> --no-seed`, select
+  `--seed-group NAME`, or hydrate later with `xt wire seed --group NAME` or
+  `--path PATTERN`. Full seeding remains the default for builds and gates.
+- `xt wire new --background` starts setup asynchronously. Follow progress
+  in status and run `xt wire wait <name>` before editing. Use
+  `xt build --require-input PATH` to catch missing inputs early.
+
+### Scheduling and isolation
+
+- `xt build --short 30s` enforces a probe timeout of up to 60 seconds.
+  Bare `--short` keeps its ten-second limit. `--estimate` gives a separate
+  runtime hint. `xt build --queue --explain` shows backfill decisions.
+- `--gpu` serializes participating jobs. `--exclusive --quiet-before 3s`
+  samples external CPU before launch. Every timing still holds the exclusive
+  barrier and every slot throughout. Wire preparation and post-landing work
+  defer to timings. Parallel Cargo compiles share the CPU budget.
+- Windows build history includes CPU, peak job memory and I/O. `xt metrics`
+  reports queue waits, runtime estimates, wire and gate phases, warm reuse
+  estimates and benchmark contamination. `--replay` simulates FIFO locally.
+
+### Checked landings
+
+- `xt plug --group <wire>` merges related committed work for one gate,
+  including each member's own checks. Additional wires remain available.
+  `xt plug --cancel` withdraws a waiting ticket for the same session and wire.
+- Gate progress includes recurring heartbeat, log activity and timeout,
+  plus duration estimates based on selected checks and a bounded priority turn.
+- Owners may explicitly declare deterministic tree-only checks with
+  `xt init --reuse-tree-check COMMAND`. Reuse is disabled by default.
+  Keep environment, benchmark, seeded and toolchain-dependent checks uncached.
+
+### Artifact receipts
+
+- `xt artifact list`, `inspect` and `verify` report SHA-256, Git inputs,
+  origin and related files for published `--take` outputs and in-place
+  Cargo executables. Verification rejects changed files, mixed runs and unverified restored executables.
+- MCP adds `metrics` and `artifact` and extends queue, wire, plug and evidence
+  tools. Refresh integrations and reconnect existing MCP servers.
+
 ## 0.24.0
 
 This release includes the planned 0.21.2 through 0.24 changes in one Windows preview.

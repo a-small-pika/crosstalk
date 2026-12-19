@@ -91,6 +91,8 @@ fn base_tools() -> Value {
                 "description": { "type": "string", "description": "What the wire is for and what done looks like, in 8 to 32 words" },
                 "from": { "type": "string", "description": "What to start from instead of trunk: another wire's name (to stack on its unlanded work), a branch or a commit" },
                 "full": { "type": "boolean", "description": "Make every folder a real, writable copy instead of linking any to the shared base. Slower" },
+                "no_seed":{"type":"boolean","description":"Skip seeds while keeping saved build output"},
+                "seed_groups":{"type":"array","items":{"type":"string"},"description":"Only these configured seed groups"},
                 "no_build_output": { "type": "boolean", "description": "Leave out the saved build output, for work that builds nothing, such as documentation: quicker, and takes no room" },
                 "light": { "type": "boolean", "description": "Quickest: leave out the saved build output and the seed list's files (the `wire_seed` tool or `xt wire seed` adds those later). Builds through xt lose nothing" },
                 "carry": { "type": "array", "items": { "type": "string" }, "description": "With `from` naming an existing wire: block-clone these ignored files or folders (such as a built binary or bundle) from that wire into the new one" },
@@ -102,6 +104,8 @@ fn base_tools() -> Value {
             "description": "For previews set dry_run to true. Read structuredContent.state and isError. Only landed advances trunk. Merge a wire onto trunk, run the project's checks on the merged result, and land it only if they pass. Commit first: uncommitted work is not plugged. Returns landed (with the commit, exactly which checks were run on the merged result, which were left out because the merge changes nothing they cover, and whether the main folder followed) or nothing to plug. After a landing the wire is removed, or, while a session or other process uses it, removed as soon as nothing does, unless it gets new work first (and unless the repository keeps landed wires, or keep_wire is true). Start the next piece of work in a new wire with wire_new. A landing proves only what those checks test; with none configured it proves only that the merge was clean. A conflict (with the files; call sync, resolve, commit, plug again) and a failed or timed-out check (with the last lines of the log) come back as error results; trunk is unchanged in both. A result saying the wires' volume filled up is not a failed check: the work is not at fault, so plug again once there is room. Trunk is a fixed branch, whatever the main folder has checked out.",
             "inputSchema": { "type": "object", "properties": signed(json!({
                 "wire": wire.clone(),
+                "cancel":{"type":"boolean","description":"Withdraw a waiting plug belonging to this session"},
+                "group":{"type":"array","items":{"type":"string"},"description":"Include these clean wires and their checks in a single checked landing. Other wires are retained."},
                 "keep_wire": { "type": "boolean", "description": "Keep the wire after it lands, to carry on in it" },
                 "dry_run": { "type": "boolean", "description": "Change nothing: say whether it merges, which checks would run, which changed files no check covers, and which other ready wires change the same files" },
                 "with": { "type": "array", "items": { "type": "string" }, "description": "Requires dry_run: true. Other wires to merge onto trunk first, in order, as if they had landed before this one, to see whether they merge together" },
@@ -234,6 +238,7 @@ fn base_tools() -> Value {
             "name": "evidence_add",
             "description": "Keep files, or a note, as evidence of what was verified outside the checks. For a wire (given, or the session's), they wait with it and go with its landing when it plugs, whoever plugs it; with `landing`, they go with a landing that has happened. Status and the notes page point to them.",
             "inputSchema": { "type": "object", "properties": signed(json!({
+                "name":{"type":"string","description":"Filename for a single attachment"},
                 "files": { "type": "array", "items": { "type": "string" }, "description": "Files, absolute or relative to the session folder, 200 MB each at most" },
                 "note": { "type": "string", "description": "A few words of what was verified and how, kept as a note" },
                 "wire": wire.clone(),
@@ -261,13 +266,25 @@ fn base_tools() -> Value {
             "name": "wire_seed",
             "description": "Bring the repository's seed list (files Git ignores that every wire gets, such as licensed assets or a generated bundle a build needs) into a wire that lacks some, as clones. Files the wire has are left as they are. When a build needs an ignored file the list does not name, ask the owner to add it rather than copying it in by hand.",
             "inputSchema": { "type": "object", "properties": {
+                "groups":{"type":"array","items":{"type":"string"}},
+                "paths":{"type":"array","items":{"type":"string"}},
                 "wire": wire.clone()
             } }
         },
         {
             "name": "build_queue",
             "description": "Show the ordered plug queue with active check progress and start estimates, what is running in the repository's build slots, who is waiting in fair dispatch order, estimated starts, backfill opportunities and separate lease limits, and any named locks currently held. Read-only and instant.",
-            "inputSchema": { "type": "object", "properties": {} }
+            "inputSchema": { "type": "object", "properties": {"explain":{"type":"boolean","description":"Explain why each waiting job can or cannot start"}} }
+        },
+        {
+            "name":"metrics",
+            "description":"Read local scheduling, benchmark, gate and wire creation statistics. Optional FIFO simulation.",
+            "inputSchema":{"type":"object","properties":{"replay":{"type":"boolean"}}}
+        },
+        {
+            "name":"artifact",
+            "description":"List receipts, inspect a file or verify paths against one invocation and the current Git inputs.",
+            "inputSchema":{"type":"object","properties":{"wire":wire.clone(),"path":{"type":"string"},"verify":{"type":"array","items":{"type":"string"}}}}
         }
     ])
 }
@@ -297,8 +314,8 @@ another. Heavy builds and anything only one agent may use at a time are not tool
 the command ended. A timing that needs the machine to itself is \
 `xt build --exclusive -- <command>`: every other build waits for it, so keep it short, and it says whether other \
 processes loaded the machine meanwhile. Short jobs may run while it waits. Use build_queue or `xt plug --queue` for expected starts. \
-Use --short for a 10s hard timeout, --heavy for compiler scripts or --low-contention for sensitive tests. \
-Repeat --take to stage outputs together. Use --replace only for disposable folders. Use --verbose on status and wire drop previews for full lists. \
+Use --short TIME for a hard timeout (10s default, 60s maximum), --estimate for a hint, --gpu for GPU jobs, --quiet-before with --exclusive, --require-input to check assets, --heavy for compiler scripts or --low-contention for sensitive tests. \
+Use wire_new no_seed or seed_groups and wire_seed groups or paths. Use xt wire wait after --background. Only use plug group for agreed combined landings, cancel for your waiting ticket, evidence_add name for aliases, build_queue explain and metrics for scheduling. Repeat --take to stage outputs together and use artifact to verify them. Use --replace only for disposable folders. Use --verbose on status and wire drop previews for full lists. \
 If concurrent work exceeds the disk budget, wait or run `xt wire trim` in a finished wire.";
 
 fn resolve(cwd: &Path, p: &str) -> PathBuf {
@@ -438,6 +455,32 @@ fn call(name: &str, args: &Value, cwd: &Path, data: &mut Value) -> Result<String
             }
             Ok(text)
         }
+        "metrics" => {
+            *data = crate::metrics::report(&repo, flag(args, "replay")?);
+            Ok(serde_json::to_string_pretty(data)?)
+        }
+        "artifact" => {
+            use crate::provenance::Command;
+            let (root, base) = if args.get("wire").is_some() {
+                let (p, _) = target(&repo, &cwd, args)?;
+                (p.clone(), p)
+            } else {
+                (wire::locate(&repo, &cwd).map(|w| w.0).unwrap_or_else(|| repo.main.clone()), cwd.clone())
+            };
+            let cmd = if args.get("verify").is_some() {
+                let paths: Vec<PathBuf> = string_list(args, "verify")?.into_iter().map(Into::into).collect();
+                if paths.is_empty() || args.get("path").is_some() {
+                    anyhow::bail!("verify needs paths and cannot be combined with path")
+                }
+                Command::Verify { paths }
+            } else if let Some(p) = args.get("path") {
+                Command::Inspect { path: p.as_str().context("path must be a string")?.into() }
+            } else {
+                Command::List
+            };
+            *data = crate::provenance::query(&repo, &root, &base, cmd)?;
+            Ok(serde_json::to_string_pretty(data)?)
+        }
         "build_queue" => {
             let mut text = match crate::slots::describe(&repo).as_str() {
                 "" => format!("Build slots: all {} free, nobody waiting.\n", repo.build_slots()),
@@ -445,6 +488,9 @@ fn call(name: &str, args: &Value, cwd: &Path, data: &mut Value) -> Result<String
             };
             text.push_str(&crate::plug::describe_queue(&repo, false));
             text.push_str(&crate::slots::describe_locks(&repo));
+            if flag(args, "explain")? {
+                text.push_str(&crate::slots::explain(&repo));
+            }
             Ok(text)
         }
         "wire_new" => {
@@ -455,9 +501,15 @@ fn call(name: &str, args: &Value, cwd: &Path, data: &mut Value) -> Result<String
             let asked = description.is_none();
             let light = flag(args, "light")?;
             let no_build_output = flag(args, "no_build_output")? || light;
-            let purpose = wire::Purpose { description, author: Some(by.clone()), no_build_output, no_seed: light };
+            let no_seed = light || flag(args, "no_seed")?;
+            let selection = crate::seed::selection(&repo, &string_list(args, "seed_groups")?, &[])?;
+            if no_seed && !selection.is_empty() {
+                anyhow::bail!("cannot select groups while skipping seeds")
+            }
+            let purpose = wire::Purpose { description, author: Some(by.clone()), no_build_output, no_seed, selection };
             let from_arg = args.get("from").map(|v| v.as_str().context("from must be a string")).transpose()?;
-            let inputs = wire::Inputs::validate(&repo, from_arg, &string_list(args, "carry")?, &string_list(args, "own")?)?;
+            let inputs =
+                wire::Inputs::validate(&repo, from_arg, &string_list(args, "carry")?, &string_list(args, "own")?)?;
             let made = wire::create(&repo, wire_name, from_arg, false, full, purpose)?;
             *data = json!({ "state": "incomplete", "wire": wire_name, "path": made.record.path, "branch": made.record.branch });
             let (carried, owned) = inputs.apply(&made.record)?;
@@ -547,6 +599,27 @@ fn call(name: &str, args: &Value, cwd: &Path, data: &mut Value) -> Result<String
                 Some(_) => root.as_path(),
                 None => cwd.as_path(),
             };
+            if flag(args, "cancel")? {
+                if [
+                    "group",
+                    "with",
+                    "dry_run",
+                    "checks",
+                    "run_checks",
+                    "evidence",
+                    "keep_wire",
+                    "retries",
+                    "evidence_note",
+                ]
+                .iter()
+                .any(|k| args.get(*k).is_some())
+                {
+                    anyhow::bail!("cancel is separate from preview and landing options")
+                }
+                plug::withdraw(&repo, &wire_name, &author.session)?;
+                *data = json!({"state":"withdrawn"});
+                return Ok(format!("Withdrew waiting plug for {wire_name}"));
+            }
             let dry_run = flag(args, "dry_run")?;
             let run_checks = flag(args, "run_checks")?;
             if !dry_run && (run_checks || args.get("with").is_some()) {
@@ -554,8 +627,14 @@ fn call(name: &str, args: &Value, cwd: &Path, data: &mut Value) -> Result<String
             }
             let keep_wire = flag(args, "keep_wire")?;
             let checks = string_list(args, "checks")?;
+            let group = string_list(args, "group")?;
+            if !group.is_empty() && args.get("with").is_some() {
+                anyhow::bail!("choose with or group")
+            }
             if dry_run {
-                let mut preview = plug::preview(&repo, &root, &wire_name, &checks, &string_list(args, "with")?)?;
+                let with = string_list(args, "with")?;
+                let mut preview =
+                    plug::preview(&repo, &root, &wire_name, &checks, if group.is_empty() { &with } else { &group })?;
                 if run_checks {
                     let tie = crate::procs::Tie::new();
                     plug::try_checks(&repo, &mut preview, &wire_name)?;
@@ -570,6 +649,7 @@ fn call(name: &str, args: &Value, cwd: &Path, data: &mut Value) -> Result<String
                 return Ok(text);
             }
             let options = plug::PlugOptions {
+                group,
                 author,
                 keep_wire,
                 checks,
@@ -853,8 +933,12 @@ fn call(name: &str, args: &Value, cwd: &Path, data: &mut Value) -> Result<String
                 (None, None) => unreachable!("a landing is looked up when no wire is named"),
             };
             let mut kept = match &to {
-                crate::evidence::Target::Waiting(name) => crate::evidence::add_waiting(&repo, name, &files)?,
-                crate::evidence::Target::Landing(commit) => crate::evidence::add(&repo, commit, &files)?,
+                crate::evidence::Target::Waiting(name) => {
+                    crate::evidence::add_waiting(&repo, name, &files, args["name"].as_str())?
+                }
+                crate::evidence::Target::Landing(commit) => {
+                    crate::evidence::add(&repo, commit, &files, args["name"].as_str())?
+                }
             };
             if let Some(text) = note {
                 kept.push(crate::evidence::add_note(&repo, to, text)?);
@@ -876,7 +960,11 @@ fn call(name: &str, args: &Value, cwd: &Path, data: &mut Value) -> Result<String
         }
         "wire_seed" => {
             let (_, wire_name) = target(&repo, &cwd, args)?;
-            let (rec, seeded) = wire::seed(&repo, &wire_name)?;
+            let (rec, seeded) = wire::seed(
+                &repo,
+                &wire_name,
+                &crate::seed::selection(&repo, &string_list(args, "groups")?, &string_list(args, "paths")?)?,
+            )?;
             let mut text = match crate::seed::describe(&seeded) {
                 Some(line) => format!("Wire {}: {line}.", rec.name),
                 None => format!("Wire {}: the seed list ({}) names nothing in the main folder.", rec.name, repo.cfg.seed.join(", ")),

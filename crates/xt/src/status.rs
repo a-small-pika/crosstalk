@@ -54,6 +54,7 @@ pub struct WireStatus {
     /// Paths on the seed list that it does not have (`xt wire seed`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub seed_missing: Vec<String>,
+    pub seed_groups: Vec<String>,
     pub seed_changed: Option<usize>,
     /// Git refuses to work in it, and why.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -284,6 +285,11 @@ pub fn gather(repo: &Repo, cwd: &Path, quick: bool) -> Result<Report> {
                         owns,
                         scratch,
                         ready,
+                        seed_groups: seed_state
+                            .as_ref()
+                            .filter(|_| exists && !quick)
+                            .map(|s| crate::seed::groups(repo, s, &seed_missing))
+                            .unwrap_or_default(),
                         seed_missing,
                         refused,
                         overlaps: Vec::new(),
@@ -484,6 +490,9 @@ pub fn render(report: &Report, all: bool) -> String {
                 "      {indent}{n} changed seeded file(s). Review with `xt wire drop {} --dry-run` before removal.\n",
                 w.name
             ));
+        }
+        if !w.seed_groups.is_empty() {
+            out.push_str(&format!("    Seed groups: {}\n", w.seed_groups.join(", ")));
         }
         if !w.seed_missing.is_empty() {
             out.push_str(&format!(

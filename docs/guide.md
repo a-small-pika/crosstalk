@@ -221,6 +221,33 @@ files Git LFS tracks are real contents in a wire, cloned from the base like any 
 Pointer files that are left (Git LFS missing, or contents not fetched) are named by
 `xt wire new` and `xt doctor`, with what to run.
 
+#### Choosing inputs and waiting for a wire
+
+```powershell
+xt init --seed tools/manual/node_modules --seed-group manual=tools/manual/node_modules
+xt wire new docs-build --no-seed --background
+xt wire wait docs-build
+xt wire seed --wire docs-build --group manual
+```
+
+The first line is for a new setup. In an existing repository, `--seed` replaces
+the list, so use `--add-seed` to extend it or just `--seed-group NAME=PATTERN`
+for a pattern already present. Repeat the flag to add group entries.
+`--seed-group NAME=none` removes the group. `xt init --show` lists definitions.
+`xt wire new <name> --seed-group NAME` accepts multiple groups. `--no-seed`
+retains saved build output. `--light` skips both. Full seeding is the default.
+`xt wire seed --path PATTERN` selects an existing configured path or pattern.
+Hydration preserves existing files. Warm slots, gate lanes and trunk checks
+continue to receive the full set. Full status shows group coverage and changed
+seed inputs. A present folder does not prove that every dependency exists.
+
+`--background` starts a separate process. `xt status` shows setup stages.
+`xt wire wait <name>` waits for creation, carry and ownership changes, and
+reports a worker error instead of assuming a visible folder is ready.
+`xt build --require-input PATH` checks a relative path before queueing and again
+in a warm folder when used. Repeat it for all required assets. It checks
+existence only. Missing paths suggest matching configured groups.
+
 #### Files Git ignores: the seed list
 
 A wire holds what Git tracks, plus saved build output. Files Git ignores that a build
@@ -386,6 +413,32 @@ linked folders that programs write into: they look in the main folder for files 
 Git ignores inside them.
 
 ### The plug queue
+
+Use `xt plug --dry-run --group <wire> --run-checks` to preview a combined gate.
+After agreement with the participating agents, `xt plug --group <wire>` merges
+the named wires in order and the current wire last. Repeat `--group` for
+additional wires. Members must have clean worktrees. The repository checks
+selected by the combined diff and the member checks run on one candidate.
+A conflict, changed member or failed check prevents advancement. The extra
+wires stay available. The initiating wire follows the normal cleanup policy.
+`--with` remains a preview option.
+
+`xt plug --cancel` withdraws a waiting ticket for the current wire and session.
+The submitting session must be identified. It never kills an active check.
+Running gates report the process, time limit and log activity every 30 seconds.
+Ninety seconds without new log bytes flags a possible stall. Silence alone
+does not terminate the check. An eligible gate can take one priority turn
+ahead of ordinary builds without jumping an exclusive or its fair turn.
+
+Check reuse is off by default. Owners may repeat
+`xt init --reuse-tree-check COMMAND` for configured commands whose entire
+result depends only on the committed Git tree. The option replaces the
+declarations. Use `none` to clear them. Only an actual passing check on a
+landed tree with its original log, identical tree, config, xt version and check
+definition qualifies. Retries and explicit wire checks bypass reuse. The
+landing record identifies the original commit. Never enable this for a
+check that uses branch history, environment, dependencies outside the tree,
+generated assets, clock time, hardware or external tools that can change.
 
 `xt plug --queue` lists live tickets in order, elapsed time, the current check
 and estimated starts. Add `--json` for a script or `-i` for the Landings view.
@@ -824,7 +877,8 @@ or check can take a slot, even if the configured slot count changes.
 - **Backfilling.** While an exclusive at the front waits on running work, idle
   slots can take short jobs, oldest eligible first. At most one fewer than the
   number of slots may pass that exclusive. Use `--short` for a first-time probe.
-  It enforces a command timeout of 10 seconds, or a shorter `--max-hold`,
+  It enforces a command timeout of 10 seconds by default, up to 60 with
+  `--short 60s`, or a shorter `--max-hold`,
   and can backfill when the limit fits the window. An ordinary backfill
   needs a time limit and a previous run of the same command. Up to five recent runs must all have passed
   and fit within 60 seconds and two thirds of the estimated window. When the
@@ -837,7 +891,29 @@ or check can take a slot, even if the configured slot count changes.
   if it is still running after that long. `xt build` then exits with 124. The option
   works without `--exclusive` too.
 
-No build holds a slot for ever. A build without `--max-hold` has a lease: three
+`xt build --estimate 20s -- <command>` supplies a runtime hint. It never
+qualifies a first-time job for backfill on its own. `--queue --explain` shows
+admission reasons and historical p10 to p90 runtimes when enough samples exist.
+`--gpu` takes a repository-wide named lock before entering the build line.
+Other GPU jobs must opt in. It does not replace `--exclusive` for timings.
+After acquiring every slot, `--exclusive --quiet-before 3s` observes up to
+three intervals for external CPU below 5%. If still busy, the command runs
+with a warning. Always check the final contamination result. The barrier also
+protects against competing wire creation and gate maintenance. External
+programs can still affect measurements.
+
+Concurrent Cargo builds divide available processors at launch unless a job
+count was supplied. Windows job accounting adds CPU time, peak memory and
+I/O to history. High historical memory or overlapping I/O pressure can lower
+the compile admission limit. `xt metrics` reports local observations. Its
+idle-slot metric samples waits with other jobs queued. It is not a count
+of safe backfill opportunities. Warm savings compare matching runs with a
+previous cold duration. `xt metrics --replay` simulates FIFO using recorded
+durations and observed slot numbers, excluding unrecorded work. This
+estimates a baseline, not the effect of changing machine load. Local metrics
+rotate at 4 MiB and keep one earlier file.
+
+A build can be given a time limit. A build without `--max-hold` has a lease: three
 times the usual time of its command and 10 minutes more, at least 30 minutes, or
 2 hours for a command with no history of its own. A build still running at the end of
 its lease is taken to hang. It is stopped like one past its `--max-hold`, says
@@ -1427,6 +1503,35 @@ none of the others:
 - The removal says how much room it freed on the wires' volume. A volume that grows
   as used keeps freed room for its own later use rather than giving it back to the
   disk its file is on; the removal says so, and `xt volume compact` gives it back.
+
+### Build receipts and evidence
+
+```powershell
+xt build --take target/debug/server.exe --take target/debug/client.exe -- cargo build
+xt artifact list
+xt artifact inspect target/debug/server.exe
+xt artifact verify target/debug/server.exe target/debug/client.exe
+xt evidence add capture.bmp --name before.bmp
+```
+
+Successful `--take` publishes a local receipt per file. In-place Cargo builds
+without `--take` also record executables and DLLs reported by Cargo inside
+the checkout. Let Cargo emit JSON artifacts for automatic receipts. Receipts identify
+the invocation, originating checkout, Git inputs, SHA-256, file time, origin,
+related paths and Cargo build options when available. For arbitrary scripts,
+the program and a hash identify the command. The current receipt replaces
+the previous one for a destination. A restored executable has a receipt for
+the snapshot and must be rebuilt to verify. `verify` checks matching bytes,
+one invocation and the Git input tree, including uncommitted Git-visible
+inputs. It does not certify ignored inputs, the build environment or toolchain.
+Keep output under ignored paths so it does not change the source tree.
+Receipts live under the repository's Crosstalk state. Evidence aliases must
+be single filenames. Two equal names receive distinct numbered copies.
+
+MCP `artifact` lists receipts or takes `path` to inspect or `verify` as an
+array of paths. MCP `metrics` accepts `replay`. `build_queue` accepts
+`explain`. Use `no_seed` or `seed_groups` on `wire_new`, `groups` or `paths`
+on `wire_seed`, `name` on `evidence_add`, and `group` or `cancel` on `plug`.
 
 ### Feedback from agents
 
