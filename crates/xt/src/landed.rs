@@ -165,6 +165,29 @@ pub fn remove_if_free(repo: &Repo, users: &wire::Users, name: &str) -> Freed {
         repo.remove_record(name);
         return Freed::Done("its folder is gone".into());
     }
+    // Never ask Git for HEAD after it has unregistered the wire. Git
+    // could walk up to the main checkout and silently report its HEAD.
+    if rec.removing.as_ref() == Some(&landed) && !rec.path.join(".git").exists() {
+        if users.of_quickly(&rec.path).is_some() {
+            return Freed::InUse;
+        }
+        return match wire::drop_wire_in_turn(repo, name, false) {
+            Ok(d) => Freed::Removed(wire::describe_drop(&d)),
+            Err(e)
+                if e.chain().any(|c| {
+                    c.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                        matches!(e.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::WouldBlock)
+                    })
+                }) =>
+            {
+                Freed::InUse
+            }
+            Err(e) => {
+                unqueue(repo, name);
+                Freed::Done(format!("interrupted removal needs inspection: {e:#}"))
+            }
+        };
+    }
     let Ok(head) = git(&rec.path, ["rev-parse", "HEAD"]) else { return Freed::InUse };
     let trunk = repo.trunk_commit().unwrap_or_default();
     if head != landed && !git_ok(&repo.main, ["merge-base", "--is-ancestor", &head, &trunk]) {
@@ -207,7 +230,14 @@ pub fn sweep(repo: &Repo) -> Vec<String> {
 /// it; else mark it, and leave a process waiting until nothing does.
 pub fn remove_when_free(repo: &Repo, name: &str) -> Result<String> {
     let rec = repo.record(name).ok_or_else(|| anyhow::anyhow!("there is no wire named {name}"))?;
-    let head = git(&rec.path, ["rev-parse", "HEAD"])?;
+    let head = match &rec.removing {
+        Some(head) if !rec.path.join(".git").try_exists()? => {
+            // Check the recorded path and refuse surviving files even if busy.
+            wire::drop_plan(repo, name, &wire::DropOptions::default())?;
+            head.clone()
+        }
+        _ => git(&rec.path, ["rev-parse", "HEAD"])?,
+    };
     queue(repo, name, &head)?;
     Ok(match remove_if_free(repo, &wire::Users::look(repo), name) {
         Freed::Removed(text) => text,

@@ -79,6 +79,7 @@ fn base_tools() -> Value {
             "description": "Where you are (main folder or a wire), the rules for this repository, open tasks and note topics, and each wire's state: uncommitted files, commits ahead of or behind trunk, age, what it was started from, whether it has landed, and whether a process is using it (working anywhere in it, or holding a file in it open), with each such process named: its number, program, command, start and whether what started it has ended. Also what is running in the build slots and who is waiting, the last plug and trunk check, and a warning when the wires' disk is low. Call this first.",
             "inputSchema": { "type": "object", "properties": {
                 "all": { "type": "boolean", "description": "Also list worktrees that Crosstalk does not manage" },
+                "verbose": { "type": "boolean", "description": "Show the full seed list" },
                 "quick": { "type": "boolean", "description": "Faster status in large repositories: skips untracked-file scans, handle-table probes, and cross-wire overlap checks" }
             } }
         },
@@ -208,6 +209,7 @@ fn base_tools() -> Value {
                 "allow_large_keep": { "type": "boolean", "description": "Move the kept files out even when they come to more than the repository's limit (1 GB unless set); without it such a removal is refused" },
                 "scratch": { "type": "string", "enum": ["keep", "delete"], "description": "What to do with the wire's scratch folders (scratch_add): needed when it has any. delete never follows a link" },
                 "group": { "type": "boolean", "description": "Also remove every wire started from this one, and from those: a lane group, lanes first" },
+                "verbose": { "type": "boolean", "description": "Expand routine links in a drop preview." },
                 "when_free": { "type": "boolean", "description": "Remove it as soon as nothing uses it: now if nothing does, else a process in the background waits for that, up to a day. New commits or uncommitted work in it keep it. For a wire your own session still has open" }
             } }
         },
@@ -264,7 +266,7 @@ fn base_tools() -> Value {
         },
         {
             "name": "build_queue",
-            "description": "Show what is currently running in the repository's build slots, who is waiting in fair dispatch order, estimated starts, backfill opportunities and separate lease limits, and any named locks currently held. Read-only and instant.",
+            "description": "Show the ordered plug queue with active check progress and start estimates, what is running in the repository's build slots, who is waiting in fair dispatch order, estimated starts, backfill opportunities and separate lease limits, and any named locks currently held. Read-only and instant.",
             "inputSchema": { "type": "object", "properties": {} }
         }
     ])
@@ -294,7 +296,9 @@ another. Heavy builds and anything only one agent may use at a time are not tool
 `xt build -- <command>` and `xt lock <name> -- <command>`, with nothing piped after `xt build`: its last line says how \
 the command ended. A timing that needs the machine to itself is \
 `xt build --exclusive -- <command>`: every other build waits for it, so keep it short, and it says whether other \
-processes loaded the machine meanwhile. Short jobs may run while it waits. Use build_queue to see expected starts. \
+processes loaded the machine meanwhile. Short jobs may run while it waits. Use build_queue or `xt plug --queue` for expected starts. \
+Use --short for a 10s hard timeout, --heavy for compiler scripts or --low-contention for sensitive tests. \
+Repeat --take to stage outputs together. Use --replace only for disposable folders. Use --verbose on status and wire drop previews for full lists. \
 If concurrent work exceeds the disk budget, wait or run `xt wire trim` in a finished wire.";
 
 fn resolve(cwd: &Path, p: &str) -> PathBuf {
@@ -419,8 +423,13 @@ fn call(name: &str, args: &Value, cwd: &Path, data: &mut Value) -> Result<String
         "status" => {
             let all = args["all"].as_bool().unwrap_or(false);
             let quick = args["quick"].as_bool().unwrap_or(false);
-            let mut text = crate::status::render(&crate::status::gather(&repo, &cwd, quick)?, all);
+            let mut report = crate::status::gather(&repo, &cwd, quick)?;
+            if flag(args, "verbose")? && report.seed.is_some() {
+                report.seed = Some(crate::seed::describe_state(&repo, crate::seed::state(&repo).as_ref()));
+            }
+            let mut text = crate::status::render(&report, all);
             text.push_str(&crate::slots::describe(&repo));
+            text.push_str(&crate::plug::describe_queue(&repo, false));
             text.push_str(&crate::slots::describe_locks(&repo));
             if !SENT_RULES.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 if let Some(ctx) = hook::context_for(&cwd, args["model"].as_str().is_some_and(|m| !m.trim().is_empty())) {
@@ -434,6 +443,7 @@ fn call(name: &str, args: &Value, cwd: &Path, data: &mut Value) -> Result<String
                 "" => format!("Build slots: all {} free, nobody waiting.\n", repo.build_slots()),
                 line => line.to_string(),
             };
+            text.push_str(&crate::plug::describe_queue(&repo, false));
             text.push_str(&crate::slots::describe_locks(&repo));
             Ok(text)
         }
@@ -746,6 +756,7 @@ fn call(name: &str, args: &Value, cwd: &Path, data: &mut Value) -> Result<String
                 allow_large_keep: args["allow_large_keep"].as_bool().unwrap_or(false),
                 scratch,
                 list_links: dry_run,
+                verbose: flag(args, "verbose")?,
             };
             let names = match args["group"].as_bool().unwrap_or(false) {
                 true => wire::group_of(&repo, wire_name),

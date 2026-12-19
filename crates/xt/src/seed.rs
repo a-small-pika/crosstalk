@@ -592,7 +592,17 @@ pub fn missing(state: &State, wire: &Path) -> Vec<String> {
 
 /// The seed list in a line, for `xt status` and `xt doctor`.
 pub fn describe_state(repo: &Repo, state: Option<&State>) -> String {
-    let list = repo.cfg.seed.join(", ");
+    describe_with(&repo.cfg.seed.join(", "), state)
+}
+
+pub fn summary(repo: &Repo, state: Option<&State>) -> String {
+    if repo.cfg.seed.len() <= 8 {
+        return describe_state(repo, state);
+    }
+    describe_with(&format!("{} patterns (expand with `xt status --verbose`)", repo.cfg.seed.len()), state)
+}
+
+fn describe_with(list: &str, state: Option<&State>) -> String {
     let Some(s) = state else {
         return format!("{list}: not used yet; the next new wire brings it");
     };

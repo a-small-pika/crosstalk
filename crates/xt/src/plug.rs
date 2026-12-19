@@ -810,7 +810,8 @@ struct Job<'a> {
     author: &'a crate::ident::Author,
     tasks: Vec<crate::tasks::Task>,
     /// The plug queue, which this plug holds.
-    queue: &'a slots::Named,
+    queue: &'a Turn,
+    phases: std::cell::Cell<checks::Phases>,
     /// The wire's name.
     name: &'a str,
     /// The wire's commit.
@@ -865,6 +866,7 @@ impl Job<'_> {
                 uncovered: cov.uncovered.clone(),
                 build_output: build_output.to_string(),
                 ms: self.started.elapsed().as_millis() as u64,
+                phases: Some(self.phases.get()),
                 description: self
                     .repo
                     .record(self.name)
@@ -882,8 +884,16 @@ impl Job<'_> {
         let (repo, from) = (self.repo, self.from);
         let zero = "0".repeat(40);
         let expected = if from.trunk.is_empty() { &zero } else { &from.trunk };
+        let landing = Instant::now();
+        let mut phases = self.phases.get();
+        if checks.is_empty() {
+            phases.preparation_ms = millis(self.started).saturating_sub(phases.queue_ms);
+        }
+        self.queue.say("advancing trunk");
         git(&repo.main, ["update-ref", "-m", &self.message, TRUNK_REF, commit, expected])
             .context("trunk moved while this plug was being checked")?;
+        phases.landing_ms += millis(landing);
+        self.phases.set(phases);
         self.record("landed", commit, &checks, &cov, &build_output);
         // Evidence is kept with the landing; a file that cannot be kept never
         // fails a plug that passed.
@@ -1041,6 +1051,179 @@ fn uncommitted_refusal(porcelain: &str) -> String {
     )
 }
 
+fn millis(since: Instant) -> u64 {
+    since.elapsed().as_millis() as u64
+}
+
+#[derive(Clone, Serialize, serde::Deserialize)]
+pub struct Entry {
+    pub wire: String,
+    head: String,
+    pub since: u64,
+    started: Option<u64>,
+    pub stage: String,
+    pub eta_secs: Option<u64>,
+}
+
+fn line(repo: &Repo) -> Vec<(String, Entry)> {
+    slots::line_in(&repo.state.join("plug-line"))
+}
+
+/// Forecast from time spent holding the gate, excluding earlier queue waits.
+pub fn queue(repo: &Repo) -> Vec<Entry> {
+    let mut rows = line(repo);
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let mut times: Vec<_> = checks::records(repo)
+        .iter()
+        .rev()
+        .filter_map(|r| {
+            if r.state != "landed" {
+                return None;
+            }
+            match r.phases {
+                Some(p) => Some(r.ms.saturating_sub(p.queue_ms) / 1000),
+                None => r.checks.iter().map(|c| c.seconds).reduce(u64::saturating_add),
+            }
+        })
+        .take(15)
+        .collect();
+    times.sort_unstable();
+    let typical = times.get(times.len() / 2).copied().map(|t| t.max(1));
+    let mut eta = Some(0u64);
+    for (_, row) in &mut rows {
+        row.eta_secs = if row.started.is_some() { None } else { eta };
+        let ran = row.started.map_or(0, |s| now_unix().saturating_sub(s));
+        eta = eta.zip(typical).and_then(|(e, t)| (t > ran).then(|| e.saturating_add(t - ran)));
+    }
+    rows.into_iter().map(|(_, e)| e).collect()
+}
+
+impl Entry {
+    pub fn describe(&self, index: usize) -> String {
+        let eta = match (self.started, self.eta_secs) {
+            (Some(_), _) => String::new(),
+            (_, Some(0)) => ", next".into(),
+            (_, Some(n)) => format!(", estimated start in {}", slots::span(n)),
+            _ => ", start unknown".into(),
+        };
+        format!(
+            "{}  {}  {} ({} elapsed{eta})",
+            index + 1,
+            self.wire,
+            self.stage,
+            slots::span(now_unix().saturating_sub(self.since))
+        )
+    }
+}
+
+pub fn describe_queue(repo: &Repo, include_empty: bool) -> String {
+    let rows = queue(repo);
+    if rows.is_empty() {
+        return if include_empty { "Plug queue empty.\n".into() } else { String::new() };
+    }
+    let mut out = String::from("Plug queue (in order)\n");
+    for (i, row) in rows.iter().enumerate() {
+        out.push_str(&format!("  {}\n", row.describe(i)));
+    }
+    out
+}
+
+// Keep the ticket until the real plug lock is released. The merge below
+// always starts again against the actual trunk, regardless of this forecast.
+struct Turn {
+    guard: slots::Named,
+    ticket: slots::Ticket,
+    entry: Entry,
+}
+
+impl Turn {
+    fn say(&self, stage: &str) {
+        self.guard.say(stage);
+        eprintln!("crosstalk: plug {}: {stage}", self.entry.wire);
+        let mut entry = self.entry.clone();
+        entry.stage = stage.chars().take(160).collect();
+        if let Ok(bytes) = serde_json::to_vec(&entry) {
+            let _ = crate::repo::atomic_write(&self.ticket.note, bytes);
+        }
+    }
+
+    fn join(repo: &Repo, name: &str, head: &str) -> Result<Self> {
+        let mut entry = Entry {
+            wire: name.into(),
+            head: head.into(),
+            since: now_unix(),
+            started: None,
+            stage: "waiting".into(),
+            eta_secs: None,
+        };
+        let ticket = {
+            let _join = slots::acquire_quiet(repo, ".plug-join")?;
+            slots::enqueue(&repo.state.join("plug-line"), &entry)?
+        };
+        let mut previous = None;
+        let mut forecast = Vec::new();
+        let mut told = Instant::now();
+        loop {
+            let rows = line(repo);
+            let Some(i) = rows.iter().position(|(key, _)| *key == ticket.name) else {
+                if !ticket.lock_path.exists() {
+                    bail!("plug ticket disappeared. Retry the plug")
+                }
+                std::thread::sleep(Duration::from_millis(250));
+                continue;
+            };
+            if i == 0 {
+                if let Some(guard) = slots::try_named_as(repo, "plug-queue", name, "merging")? {
+                    entry.started = Some(now_unix());
+                    let turn = Self { guard, ticket, entry };
+                    turn.say("merging");
+                    return Ok(turn);
+                }
+            }
+            let state = (i, rows[0].0.clone(), rows[0].1.stage.clone());
+            if previous.as_ref() != Some(&state) || told.elapsed() >= Duration::from_secs(30) {
+                eprintln!(
+                    "crosstalk: plug position {} of {}. {}",
+                    i + 1,
+                    rows.len(),
+                    if i == 0 { "Waiting for the plug lock".into() } else { rows[0].1.describe(0) }
+                );
+                if i > 0 {
+                    if let Some(seconds) =
+                        queue(repo).iter().find(|r| r.wire == name && r.head == head).and_then(|r| r.eta_secs)
+                    {
+                        eprintln!("crosstalk: estimated plug start in {}", slots::span(seconds));
+                    }
+                }
+                previous = Some(state);
+                told = Instant::now();
+                let ahead: Vec<_> = rows[..i].iter().map(|(_, r)| r.head.clone()).collect();
+                if ahead != forecast {
+                    if let Ok(Some(files)) = forecast_conflict(repo, &ahead, head) {
+                        eprintln!("crosstalk: forecast conflict after earlier plugs in {}. The real merge will be checked again.", checks::name_some(&files, 6));
+                    }
+                    forecast = ahead;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(400));
+        }
+    }
+}
+
+fn forecast_conflict(repo: &Repo, ahead: &[String], head: &str) -> Result<Option<Vec<String>>> {
+    let mut onto = repo.trunk_commit()?;
+    for other in ahead {
+        let wire::Merged::Clean(tree) = wire::merge_in_store(&repo.main, &onto, other) else { return Ok(None) };
+        onto = commit_of(repo, &tree, &[&onto, other])?;
+    }
+    Ok(match wire::merge_in_store(&repo.main, &onto, head) {
+        wire::Merged::Conflict(files) => Some(files),
+        _ => None,
+    })
+}
+
 fn plug_in_queue(repo: &Repo, root: &Path, name: &str, options: &PlugOptions) -> Result<Outcome> {
     let started = Instant::now();
     let uncommitted = wire::status(root, &[])?;
@@ -1052,7 +1235,12 @@ fn plug_in_queue(repo: &Repo, root: &Path, name: &str, options: &PlugOptions) ->
     let head = git(root, ["rev-parse", "HEAD"])?;
 
     // One plug at a time, across every agent.
-    let queue = slots::acquire_named(repo, "plug-queue", name, "merging")?;
+    let queued = Instant::now();
+    let queue = Turn::join(repo, name, &head)?;
+    let queue_ms = millis(queued);
+    if git(root, ["rev-parse", "HEAD"])? != head || !wire::status(root, &[])?.trim().is_empty() {
+        bail!("wire changed while waiting to plug. Review the new work and plug again");
+    }
     // Holding the queue means no lane is in use: any that exist are debris.
     crate::gc::stale_lanes(repo);
     let from = start(repo)?;
@@ -1060,6 +1248,7 @@ fn plug_in_queue(repo: &Repo, root: &Path, name: &str, options: &PlugOptions) ->
         repo,
         root,
         queue: &queue,
+        phases: std::cell::Cell::new(checks::Phases { queue_ms, ..Default::default() }),
         author: &options.author,
         tasks,
         name,
@@ -1248,9 +1437,17 @@ fn in_lane(job: &Job, lane: &Path, commit: Option<&str>, made: Option<&wire::Mat
     let env = crate::cache::prepare(repo);
     // Acquire one build slot for the whole check run instead of re-queuing
     // between checks while holding the plug queue.
+    let mut phases = job.phases.get();
+    phases.preparation_ms = millis(job.started).saturating_sub(phases.queue_ms);
+    job.queue.say("waiting for a build slot");
+    let wait = Instant::now();
     let _slot = slots::acquire_slot(repo, job.name, &format!("plug checks ({})", run.len()))?;
     let commands: Vec<_> = run.iter().map(|c| c.run.as_str()).collect();
+    phases.slot_wait_ms = millis(wait);
+    let prep = Instant::now();
     let mut budget = crate::budget::Budget::start(repo, _slot.index, lane, &commands, !lane.join("target").is_dir())?;
+    phases.preparation_ms += millis(prep);
+    let checking = Instant::now();
     for (i, check) in run.iter().enumerate() {
         // For whoever waits behind this plug.
         job.queue.say(&format!("check {} of {}: {}", i + 1, run.len(), check.run));
@@ -1296,6 +1493,8 @@ fn in_lane(job: &Job, lane: &Path, commit: Option<&str>, made: Option<&wire::Mat
                 }
             }
         }
+        phases.checks_ms = millis(checking);
+        job.phases.set(phases);
         ran.push(CheckRun { command: check.run.clone(), seconds, passed, log: log.clone(), runs, failures, own });
         if !passed {
             job.record(if volume_full { "volume_full" } else { "failed" }, &merged, &ran, &cov, &build_output);
@@ -1334,6 +1533,8 @@ fn in_lane(job: &Job, lane: &Path, commit: Option<&str>, made: Option<&wire::Mat
             });
         }
     }
+    job.queue.say("saving checked build output");
+    let saving = Instant::now();
     // What this plug's builds left that no build will read again goes before
     // the output is saved, and so does not reach the saved copy.
     crate::housekeep::trim_target(&lane.join("target"), Some(crate::housekeep::DORMANT));
@@ -1349,6 +1550,8 @@ fn in_lane(job: &Job, lane: &Path, commit: Option<&str>, made: Option<&wire::Mat
             let _ = fs::remove_dir_all(old);
         }
     }
+    phases.landing_ms = millis(saving);
+    job.phases.set(phases);
     job.land(&merged, ran, cov, build_output)
 }
 

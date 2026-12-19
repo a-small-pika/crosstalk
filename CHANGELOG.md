@@ -3,6 +3,48 @@
 Crosstalk is a preview. Versions before 1.0 may change commands and the layout of
 `.git\crosstalk` between minor versions; the notes below say when one does.
 
+## 0.24.0
+
+This release includes the planned 0.21.2 through 0.24 changes in one Windows preview.
+
+### Recovering wires
+
+- Retry `xt wire drop <name> --when-free` after Git removed the worktree metadata.
+  Only an empty managed directory with a recorded removal can be cleaned up this way.
+  Surviving files and links stop recovery.
+- Full status warns about changed seed files before calling a wire removable.
+  Use `xt status --verbose` for long seed lists and `xt wire drop <name> --dry-run --verbose`
+  for every routine link. Unusual links stay visible.
+
+### Plug queue
+
+- `xt plug --queue` shows ordered wires, current checks and estimated starts.
+  Use `--json` for automation or `-i` for the Landings view. Status, the build
+  queue and MCP report queued plugs too.
+- Waiting plugs report position and forecast conflicts. Each still merges against
+  the actual trunk and runs its checks. Landing records separate time in the queue,
+  preparation, slot wait, checks and landing.
+
+### Sharing the machine
+
+- Cargo compiles and `--heavy` scripts leave space for lighter work. Windows CPU
+  and memory pressure lower the limit. `--low-contention` avoids other heavy jobs.
+- `xt build --short` enforces a ten-second command limit and may fill an idle
+  slot even on its first run. Timings still acquire every slot together.
+- In-place Cargo compiles targeting the same directory wait before taking a slot.
+  Lease estimates can change as the queue moves.
+
+### Warm builds and artifacts
+
+- Warm builds prefer slots with compatible Cargo history. A short wait is possible
+  when prior warm and cold durations predict an earlier finish. Cargo verifies reuse.
+- `--take` checks paths before queueing, accepts Cargo-confirmed fresh outputs
+  and stages the full set before publishing. A failed installation attempts to
+  restore prior outputs. Use a trailing slash to copy into an existing directory
+  and `--replace` to replace a generated directory. Paths must be relative and
+  cannot traverse links. Existing files are still replaced by default.
+- New wires identify restored executables so agents can rebuild before measuring.
+
 ## 0.21.1
 
 This release combines the 0.20 build queue improvements with disk budgeting

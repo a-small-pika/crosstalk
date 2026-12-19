@@ -605,7 +605,7 @@ fn builds_view(repo: &Repo, now: u64) -> View {
 
 fn landings_view(repo: &Repo, now: u64) -> View {
     let records = crate::checks::records(repo);
-    let items: Vec<Item> = records
+    let mut items: Vec<Item> = records
         .iter()
         .rev()
         .map(|l| {
@@ -634,6 +634,12 @@ fn landings_view(repo: &Repo, now: u64) -> View {
                     crate::slots::span(c.seconds),
                     if c.runs > 1 { format!(", failed {} of {} runs", c.failures, c.runs) } else { String::new() },
                     if c.own { ", the wire's own" } else { "" }
+                ));
+            }
+            if let Some(p) = l.phases {
+                d.push_str(&format!(
+                    "Queue {} ms, prep {} ms, slot wait {} ms, checks {} ms, landing {} ms\n",
+                    p.queue_ms, p.preparation_ms, p.slot_wait_ms, p.checks_ms, p.landing_ms
                 ));
             }
             for s in &l.skipped {
@@ -674,6 +680,25 @@ fn landings_view(repo: &Repo, now: u64) -> View {
             }
         })
         .collect();
+    let completed = items.len();
+    let pending = crate::plug::queue(repo);
+    for (i, row) in pending.iter().enumerate().rev() {
+        items.insert(
+            0,
+            Item {
+                key: row.wire.clone(),
+                cells: vec![
+                    cell(format!("#{}", i + 1), Tone::Accent),
+                    cell("queued", Tone::Warn),
+                    cell(row.wire.clone(), Tone::Plain),
+                    cell(crate::slots::span(now.saturating_sub(row.since)), Tone::Dim),
+                    cell(row.stage.clone(), Tone::Plain),
+                ],
+                detail: row.describe(i),
+                settled: false,
+            },
+        );
+    }
     View {
         headers: vec!["When", "", "Wire", "Checks", "What it was for"],
         widths: vec![
@@ -683,7 +708,7 @@ fn landings_view(repo: &Repo, now: u64) -> View {
             Constraint::Length(16),
             Constraint::Fill(1),
         ],
-        summary: format!("The last {} plug(s) that reached the checks, newest first.", items.len()),
+        summary: format!("{} plug(s) in order, then the last {completed} completed.", pending.len()),
         items,
         error: None,
     }

@@ -786,6 +786,29 @@ fn a_forced_drop_saves_the_uncommitted_work_first() {
 }
 
 #[test]
+fn retry_after_git_removed_the_registration_keeps_new_files_and_the_branch() {
+    let lab = Lab::new("drop-unregistered");
+    lab.ok(&lab.repo, &["init"]);
+    let wire = lab.wire("alpha");
+    let record = lab.repo.join(".git/crosstalk/wires/alpha.json");
+    let mut rec: serde_json::Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    rec["removing"] = lab.git(&wire, &["rev-parse", "HEAD"]).into();
+    fs::write(&record, serde_json::to_vec(&rec).unwrap()).unwrap();
+    lab.git(&lab.repo, &["worktree", "remove", "--force", "--force", wire.to_str().unwrap()]);
+    fs::create_dir_all(wire.join("empty")).unwrap();
+    let keep = wire.join("new.txt");
+    fs::write(&keep, "keep").unwrap();
+    assert!(!lab.xt(&lab.repo, &["wire", "drop", "alpha", "--force"]).status.success());
+    assert!(keep.exists() && record.exists());
+    fs::remove_file(keep).unwrap();
+    lab.ok(&lab.repo, &["wire", "drop", "alpha", "--dry-run"]);
+    assert!(wire.exists());
+    lab.ok(&lab.repo, &["wire", "drop", "alpha", "--when-free"]);
+    assert!(!wire.exists() && !record.exists());
+    lab.git(&lab.repo, &["rev-parse", "--verify", "wire/alpha"]);
+}
+
+#[test]
 fn a_removal_that_stopped_part_way_is_finished_by_the_next() {
     let lab = Lab::new("resume");
     lab.ok(&lab.repo, &["init"]);
@@ -851,6 +874,30 @@ fn drop_keeps_a_branch_until_its_commits_are_on_trunk() {
     let out = lab.ok(&lab.repo, &["wire", "drop", "beta"]);
     assert!(out.contains("was deleted"), "{out}");
     assert_eq!(lab.git(&lab.repo, &["branch", "--list", "wire/beta"]), "");
+}
+
+#[test]
+fn status_compacts_seeds_and_flags_changed_inputs() {
+    let lab = Lab::new("compact");
+    let r = &lab.repo;
+    fs::write(r.join(".gitignore"), "seed*/\n").unwrap();
+    lab.commit_all(r, "ignore seeds");
+    let mut args = vec!["init".to_string()];
+    for i in 0..15 {
+        let name = format!("seed{i}");
+        fs::create_dir(r.join(&name)).unwrap();
+        fs::write(r.join(&name).join("asset"), "initial").unwrap();
+        args.extend(["--seed".into(), name]);
+    }
+    lab.ok(r, &args.iter().map(String::as_str).collect::<Vec<_>>());
+    let wire = lab.wire("alpha");
+    fs::write(wire.join("seed0/asset"), "my changed asset").unwrap();
+    let status = lab.ok(r, &["status"]);
+    assert!(
+        !status.contains("seed14") && status.contains("changed seeded") && status.contains("--verbose"),
+        "{status}"
+    );
+    assert!(lab.ok(r, &["status", "--verbose"]).contains("seed14"));
 }
 
 #[test]
@@ -2180,6 +2227,157 @@ fn an_exclusive_build_takes_every_slot_when_its_turn_comes() {
 }
 
 #[test]
+fn in_place_compiles_wait_outside_the_slots_for_the_same_target() {
+    let lab = Lab::new("cargo-target");
+    let r = &lab.repo;
+    lab.ok(r, &["init", "--build-slots", "2"]);
+    fs::write(r.join("Cargo.toml"), "[package]\nname='probe'\nversion='0.1.0'\nedition='2021'\n").unwrap();
+    fs::write(
+        r.join("src/main.rs"),
+        r#"fn main() {
+        std::fs::write("started", "").unwrap();
+        for _ in 0..600 {
+            if std::path::Path::new("release").exists(){return}
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }"#,
+    )
+    .unwrap();
+    let mut first = Command::new(env!("CARGO_BIN_EXE_xt"))
+        .current_dir(r)
+        .args(["build", "--here", "--", "cargo", "run", "--offline", "--target-dir", "shared"])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    for _ in 0..300 {
+        if r.join("started").is_file() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(r.join("started").is_file());
+    let log = lab.root.join("wait.txt");
+    let mut second = Command::new(env!("CARGO_BIN_EXE_xt"))
+        .current_dir(r)
+        .args(["build", "--here", "--", "cargo", "build", "--offline", "--target-dir=./shared"])
+        .stderr(fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    for _ in 0..100 {
+        if fs::read_to_string(&log).unwrap_or_default().contains("waiting") || second.try_wait().unwrap().is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let queue = lab.ok(r, &["build", "--queue"]);
+    fs::write(r.join("release"), "").unwrap();
+    assert!(first.wait().unwrap().success() && second.wait().unwrap().success());
+    assert!(queue.contains("1 of 2 in use, 0 waiting") && queue.contains("cargo-target-"), "{queue}");
+    let log = fs::read_to_string(log).unwrap();
+    assert!(log.contains("is held by"), "{log}");
+}
+
+#[test]
+fn take_preflights_folders_and_rolls_back_a_failed_pair() {
+    let lab = Lab::new("take-pair");
+    let r = &lab.repo;
+    lab.ok(r, &["init"]);
+    for dir in ["made", "existing"] {
+        fs::create_dir(r.join(dir)).unwrap();
+    }
+    fs::write(r.join("made/new"), "fresh").unwrap();
+    fs::write(r.join("existing/old"), "old").unwrap();
+    let denied = lab.xt(r, &["build", "--here", "--take", "made=existing", "--", "git", "--version"]);
+    assert!(
+        !denied.status.success() && !text(&denied).contains("acquired ") && text(&denied).contains("--replace"),
+        "{}",
+        text(&denied)
+    );
+    lab.ok(r, &["build", "--here", "--replace", "--take", "made=existing", "--", "git", "--version"]);
+    assert!(!r.join("existing/old").exists() && r.join("existing/new").is_file());
+    assert!(!lab.xt(r, &["build", "--take", "made=../outside", "--", "git", "--version"]).status.success());
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        for name in ["one", "two"] {
+            fs::write(r.join(name), "before").unwrap();
+        }
+        let _busy = fs::OpenOptions::new().read(true).share_mode(1).open(r.join("two")).unwrap();
+        let failed = lab
+            .xt(r, &["build", "--here", "--take", "made/new=one", "--take", "made/new=two", "--", "git", "--version"]);
+        assert!(!failed.status.success() && text(&failed).contains("cannot replace"), "{}", text(&failed));
+        for name in ["one", "two"] {
+            assert_eq!(fs::read_to_string(r.join(name)).unwrap(), "before");
+        }
+    }
+}
+
+#[test]
+fn short_builds_have_a_hard_limit() {
+    let lab = Lab::new("short-build");
+    let r = &lab.repo;
+    lab.ok(r, &["init"]);
+    let cmd = if cfg!(windows) { vec!["ping", "-n", "8", "127.0.0.1"] } else { vec!["sleep", "7"] };
+    let mut args = vec!["build", "--short", "--max-hold", "1s", "--"];
+    args.extend(cmd);
+    assert_eq!(lab.xt(r, &args).status.code(), Some(124));
+    assert!(!lab.xt(r, &["build", "--short", "--max-hold", "none", "--", "git", "--version"]).status.success());
+    assert!(!lab.xt(r, &["build", "--short", "--exclusive", "--", "git", "--version"]).status.success());
+}
+
+#[test]
+fn plug_queue_is_visible_and_never_lands_a_forecast() {
+    let lab = Lab::new("plug-queue");
+    let r = &lab.repo;
+    lab.ok(r, &["init"]);
+    let empty = lab.ok(r, &["plug", "--queue"]);
+    assert!(empty.contains("Plug queue"));
+    let _: serde_json::Value = serde_json::from_str(&lab.ok(r, &["plug", "--queue", "--json"])).unwrap();
+    let (a, b) = (lab.wire("first"), lab.wire("second"));
+    for (w, text) in [(&a, "first"), (&b, "second")] {
+        fs::write(w.join("src/lib.txt"), text).unwrap();
+        lab.commit_all(w, text);
+    }
+    let spawn = |w: &Path, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_xt"))
+            .current_dir(w)
+            .args(["plug", "--keep-wire"])
+            .args(args)
+            .stderr(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let until = |needle: &str| {
+        for _ in 0..120 {
+            let q = lab.ok(r, &["plug", "--queue"]);
+            if q.contains(needle) {
+                return q;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        panic!("queue never showed {needle}");
+    };
+    let script = if cfg!(windows) { "ping -n 8 127.0.0.1 >nul" } else { "sleep 7" };
+    let first = spawn(&a, &["--check", script]);
+    until("check 1 of 1");
+    let second = spawn(&b, &[]);
+    let q = until("second");
+    assert!(q.find("first").unwrap() < q.find("second").unwrap(), "{q}");
+    let done = first.wait_with_output().unwrap();
+    assert!(done.status.success() && text(&done).contains("check 1 of 1"), "{}", text(&done));
+    let blocked = second.wait_with_output().unwrap();
+    assert_eq!(blocked.status.code(), Some(2), "{}", text(&blocked));
+    assert!(text(&blocked).contains("forecast conflict"), "{}", text(&blocked));
+    assert_eq!(lab.git(r, &["show", "HEAD:src/lib.txt"]), "first");
+    let record: serde_json::Value = serde_json::from_str(
+        fs::read_to_string(r.join(".git/crosstalk/landings.jsonl")).unwrap().lines().last().unwrap(),
+    )
+    .unwrap();
+    assert!(record["phases"]["checks_ms"].as_u64().unwrap() >= 5000);
+}
+
+#[test]
 fn a_plugged_wire_ends_level_with_trunk_and_its_tasks_say_that_it_landed() {
     let lab = Lab::new("follow");
     lab.ok(&lab.repo, &["init", "--check", "git --version"]);
@@ -3331,6 +3529,7 @@ fn cargo_through_xt_build_runs_in_a_warm_folder_per_slot() {
     // Another wire with the same files: Cargo finds it all built already.
     let out = lab.xt(&beta, &["build", "--", "cargo", "build", "--offline"]);
     assert!(out.status.success() && !text(&out).contains("Compiling tool"), "{}", text(&out));
+    assert!(text(&out).contains("compatible Cargo output"), "{}", text(&out));
     // Its own edit is built there too.
     append(&beta.join("src").join("main.rs"), "fn unused() {}\n").unwrap();
     let out = lab.xt(&beta, &["build", "--", "cargo", "build", "--offline"]);
@@ -3357,6 +3556,30 @@ fn cargo_through_xt_build_runs_in_a_warm_folder_per_slot() {
     assert!(last(&out).starts_with("crosstalk: xt build: passed (exit 0) after "), "{}", text(&out));
     let name = Path::new(exe).file_name().unwrap();
     assert!(beta.join(exe).is_file() && beta.join("bin").join(name).is_file(), "{}", text(&out));
+    let multi = lab.xt(
+        &beta,
+        &[
+            "build",
+            "--take",
+            &format!("{exe}=never-installed"),
+            "--take",
+            "missing",
+            "--",
+            "cargo",
+            "build",
+            "--offline",
+        ],
+    );
+    assert!(!multi.status.success() && !beta.join("never-installed").exists(), "{}", text(&multi));
+    let preflight =
+        lab.xt(&beta, &["build", "--take", "a=output", "--take", "b=output", "--", "cargo", "run", "--offline"]);
+    assert!(
+        !preflight.status.success() && text(&preflight).contains("overlap") && !text(&preflight).contains("acquired "),
+        "{}",
+        text(&preflight)
+    );
+    let replaced = lab.xt(&beta, &["build", "--replace", "--take", exe, "--", "cargo", "build", "--offline"]);
+    assert!(replaced.status.success() && text(&replaced).contains("Cargo"), "{}", text(&replaced));
     // A failed build takes nothing, and its last line says that it failed.
     let out = lab.xt(&beta, &["build", "--take", exe, "--", "cargo", "build", "--offline", "--bin", "absent"]);
     assert!(!out.status.success() && text(&out).contains("nothing taken"), "{}", text(&out));

@@ -28,8 +28,20 @@ fn open(path: PathBuf) -> Result<File> {
 }
 
 /// Who holds a slot or waits for one, and for what.
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Class {
+    #[default]
+    Ordinary,
+    Heavy,
+    LowContention,
+    Short,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Job {
+    #[serde(default)]
+    pub class: Class,
     pub pid: u32,
     /// The wire it runs in, or `main`.
     pub who: String,
@@ -54,6 +66,10 @@ pub struct Job {
     /// not share a history.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub affinity: Option<String>,
+    #[serde(default)]
+    pub reused: bool,
 }
 
 /// A fingerprint of a whole command, spaces collapsed.
@@ -69,7 +85,20 @@ impl Job {
         let key = key_of(what);
         let what: String = what.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(70).collect();
         let session = Some(crate::ident::Author::here(None, who).session).filter(|s| s != crate::ident::NOT_GIVEN);
-        Job { pid: std::process::id(), who: who.to_string(), what, since: now_unix(), exclusive: false, session, max_hold: None, lease: false, key }
+        Job {
+            affinity: None,
+            reused: false,
+            class: Class::Ordinary,
+            pid: std::process::id(),
+            who: who.to_string(),
+            what,
+            since: now_unix(),
+            exclusive: false,
+            session,
+            max_hold: None,
+            lease: false,
+            key,
+        }
     }
 
     /// What its limit on holding a slot is called: the one it asked for, or
@@ -145,6 +174,10 @@ pub struct Past {
     /// there was one are matched by `what`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub affinity: Option<String>,
+    #[serde(default)]
+    pub reused: bool,
     /// How many builds were running when it started, itself included.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load: Option<u32>,
@@ -197,6 +230,8 @@ pub fn remember_with(repo: &Repo, job: &Job, o: Outcome) {
         said: o.said,
         waited: o.waited,
         slot: o.slot,
+        affinity: job.affinity.clone(),
+        reused: job.reused,
     };
     // Serialize rotation with appends, otherwise a concurrent append can
     // disappear when the shorter file is installed.
@@ -318,6 +353,12 @@ fn load_of(busy: &[Job]) -> u32 {
 fn usual(past: &[Past], job: &Job, load: u32) -> Option<Usual> {
     let ok: Vec<&Past> = past.iter().filter(|p| p.code == 0).collect();
     let same: Vec<&Past> = ok.iter().copied().filter(|p| same_command(p, job)).collect();
+    let matches: Vec<_> = same
+        .iter()
+        .copied()
+        .filter(|p| job.affinity.is_some() && job.affinity == p.affinity && job.reused == p.reused)
+        .collect();
+    let same = if matches.is_empty() { same } else { matches };
     let (runs, guess) = match same.is_empty() {
         false => (same, false),
         true => {
@@ -393,11 +434,11 @@ impl Drop for Slot {
 }
 
 /// A place in the line: a locked file, and beside it a note of who waits.
-struct Ticket {
-    name: String,
+pub(crate) struct Ticket {
+    pub name: String,
     _lock: File,
-    lock_path: PathBuf,
-    note: PathBuf,
+    pub lock_path: PathBuf,
+    pub note: PathBuf,
 }
 
 impl Drop for Ticket {
@@ -420,10 +461,13 @@ fn read_job(path: &Path) -> Option<Job> {
 }
 
 fn take_ticket(repo: &Repo, job: &Job) -> Result<Ticket> {
-    let dir = line_dir(repo);
-    fs::create_dir_all(&dir)?;
+    enqueue(&line_dir(repo), job)
+}
+
+pub(crate) fn enqueue(dir: &Path, job: &impl Serialize) -> Result<Ticket> {
+    fs::create_dir_all(dir)?;
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let name = format!("{nanos:024}-{}", job.pid);
+    let name = format!("{nanos:024}-{}", std::process::id());
     let note = dir.join(format!("{name}.json"));
     crate::repo::atomic_write(&note, serde_json::to_vec(job)?)?;
     // Locked before it appears in the line, so nobody takes it for a dead one.
@@ -435,10 +479,9 @@ fn take_ticket(repo: &Repo, job: &Job) -> Result<Ticket> {
     Ok(Ticket { name, _lock: lock, lock_path, note })
 }
 
-/// Everyone waiting for a build slot, in dispatch order. Tickets whose
-/// owner has died are cleared away on the way.
-pub fn waiting(repo: &Repo) -> Vec<(String, Job)> {
-    let mut names: Vec<String> = fs::read_dir(line_dir(repo))
+/// Enumerate only live tickets. The kernel releases the lock on a crash.
+pub(crate) fn line_in<T: serde::de::DeserializeOwned>(dir: &Path) -> Vec<(String, T)> {
+    let mut names: Vec<String> = fs::read_dir(dir)
         .map(|dir| {
             dir.flatten()
                 .filter_map(|e| e.file_name().to_string_lossy().strip_suffix(".lock").map(String::from))
@@ -449,8 +492,8 @@ pub fn waiting(repo: &Repo) -> Vec<(String, Job)> {
     names.sort();
     let mut out = Vec::new();
     for name in names {
-        let lock_path = line_dir(repo).join(format!("{name}.lock"));
-        let note = line_dir(repo).join(format!("{name}.json"));
+        let lock_path = dir.join(format!("{name}.lock"));
+        let note = dir.join(format!("{name}.json"));
         // A lock that can be taken belongs to nobody any more.
         let dead = match fs::OpenOptions::new().write(true).open(&lock_path) {
             Ok(file) => file.try_lock().is_ok(),
@@ -459,10 +502,15 @@ pub fn waiting(repo: &Repo) -> Vec<(String, Job)> {
         if dead {
             let _ = fs::remove_file(&lock_path);
             let _ = fs::remove_file(&note);
-        } else if let Some(job) = read_job(&note) {
+        } else if let Some(job) = fs::read(&note).ok().and_then(|b| serde_json::from_slice(&b).ok()) {
             out.push((name, job));
         }
     }
+    out
+}
+
+pub fn waiting(repo: &Repo) -> Vec<(String, Job)> {
+    let mut out = line_in::<Job>(&line_dir(repo));
     // Keep FIFO within each class. After an exclusive, promote the oldest
     // ordinary waiter ahead of the next exclusive. Project the same order
     // for queue displays and ETA calculation as for actual dispatch.
@@ -701,10 +749,13 @@ impl Forecast {
         self.typical.take(job.exclusive, typical.map(|s| s.0), rough, false);
         let guess = typical.map(|s| s.0).filter(|&s| s > 0);
         match start {
-            Some((0, _)) => "starts as soon as it is its turn".into(),
-            Some((s, true)) if guess.is_some_and(|t| t < s) =>
-                format!("starts in roughly {} (recent runs), within {} by max-hold or lease", span(guess.unwrap()), span(s)),
-            Some((s, true)) => format!("starts within {} (by max-hold or lease, or another slot)", span(s)),
+            Some((0, _)) => "waiting for admission".into(),
+            Some((s, true)) if guess.is_some_and(|t| t < s) => format!(
+                "starts in roughly {} (recent runs), {} by max-hold or lease, may change",
+                span(guess.unwrap()),
+                span(s)
+            ),
+            Some((s, true)) => format!("estimate {} by max-hold or lease, may change", span(s)),
             Some((s, false)) => format!("starts in about {}", span(s)),
             None => guess.map_or_else(|| "start unknown".into(), |s| format!("starts in roughly {} (recent runs)", span(s))),
         }
@@ -719,6 +770,7 @@ pub(crate) fn predictions(
     let load = load_of(busy);
     let mut forecast = Forecast::new(busy, count, past, now);
     let eligible = backfill(repo, line, busy, count, past);
+    let limited = !line.is_empty() && admission(line, busy, count, crate::procs::pressure(&mut None)) != Some(0);
     if let Some(i) = eligible {
         forecast.next(&line[i].1, usual(past, &line[i].1, load + 1), past);
     }
@@ -726,7 +778,16 @@ pub(crate) fn predictions(
         .enumerate()
         .map(|(place, (_, job))| {
             let est = usual(past, job, if job.exclusive { 1 } else { load });
-            let when = if eligible == Some(place) { "eligible for backfill now".into() } else { forecast.next(job, est, past) };
+            let when = if eligible == Some(place) {
+                "eligible for backfill now".into()
+            } else {
+                let projected = forecast.next(job, est, past);
+                if limited && place == 0 {
+                    "waiting for heavy jobs to finish".into()
+                } else {
+                    projected
+                }
+            };
             (est, when)
         })
         .collect()
@@ -779,9 +840,15 @@ pub fn describe(repo: &Repo) -> String {
     let details = |job: &Job| {
         let orphan = procs.iter().find(|p| p.pid == job.pid).is_some_and(|me| crate::procs::is_orphan(me, &procs));
         let session = job.session.as_ref().map(|s| format!(", session {}", short_session(s))).unwrap_or_default();
+        let class = match job.class {
+            Class::Short => ", short",
+            Class::Heavy => ", heavy",
+            Class::LowContention => ", low contention",
+            _ => "",
+        };
         let hold = job.max_hold.map(|h| format!(", {} {}", job.hold_word(), span(h))).unwrap_or_default();
         format!(
-            "(pid {}, {}{hold}{session}{})",
+            "(pid {}, {}{class}{hold}{session}{})",
             job.pid,
             minutes(job.since),
             if orphan { ", started by a process that has ended" } else { "" }
@@ -906,25 +973,60 @@ fn backfill(repo: &Repo, line: &[(String, Job)], busy: &[Job], count: usize, pas
         })
         .max();
     // Leave headroom for variance. For unknown/overdue blockers allow
-    // only very short proven commands, never a guess from another command.
+    // only proven short commands or a short explicit runtime cap.
     let limit = window.map_or(10, |s| (s.saturating_mul(2) / 3).min(60));
     line.iter().position(|(_, j)| {
-        !j.exclusive
-            && j.max_hold.is_some()
-            && !j.key.is_empty()
-            && past
-                .iter()
-                .rev()
-                .filter(|p| p.key == j.key)
-                .take(5)
-                .map(|p| if p.code == 0 { p.seconds.max(1) } else { u64::MAX })
-                .max()
-                .is_some_and(|s| s <= limit)
+        !j.exclusive && j.class == Class::Short && j.max_hold.is_some_and(|h| h <= limit)
+            || !j.exclusive
+                && j.class == Class::Ordinary
+                && j.max_hold.is_some()
+                && !j.key.is_empty()
+                && past
+                    .iter()
+                    .rev()
+                    .filter(|p| p.key == j.key)
+                    .take(5)
+                    .map(|p| if p.code == 0 { p.seconds.max(1) } else { u64::MAX })
+                    .max()
+                    .is_some_and(|s| s <= limit)
     })
+}
+
+// Always allow the first compile. Leave room for a small job on larger
+// machines and halve concurrency under CPU or memory pressure.
+fn heavy_limit(count: usize, pressure: bool) -> usize {
+    if pressure {
+        (count / 2).max(1)
+    } else if count >= 3 {
+        count - 1
+    } else {
+        count
+    }
+}
+
+fn constrained(class: Class) -> bool {
+    matches!(class, Class::Heavy | Class::LowContention)
+}
+
+fn admission(line: &[(String, Job)], busy: &[Job], count: usize, pressure: bool) -> Option<usize> {
+    let head = line.first()?.1.class;
+    let running = busy.iter().filter(|j| constrained(j.class)).count();
+    let limit = if head == Class::LowContention || busy.iter().any(|j| j.class == Class::LowContention) {
+        1
+    } else {
+        heavy_limit(count, pressure)
+    };
+    if !constrained(head) || running < limit {
+        return Some(0);
+    }
+    // Do not bypass a timing or start another compiler before the head.
+    line.iter().take_while(|(_, j)| !j.exclusive).position(|(_, j)| !constrained(j.class))
 }
 
 fn dispatch(repo: &Repo, job: &Job, prefer: Option<usize>) -> Result<Vec<Slot>> {
     let count = repo.build_slots();
+    let mut counters = None;
+    crate::procs::pressure(&mut counters);
     let mut ticket = {
         let _turn = acquire_quiet(repo, DISPATCH_LOCK)?;
         if job.exclusive {
@@ -940,6 +1042,7 @@ fn dispatch(repo: &Repo, job: &Job, prefer: Option<usize>) -> Result<Vec<Slot>> 
     // A long queue must not reparse thousands of history lines at every poll.
     let mut recent = None;
     loop {
+        let pressure = crate::procs::pressure(&mut counters);
         let turn = acquire_quiet(repo, DISPATCH_LOCK)?;
         let line = waiting(repo);
         let Some(place) = line.iter().position(|(name, _)| *name == ticket.name) else {
@@ -956,7 +1059,9 @@ fn dispatch(repo: &Repo, job: &Job, prefer: Option<usize>) -> Result<Vec<Slot>> 
         if could_fill && (recent.is_none() || due) {
             recent = Some(history(repo));
         }
-        if place == 0 || (could_fill && backfill(repo, &line, &busy, count, recent.as_deref().unwrap_or_default()) == Some(place)) {
+        if admission(&line, &busy, count, pressure) == Some(place)
+            || (could_fill && backfill(repo, &line, &busy, count, recent.as_deref().unwrap_or_default()) == Some(place))
+        {
             if let Some(guard) = barrier(repo, job.exclusive)? {
                 let mut started = job.clone();
                 started.since = now_unix();
@@ -971,7 +1076,7 @@ fn dispatch(repo: &Repo, job: &Job, prefer: Option<usize>) -> Result<Vec<Slot>> 
                     }
                 }
                 if slots.len() == need {
-                    if place > 0 {
+                    if could_fill {
                         let file = slots_dir(repo).join("backfill");
                         let head = &line[0].0;
                         let n = filled(repo, head) + 1;
@@ -992,7 +1097,19 @@ fn dispatch(repo: &Repo, job: &Job, prefer: Option<usize>) -> Result<Vec<Slot>> 
         drop(turn);
         if due {
             last_told = Some(std::time::Instant::now());
-            let eta = estimate_wait(&busy, &line, &ticket.name, count, &history(repo)).unwrap_or_default();
+            let eta = if constrained(line[0].1.class) && admission(&line, &busy, count, pressure) != Some(0) {
+                if line[0].1.class == Class::LowContention || busy.iter().any(|j| j.class == Class::LowContention) {
+                    ", waiting for low contention".to_string()
+                } else {
+                    format!(
+                        ", compile limit {}{}",
+                        heavy_limit(count, pressure),
+                        if pressure { " under CPU or RAM pressure" } else { " (space reserved for lighter work)" }
+                    )
+                }
+            } else {
+                estimate_wait(&busy, &line, &ticket.name, count, &history(repo)).unwrap_or_default()
+            };
             let wants = if job.exclusive { "all build slots" } else { "a build slot" };
             eprintln!(
                 "crosstalk: waiting for {wants}, {place} ahead of you in line{eta}. Running: {}. `xt build --queue` shows the line.",
@@ -1003,12 +1120,79 @@ fn dispatch(repo: &Repo, job: &Job, prefer: Option<usize>) -> Result<Vec<Slot>> 
     }
 }
 
-pub fn acquire_all(repo: &Repo, who: &str, what: &str, max_hold: Option<Duration>) -> Result<Vec<Slot>> {
-    let mut job = Job::new(who, what);
-    job.exclusive = true;
+fn worthwhile(cold: Option<u64>, warm: Option<u64>, wait: u64) -> bool {
+    wait <= 15 && cold.zip(warm).is_some_and(|(c, w)| w.saturating_add(wait) < c)
+}
+
+/// Compare estimated finish times before joining the line. Never hold a
+/// ticket, slot or dispatch lock while waiting for a locality preference.
+pub fn compatible(repo: &Repo, job: &Job) -> Vec<usize> {
+    let Some(key) = &job.affinity else { return vec![] };
+    let past = history(repo);
+    let mut matches = vec![];
+    let mut new = vec![];
+    let mut reused = vec![];
+    for p in past.iter().rev().filter(|p| p.code == 0 && p.affinity.as_ref() == Some(key)) {
+        if let Some(i) = p.slot.filter(|i| *i < repo.build_slots()) {
+            if !matches.contains(&i) && crate::warm::folder(repo, i).join("target").is_dir() {
+                matches.push(i);
+            }
+        }
+        let sample = if p.reused { &mut reused } else { &mut new };
+        if sample.len() < 5 {
+            sample.push(p.seconds);
+        }
+    }
+    let cold = median(new);
+    let warm = median(reused);
+    let busy = |i| {
+        let f = open(slots_dir(repo).join(format!("{i}.lock"))).ok()?;
+        if f.try_lock().is_ok() {
+            return None;
+        }
+        read_job(&slots_dir(repo).join(format!("{i}.json")))
+    };
+    matches.sort_by_cached_key(|&i| busy(i).is_some());
+    if job.exclusive || job.class == Class::Short || matches.is_empty() || matches.len() == repo.build_slots() {
+        return matches;
+    }
+    let load = load_now(repo);
+    let mut best = None;
+    for &i in &matches {
+        let Some(blocker) = busy(i) else { return matches };
+        if blocker.exclusive {
+            return matches;
+        }
+        if let (Some(left), false) = remaining_of(&blocker, &past, now_unix(), load) {
+            if worthwhile(cold, warm, left) && best.is_none_or(|(t, _)| t > left) {
+                best = Some((left, i));
+            }
+        }
+    }
+    if let Some((t, i)) = best.filter(|_| waiting(repo).is_empty()) {
+        eprintln!(
+            "crosstalk: waiting up to {t}s for slot {i}. Estimated completion in {} warm or {} cold",
+            span(t + warm.unwrap()),
+            span(cold.unwrap())
+        );
+        let start = std::time::Instant::now();
+        while start.elapsed().as_secs() < t && busy(i).is_some() && waiting(repo).is_empty() {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        matches.sort_by_cached_key(|&s| busy(s).is_some());
+    }
+    matches
+}
+
+pub fn acquire_build(
+    repo: &Repo,
+    job: &mut Job,
+    prefer: Option<usize>,
+    max_hold: Option<Duration>,
+) -> Result<Vec<Slot>> {
     job.max_hold = max_hold.map(|d| d.as_secs());
     job.lease = job.max_hold.is_some() && leased();
-    dispatch(repo, &job, None)
+    dispatch(repo, job, prefer)
 }
 
 pub fn acquire_slot(repo: &Repo, who: &str, what: &str) -> Result<Slot> {
@@ -1418,6 +1602,36 @@ mod tests {
     }
 
     #[test]
+    fn wait_for_locality_only_when_it_saves_time() {
+        assert!(worthwhile(Some(120), Some(25), 10));
+        assert!(!worthwhile(Some(30), Some(25), 10));
+        assert!(!worthwhile(Some(120), Some(25), 30));
+        assert!(!worthwhile(Some(120), None, 1));
+    }
+
+    #[test]
+    fn reserved_capacity_obeys_the_exclusive_barrier() {
+        let mut build = Job::new("a", "cargo build");
+        build.class = Class::Heavy;
+        let light = Job::new("b", "echo");
+        let mut timing = Job::new("c", "bench");
+        timing.exclusive = true;
+        let mut line = vec![("1".into(), build.clone()), ("2".into(), light)];
+        let busy = vec![build.clone(), build];
+        assert_eq!(admission(&line, &busy, 4, false), Some(0));
+        assert_eq!(admission(&line, &busy, 4, true), Some(1));
+        assert_eq!(admission(&line, &busy, 3, false), Some(1));
+        line.insert(1, ("t".into(), timing));
+        assert_eq!(admission(&line, &busy, 3, false), None);
+        assert_eq!(admission(&line, &[], 1, true), Some(0));
+        line[0].1.class = Class::LowContention;
+        assert_eq!(admission(&line, &busy, 6, false), None);
+        let low = line[0].1.clone();
+        line[0].1.class = Class::Heavy;
+        assert_eq!(admission(&line, &[low], 6, false), None);
+    }
+
+    #[test]
     fn lengths_of_time_are_read_as_typed() {
         assert_eq!(parse_duration("90").unwrap(), Duration::from_secs(90));
         assert_eq!(parse_duration("90s").unwrap(), Duration::from_secs(90));
@@ -1458,6 +1672,9 @@ mod tests {
             session: None,
             max_hold,
             lease: false,
+            affinity: None,
+            reused: false,
+            class: Class::Ordinary,
             key: String::new(),
         };
         let busy = vec![
@@ -1472,7 +1689,7 @@ mod tests {
         let waiter = make(99, "other", "cargo test", false, None);
         let line = vec![("001-99".to_string(), waiter)];
         let eta = estimate_wait(&busy, &line, "001-99", 4, &[]).expect("max-hold gives an upper-bound estimate");
-        assert!(eta.contains("starts within") && eta.contains("max-hold"), "{eta}");
+        assert!(!eta.contains("starts within") && eta.contains("max-hold"), "{eta}");
     }
 
     #[test]
@@ -1503,6 +1720,9 @@ mod tests {
             session: None,
             max_hold: None,
             lease: false,
+            affinity: None,
+            reused: false,
+            class: Class::Ordinary,
             key: String::new(),
         };
         // It usually takes 30 s and has run for 60: nothing says when it ends.

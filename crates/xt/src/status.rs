@@ -54,6 +54,7 @@ pub struct WireStatus {
     /// Paths on the seed list that it does not have (`xt wire seed`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub seed_missing: Vec<String>,
+    pub seed_changed: Option<usize>,
     /// Git refuses to work in it, and why.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refused: Option<String>,
@@ -267,14 +268,18 @@ pub fn gather(repo: &Repo, cwd: &Path, quick: bool) -> Result<Report> {
                     let clean = exists && refused.is_none() && uncommitted == 0 && ahead == 0;
                     let landed = clean
                         && landings.iter().any(|r| r.wire == w.name && r.state == "landed" && r.when_unix >= created);
+                    let seed_changed = record
+                        .filter(|r| r.seeded.is_some() && exists && !quick)
+                        .map(|r| crate::seed::changed(repo, r).len());
                     WireStatus {
+                        seed_changed,
                         in_use,
                         in_use_harmless: used.as_ref().is_some_and(|u| u.harmless()),
                         in_use_by: used.as_ref().map(|u| u.describe()),
                         holders: used.map(|u| u.holders).unwrap_or_default(),
                         from,
                         landed,
-                        removable: clean && !held && w.kind == "wire",
+                        removable: clean && !quick && !held && w.kind == "wire" && seed_changed.unwrap_or(0) == 0,
                         queued: record.is_some_and(|r| r.remove_when_free.is_some()),
                         owns,
                         scratch,
@@ -365,7 +370,7 @@ pub fn gather(repo: &Repo, cwd: &Path, quick: bool) -> Result<Report> {
         measured_unix,
         largest_measured_unix,
         largest,
-        seed: (!repo.cfg.seed.is_empty()).then(|| crate::seed::describe_state(repo, seed_state.as_ref())),
+        seed: (!repo.cfg.seed.is_empty()).then(|| crate::seed::summary(repo, seed_state.as_ref())),
         update_available: crate::update::available(),
         main_behind: crate::mainfollow::behind_line(repo),
         being_made: crate::wire::making_lines(repo),
@@ -473,6 +478,12 @@ pub fn render(report: &Report, all: bool) -> String {
         }
         if let Some(why) = &w.refused {
             out.push_str(&format!("      {indent}{why}\n"));
+        }
+        if let Some(n) = w.seed_changed.filter(|n| *n > 0) {
+            out.push_str(&format!(
+                "      {indent}{n} changed seeded file(s). Review with `xt wire drop {} --dry-run` before removal.\n",
+                w.name
+            ));
         }
         if !w.seed_missing.is_empty() {
             out.push_str(&format!(

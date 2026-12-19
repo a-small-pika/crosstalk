@@ -2667,6 +2667,7 @@ pub struct DropOptions {
     pub scratch: Option<bool>,
     /// Look for every link inside the wire, for a dry run to list.
     pub list_links: bool,
+    pub verbose: bool,
 }
 
 impl DropPlan {
@@ -2682,7 +2683,7 @@ impl DropPlan {
 
 /// Every link under `root`, without following any: a junction or symbolic
 /// link is a leaf here, as it is to the removal.
-fn links_in(root: &Path, linked: &[String]) -> Vec<LinkFound> {
+fn links_in(root: &Path, tree: Option<&Path>) -> Vec<LinkFound> {
     let mut out = Vec::new();
     for entry in walkdir::WalkDir::new(root).follow_links(false).min_depth(1).into_iter().filter_entry(|e| {
         !(e.depth() == 1 && e.file_name() == ".git")
@@ -2693,7 +2694,8 @@ fn links_in(root: &Path, linked: &[String]) -> Vec<LinkFound> {
         }
         let rel = entry.path().strip_prefix(root).unwrap_or(entry.path()).to_string_lossy().replace('\\', "/");
         let target = links::target(entry.path()).map(|t| t.display().to_string()).unwrap_or_else(|_| "?".into());
-        out.push(LinkFound { to_base: linked.iter().any(|l| l.trim_end_matches('/') == rel), path: rel, target });
+        let to_base = tree.is_some_and(|t| crate::procs::fold(&t.join(&rel)) == crate::procs::fold(Path::new(&target)));
+        out.push(LinkFound { to_base, path: rel, target });
     }
     out
 }
@@ -2850,6 +2852,47 @@ fn also_on(repo: &Repo, branch: &str, head: &str) -> Option<String> {
     others.first().map(|b| b.to_string())
 }
 
+// Git may already have removed .git and the registration before Windows
+// refused to remove the directory. Only resume a recorded, managed removal.
+// Never infer that any surviving file or link is disposable.
+fn drop_target(repo: &Repo, name: &str) -> Result<(Worktree, Option<WireRecord>)> {
+    if let Some(r) = repo.record(name) {
+        if let Some(head) = r.removing.as_ref() {
+            if !r.path.join(".git").try_exists()? {
+                if r.adopted
+                    || r.name != name
+                    || r.path != repo.cfg.wires_root.join(dir_name(name))
+                    || links::is_link(&r.path)
+                    || links::is_link(&repo.cfg.wires_root)
+                    || fs::symlink_metadata(r.path.join(".git")).is_ok()
+                {
+                    bail!("cannot verify the interrupted removal of {name}");
+                }
+                check_empty_tree(&r.path, false)?;
+                let w = Worktree { path: r.path.clone(), head: head.clone(), branch: None, locked: false };
+                return Ok((w, Some(r)));
+            }
+        }
+    }
+    find_worktree(repo, name)
+}
+
+fn check_empty_tree(path: &Path, remove: bool) -> Result<()> {
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    for entry in walkdir::WalkDir::new(path).follow_root_links(false).follow_links(false).contents_first(true) {
+        let entry = entry?;
+        if !entry.file_type().is_dir() || links::is_link(entry.path()) {
+            bail!("interrupted removal left {} behind. Inspect or save it before retrying", entry.path().display());
+        }
+        if remove {
+            fs::remove_dir(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 /// A `git status --porcelain` line for a file that is gone.
 fn deleted_entry(line: &str) -> bool {
     let code = line.get(..2).unwrap_or("");
@@ -2859,8 +2902,22 @@ fn deleted_entry(line: &str) -> bool {
 fn plan_for(repo: &Repo, w: &Worktree, rec: &Option<WireRecord>, options: &DropOptions) -> Result<DropPlan> {
     let keep = &options.keep;
     let trunk = repo.trunk_commit()?;
-    let status = status(&w.path, &["--ignored=matching"])
-        .context("could not verify uncommitted work, so nothing was removed")?;
+    let status = if rec.as_ref().is_some_and(|r| r.removing.is_some()) && !w.path.join(".git").try_exists()? {
+        let r = rec.as_ref().unwrap();
+        if r.adopted
+            || r.path != w.path
+            || r.path != repo.cfg.wires_root.join(dir_name(&r.name))
+            || links::is_link(&repo.cfg.wires_root)
+            || links::is_link(&w.path)
+            || r.removing.as_ref() != Some(&w.head)
+        {
+            bail!("cannot verify interrupted removal at {}", w.path.display());
+        }
+        check_empty_tree(&w.path, false)?;
+        String::new()
+    } else {
+        status(&w.path, &["--ignored=matching"]).context("could not verify uncommitted work, so nothing was removed")?
+    };
     // A removal that stopped part way deleted these files itself: finishing
     // it is no reason to keep, or save, them.
     let resuming = rec.as_ref().and_then(|r| r.removing.as_deref()).is_some_and(|at| at == w.head);
@@ -2920,7 +2977,13 @@ fn plan_for(repo: &Repo, w: &Worktree, rec: &Option<WireRecord>, options: &DropO
     };
     let keep_limit = repo.cfg.keep_limit();
     let links = match options.list_links {
-        true => links_in(&w.path, &rec.as_ref().map(|r| r.linked.clone()).unwrap_or_default()),
+        true => {
+            let tree = rec
+                .as_ref()
+                .and_then(|r| r.base.get(..16))
+                .map(|id| repo.cfg.xt_dir.join("base").join(id).join("tree"));
+            links_in(&w.path, tree.as_deref())
+        }
         false => Vec::new(),
     };
     let scratch: Vec<ScratchFound> = rec
@@ -2963,7 +3026,7 @@ fn plan_for(repo: &Repo, w: &Worktree, rec: &Option<WireRecord>, options: &DropO
 
 /// What `drop_wire` would do. Changes nothing.
 pub fn drop_plan(repo: &Repo, name_or_path: &str, options: &DropOptions) -> Result<DropPlan> {
-    let (w, rec) = find_worktree(repo, name_or_path)?;
+    let (w, rec) = drop_target(repo, name_or_path)?;
     plan_for(repo, &w, &rec, options)
 }
 
@@ -3069,7 +3132,10 @@ pub fn describe_plan(p: &DropPlan, options: &DropOptions) -> String {
                 to_base.iter().take(8).map(|l| l.path.as_str()).collect::<Vec<_>>().join(", ")
             ));
         }
-        for l in &other {
+        if !to_base.is_empty() && !options.verbose {
+            out.push_str("  Use --verbose for every routine link.\n");
+        }
+        for l in other.into_iter().chain(to_base.into_iter().filter(|_| options.verbose)) {
             out.push_str(&format!("  Link {} -> {}: unlinked, not followed.\n", l.path, l.target));
         }
         if p.links.is_empty() {
@@ -3225,7 +3291,7 @@ pub fn group_of(repo: &Repo, name: &str) -> Vec<String> {
 pub fn drop_wire_with(repo: &Repo, name_or_path: &str, options: &DropOptions) -> Result<Dropped> {
     // Two removers of one wire take turns: a person's `xt wire drop` and the
     // removal that waits for a landed wire to be free.
-    let (w, rec) = find_worktree(repo, name_or_path)?;
+    let (w, rec) = drop_target(repo, name_or_path)?;
     let name = rec.as_ref().map(|r| r.name.clone()).unwrap_or_else(|| {
         w.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
     });
@@ -3235,7 +3301,7 @@ pub fn drop_wire_with(repo: &Repo, name_or_path: &str, options: &DropOptions) ->
 
 fn drop_wire_unturned(repo: &Repo, name_or_path: &str, options: &DropOptions) -> Result<Dropped> {
     let force = options.force;
-    let (w, rec) = find_worktree(repo, name_or_path)?;
+    let (w, rec) = drop_target(repo, name_or_path)?;
     let mut plan = plan_for(repo, &w, &rec, options)?;
     if plan.keep_too_large {
         bail!(
@@ -3344,13 +3410,20 @@ fn drop_wire_unturned(repo: &Repo, name_or_path: &str, options: &DropOptions) ->
     let (room_before, file_before) = (room(), file_size());
     // From here files go. Should that stop part way, the next removal
     // finishes it, rather than taking the deletions for work to keep.
-    if let Some(rec) = &rec {
-        let mut marked = rec.clone();
-        marked.removing = Some(git(&w.path, ["rev-parse", "HEAD"]).unwrap_or_else(|_| w.head.clone()));
-        let _ = repo.save_record(&marked);
+    if rec.as_ref().is_some_and(|r| r.removing.is_some()) && !w.path.join(".git").try_exists()? {
+        check_empty_tree(&w.path, true)?;
+        if worktrees(&repo.main)?.iter().any(|t| same_path(&t.path, &w.path)) {
+            git(&repo.main, ["worktree", "remove", "--force", "--force", &w.path.to_string_lossy()])?;
+        }
+    } else {
+        if let Some(rec) = &rec {
+            let mut marked = rec.clone();
+            marked.removing = Some(git(&w.path, ["rev-parse", "HEAD"]).unwrap_or_else(|_| w.head.clone()));
+            repo.save_record(&marked)?;
+        }
+        // Links are removed as links, so that nothing can follow one into the base.
+        remove_worktree(repo, &w.path)?;
     }
-    // Links are removed as links, so that nothing can follow one into the base.
-    remove_worktree(repo, &w.path)?;
     // Delete scratch folders only after the wire itself has been removed, so a
     // failed drop never leaves the wire registered with its scratch gone.
     let mut scratch_deleted = Vec::new();

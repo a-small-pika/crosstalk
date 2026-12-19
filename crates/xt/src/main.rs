@@ -1,3 +1,4 @@
+mod artifact;
 mod base;
 mod budget;
 mod cache;
@@ -92,6 +93,7 @@ fn views_for(cmd: Option<&Cmd>) -> Result<tui::Start> {
         Some(Cmd::Note { cmd: NoteCmd::Show { topic } }) => on(Tab::Notes, topic),
         Some(Cmd::Feedback { cmd: FeedbackCmd::List { all } }) => Ok(Start { tab: Tab::Feedback, select: None, all: *all }),
         Some(Cmd::Feedback { cmd: FeedbackCmd::Show { id } }) => on(Tab::Feedback, id),
+        Some(Cmd::Plug { queue: true, .. }) => at(Tab::Landings),
         Some(Cmd::Build { queue: true, .. }) => at(Tab::Builds),
         Some(_) => bail!(
             "`--interactive` shows views of what is there; this command does something, and runs without it. \
@@ -295,6 +297,9 @@ enum Cmd {
         /// handle-table scans, and cross-wire overlap checks.
         #[arg(long)]
         quick: bool,
+        /// Expand the complete seed list.
+        #[arg(long)]
+        verbose: bool,
     },
     /// Create, list or remove wires.
     Wire {
@@ -304,6 +309,9 @@ enum Cmd {
     /// Merge this wire onto trunk, run the checks, and land it if they pass.
     /// A wire that landed is then removed, or as soon as nothing uses it.
     Plug {
+        /// Show running and waiting plugs in order, without landing anything.
+        #[arg(long, conflicts_with_all = ["keep_wire","checks","retries","evidence","evidence_note","dry_run","with","run_checks"])]
+        queue: bool,
         /// Keep the wire after it lands.
         #[arg(long)]
         keep_wire: bool,
@@ -414,6 +422,15 @@ enum Cmd {
         /// runs: for timings. It waits its turn, then for running builds to end.
         #[arg(long)]
         exclusive: bool,
+        /// A short command. Enforces a maximum runtime of ten seconds.
+        #[arg(long, conflicts_with_all = ["heavy","exclusive","warm_up","queue","trim","trim_all"])]
+        short: bool,
+        /// Apply the compile concurrency limit to a script or other heavy job.
+        #[arg(long, conflicts_with_all = ["exclusive","warm_up","queue","trim","trim_all"])]
+        heavy: bool,
+        /// Run beside light commands only. Use --exclusive for timings.
+        #[arg(long,conflicts_with_all=["short","heavy","exclusive","warm_up","queue","trim","trim_all"])]
+        low_contention: bool,
         /// Stop the command if it is still running after this long, as 90s,
         /// 10m or 2h. It then exits with 124. Without it, the build has a
         /// lease: three times its command's usual time and 10 minutes more
@@ -458,6 +475,9 @@ enum Cmd {
         /// you need to keep or run.
         #[arg(long, value_name = "PATH[=TO]")]
         take: Vec<String>,
+        /// Allow replacing an existing generated folder with --take.
+        #[arg(long, requires = "take")]
+        replace: bool,
         #[arg(trailing_var_arg = true, required_unless_present_any = ["queue", "trim", "trim_all"])]
         command: Vec<String>,
     },
@@ -671,6 +691,9 @@ enum WireCmd {
         /// 4 when the removal would be refused.
         #[arg(long)]
         dry_run: bool,
+        /// Show every routine link in a removal preview.
+        #[arg(long, requires = "dry_run")]
+        verbose: bool,
         /// Remove the wire as soon as nothing uses it: now if nothing does,
         /// else a process in the background waits for that (up to a day).
         /// New commits or uncommitted work in it keep it.
@@ -1864,7 +1887,7 @@ fn run() -> Result<i32> {
             }
         }
         Cmd::Doctor => doctor::run(&Repo::discover(&cwd)?)?,
-        Cmd::Status { all, quick } => status(&Repo::open(&cwd)?, &cwd, cli.json, all, quick)?,
+        Cmd::Status { all, quick, verbose } => status(&Repo::open(&cwd)?, &cwd, cli.json, all, quick, verbose)?,
         Cmd::Wire { cmd } => {
             let repo = Repo::open(&cwd)?;
             match cmd {
@@ -1991,6 +2014,9 @@ fn run() -> Result<i32> {
                             checks::ago(repo::now_unix().saturating_sub(c.saved_unix)),
                             c.reset
                         );
+                        for exe in cargo::restored_executables(&made.record.path) {
+                            println!("  {exe}{from}. Rebuild before running or benchmarking this wire.");
+                        }
                     }
                 }
                 WireCmd::List => {
@@ -2108,6 +2134,7 @@ fn run() -> Result<i32> {
                     }
                 }
                 WireCmd::Drop {
+                    verbose,
                     names,
                     force,
                     keep,
@@ -2162,6 +2189,7 @@ fn run() -> Result<i32> {
                         allow_large_keep,
                         scratch,
                         list_links: dry_run,
+                        verbose,
                     };
                     if dry_run {
                         let mut plans = Vec::new();
@@ -2342,8 +2370,16 @@ fn run() -> Result<i32> {
                 Err(why) => println!("Nothing run: {why}."),
             }
         }
-        Cmd::Plug { keep_wire, checks, retries, evidence, evidence_note, dry_run, with, run_checks } => {
+        Cmd::Plug { queue, keep_wire, checks, retries, evidence, evidence_note, dry_run, with, run_checks } => {
             let repo = Repo::open(&cwd)?;
+            if queue {
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&plug::queue(&repo))?);
+                } else {
+                    print!("{}", plug::describe_queue(&repo, true));
+                }
+                return Ok(0);
+            }
             let (root, name) = here(&repo, &cwd)?;
             if dry_run {
                 let mut preview = plug::preview(&repo, &root, &name, &checks, &with)?;
@@ -2566,6 +2602,9 @@ fn run() -> Result<i32> {
         Cmd::Build {
             queue,
             exclusive,
+            short,
+            heavy,
+            low_contention,
             max_hold,
             here: in_place,
             warm: warm_asked,
@@ -2574,6 +2613,7 @@ fn run() -> Result<i32> {
             trim_all,
             repo: named_repo,
             take,
+            replace,
             command,
         } => {
             let repo = match &named_repo {
@@ -2591,6 +2631,7 @@ fn run() -> Result<i32> {
                     "" => println!("Build slots: all {} free, nobody waiting.", repo.build_slots()),
                     line => print!("{line}"),
                 }
+                print!("{}", plug::describe_queue(&repo, false));
                 print!("{}", slots::describe_locks(&repo));
                 return Ok(0);
             }
@@ -2617,8 +2658,12 @@ fn run() -> Result<i32> {
             let limit = match max_hold.as_deref().map(str::trim) {
                 Some("none" | "off") => None,
                 Some(text) => Some(slots::parse_duration(text)?),
+                None if short => Some(std::time::Duration::from_secs(10)),
                 None => slots::lease_for(&repo, &command.join(" ")),
             };
+            if short && limit.is_none_or(|d| d.is_zero() || d > std::time::Duration::from_secs(10)) {
+                anyhow::bail!("--short requires a positive --max-hold of at most 10s");
+            }
             // If this process is killed, the build must not outlive its slot.
             let tie = procs::Tie::new();
             if warm_up {
@@ -2633,24 +2678,58 @@ fn run() -> Result<i32> {
             let who = wire_here.as_ref().map(|(_, n)| n.clone()).unwrap_or_else(|| "main".into());
             // Cargo from a wire builds in the slot's warm folder, when the repository says so.
             let warm = !in_place && wire_here.is_some() && (warm_asked || warm::wanted(&repo, &command));
-            let prefer = if warm { warm::last_slot(&repo, &who) } else { None };
+            let plan = artifact::plan(&cwd, &take, replace, warm)?;
+            let last = if warm { warm::last_slot(&repo, &who) } else { None };
             let asked = std::time::Instant::now();
-            let held = match exclusive {
-                true => slots::acquire_all(&repo, &who, &command.join(" "), limit)?,
-                false => vec![slots::acquire_slot_with(&repo, &who, &command.join(" "), prefer, limit)?],
+            // Caller's `CARGO_TARGET_DIR`: kept when running in the wire itself
+            // and pointing inside this wire; otherwise cleared with a note so
+            // the caller is never surprised.
+            let caller_target = std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty());
+            let keep_target_dir = match (&caller_target, warm, &wire_here) {
+                (Some(val), false, Some((root, _))) => {
+                    let p = PathBuf::from(val);
+                    let abs = if p.is_absolute() { p } else { cwd.join(p) };
+                    wire::locate(&repo, &abs).is_some_and(|(r, _)| r == *root)
+                }
+                _ => false,
             };
+            let compile = cargo::compiles(&command);
+            let _target = if !warm && compile {
+                let name = cargo::target_lock(&cwd, &command, keep_target_dir);
+                Some(slots::acquire_named(&repo, &name, &who, &command.join(" "))?)
+            } else {
+                None
+            };
+            let mut job = slots::Job::new(&who, &command.join(" "));
+            job.exclusive = exclusive;
+            if short {
+                job.class = slots::Class::Short;
+            } else if low_contention {
+                job.class = slots::Class::LowContention;
+            } else if !exclusive && (heavy || compile) {
+                job.class = slots::Class::Heavy;
+            }
+            if warm && compile {
+                job.affinity = wire_here.as_ref().and_then(|(root, _)| cargo::affinity(root, &cwd, &command));
+            }
+            let compatible = slots::compatible(&repo, &job);
+            let prefer = if exclusive { None } else { compatible.first().copied().or(last) };
+            job.reused = !compatible.is_empty();
+            let held = slots::acquire_build(&repo, &mut job, prefer, limit)?;
             let waited = asked.elapsed().as_secs();
             let began = std::time::Instant::now();
             eprintln!("crosstalk: acquired {} slot(s) after {} in the queue", held.len(), slots::span(waited));
             let index = held[0].index;
+            job.reused = compatible.contains(&index);
+            if job.reused {
+                eprintln!("crosstalk: slot {index} has a history of compatible Cargo output. Cargo will verify it.");
+            }
             let at = if warm { warm::folder(&repo, index) } else { cwd.clone() };
             let cold = warm && !at.join("target").is_dir();
             let whole = command.join(" ");
             let mut budget = budget::Budget::start(&repo, index, &at, &[&whole], cold)?;
             // Kept with the run, to see afterwards how good the estimate was.
             let (said, load_then) = {
-                let mut job = slots::Job::new(&who, &command.join(" "));
-                job.exclusive = exclusive;
                 (slots::estimate_for(&repo, &job), slots::load_now(&repo))
             };
             // For `--exclusive`: monitor external CPU every second and tag the
@@ -2676,18 +2755,6 @@ fn run() -> Result<i32> {
                 others.dedup();
                 (others.len(), tie.sample())
             });
-            // Caller's `CARGO_TARGET_DIR`: kept when running in the wire itself
-            // and pointing inside this wire; otherwise cleared with a note so
-            // the caller is never surprised.
-            let caller_target = std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty());
-            let keep_target_dir = match (&caller_target, warm, &wire_here) {
-                (Some(val), false, Some((root, _))) => {
-                    let p = PathBuf::from(val);
-                    let abs = if p.is_absolute() { p } else { cwd.join(p) };
-                    wire::locate(&repo, &abs).is_some_and(|(r, _)| r == *root)
-                }
-                _ => false,
-            };
             if let Some(val) = &caller_target {
                 if !keep_target_dir {
                     eprintln!(
@@ -2729,6 +2796,8 @@ fn run() -> Result<i32> {
                         }
                         // Nothing has run yet: the build is not lost to the slot.
                         Err(e) if e.is::<warm::SlotFault>() => {
+                            job.affinity = None;
+                            job.reused = false;
                             eprintln!("crosstalk: {e}");
                             came_back = format!(" (in this wire: slot {index} was at fault)");
                             slots::run_with(
@@ -2763,18 +2832,18 @@ fn run() -> Result<i32> {
             let mut take_failed = false;
             if !take.is_empty() {
                 match code {
-                    0 => {
-                        for spec in &take {
-                            match warm::take(&ran_in, &cwd, spec, outputs.as_ref()) {
-                                Ok(done) => eprintln!("crosstalk: took {done}"),
-                                Err(e) => {
-                                    eprintln!("crosstalk: could not take {spec}: {e:#}");
-                                    code = 1;
-                                    take_failed = true;
-                                }
+                    0 => match artifact::publish(&ran_in, &plan, outputs.as_ref()) {
+                        Ok(done) => {
+                            for item in done {
+                                eprintln!("crosstalk: took {item}");
                             }
                         }
-                    }
+                        Err(e) => {
+                            eprintln!("crosstalk: could not take outputs: {e:#}");
+                            code = 1;
+                            take_failed = true;
+                        }
+                    },
                     _ => eprintln!("crosstalk: nothing taken, because the command failed: what is there is from an earlier build"),
                 }
             }
@@ -2815,8 +2884,6 @@ fn run() -> Result<i32> {
                 }
             }
             {
-                let mut job = slots::Job::new(&who, &command.join(" "));
-                job.exclusive = exclusive;
                 let outcome = slots::Outcome {
                     seconds: took,
                     code,
@@ -3288,13 +3355,17 @@ fn init(
     Ok(())
 }
 
-fn status(repo: &Repo, cwd: &Path, json: bool, all: bool, quick: bool) -> Result<()> {
-    let report = status::gather(repo, cwd, quick)?;
+fn status(repo: &Repo, cwd: &Path, json: bool, all: bool, quick: bool, verbose: bool) -> Result<()> {
+    let mut report = status::gather(repo, cwd, quick)?;
+    if (verbose || json) && report.seed.is_some() {
+        report.seed = Some(seed::describe_state(repo, seed::state(repo).as_ref()));
+    }
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         print!("{}", status::render(&report, all));
         print!("{}", slots::describe(repo));
+        print!("{}", plug::describe_queue(repo, false));
         print!("{}", slots::describe_locks(repo));
     }
     Ok(())

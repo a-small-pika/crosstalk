@@ -707,18 +707,22 @@ mod imp {
         ((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64
     }
 
-    /// The machine's busy and total CPU time, and each process's CPU time
-    /// but those in this process's job.
-    pub fn system_times() -> (u64, u64, Vec<super::ProcCpu>) {
-        let mut others = Vec::new();
+    pub fn machine() -> (u64, u64) {
         unsafe {
             let (mut idle, mut kernel, mut user): (FILETIME, FILETIME, FILETIME) = std::mem::zeroed();
             if GetSystemTimes(&mut idle, &mut kernel, &mut user) == 0 {
-                return (0, 0, others);
+                return (0, 0);
             }
-            // Kernel time includes idle time.
             let total = ticks(&kernel) + ticks(&user);
-            let busy = total.saturating_sub(ticks(&idle));
+            (total.saturating_sub(ticks(&idle)), total)
+        }
+    }
+
+    /// Busy and total CPU time, plus each process outside this job.
+    pub fn system_times() -> (u64, u64, Vec<super::ProcCpu>) {
+        let mut others = Vec::new();
+        let (busy, total) = machine();
+        unsafe {
             let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
             if snapshot != INVALID_HANDLE_VALUE {
                 let mut entry: PROCESSENTRY32W = std::mem::zeroed();
@@ -1322,6 +1326,25 @@ mod imp {
     pub fn system_times() -> (u64, u64, Vec<super::ProcCpu>) {
         (0, 0, Vec::new())
     }
+}
+
+/// Read only system counters. Never enumerate processes under the scheduler lock.
+#[cfg(windows)]
+pub fn pressure(prev: &mut Option<(u64, u64)>) -> bool {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let (busy, total) = imp::machine();
+    let cpu =
+        prev.replace((busy, total)).is_some_and(|(b, t)| total > t && busy.saturating_sub(b) >= (total - t) * 9 / 10);
+    let memory = unsafe {
+        let mut m: MEMORYSTATUSEX = std::mem::zeroed();
+        m.dwLength = std::mem::size_of_val(&m) as u32;
+        GlobalMemoryStatusEx(&mut m) != 0 && (m.dwMemoryLoad >= 90 || m.ullAvailPhys < 2 << 30)
+    };
+    cpu || memory
+}
+#[cfg(not(windows))]
+pub fn pressure(_: &mut Option<(u64, u64)>) -> bool {
+    false
 }
 
 #[cfg(test)]

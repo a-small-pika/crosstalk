@@ -356,6 +356,15 @@ pub fn failure_context(earlier: &[(&Record, &CheckRun)], wire: &str, now: u64) -
     }
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default)]
+pub struct Phases {
+    pub queue_ms: u64,
+    pub preparation_ms: u64,
+    pub slot_wait_ms: u64,
+    pub checks_ms: u64,
+    pub landing_ms: u64,
+}
+
 /// What one plug did: which commit it checked, with what, and how it ended.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Record {
@@ -379,6 +388,8 @@ pub struct Record {
     #[serde(default)]
     pub build_output: String,
     pub ms: u64,
+    #[serde(default)]
+    pub phases: Option<Phases>,
     /// What the wire was for, as its maker described it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,

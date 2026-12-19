@@ -510,3 +510,129 @@ pub fn settle_times(repo: &Repo, lane: &Path, restored: &Restored, commit: &str,
     settle_folders(lane, &changed, since, now, &mut done);
     done
 }
+
+pub fn is_cargo(cmd: &[String]) -> bool {
+    cmd.first().and_then(|c| Path::new(c).file_stem()).is_some_and(|n| n.eq_ignore_ascii_case("cargo"))
+}
+
+pub fn compiles(cmd: &[String]) -> bool {
+    is_cargo(cmd)
+        && cmd.iter().take_while(|a| *a != "--").any(|a| {
+            matches!(
+                a.as_str(),
+                "build"
+                    | "b"
+                    | "check"
+                    | "c"
+                    | "test"
+                    | "t"
+                    | "run"
+                    | "r"
+                    | "bench"
+                    | "rustc"
+                    | "clippy"
+                    | "doc"
+                    | "nextest"
+                    | "install"
+            )
+        })
+}
+
+fn option(cmd: &[String], name: &str) -> Option<String> {
+    let mut args = cmd.iter().take_while(|a| *a != "--");
+    while let Some(a) = args.next() {
+        if a == name {
+            return args.next().cloned();
+        }
+        if let Some(value) = a.strip_prefix(name).and_then(|s| s.strip_prefix('=')) {
+            return Some(value.into());
+        }
+    }
+    None
+}
+
+/// Resolve workspace/config defaults before joining the slot queue. Metadata
+/// is offline and does not build dependencies. An invalid manifest should
+/// still get Cargo's own error from the actual command.
+pub fn target_lock(cwd: &Path, cmd: &[String], keep: bool) -> String {
+    let raw = option(cmd, "--target-dir")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("CARGO_TARGET_DIR").filter(|_| keep).map(PathBuf::from))
+        .or_else(|| {
+            let mut c = std::process::Command::new(&cmd[0]);
+            c.current_dir(cwd).env_remove("CARGO_TARGET_DIR");
+            if let Some(toolchain) = cmd.get(1).filter(|s| s.starts_with('+')) {
+                c.arg(toolchain);
+            }
+            c.args(["metadata", "--offline", "--no-deps", "--format-version", "1"]);
+            for flag in ["--manifest-path", "--config"] {
+                if let Some(value) = option(cmd, flag) {
+                    c.arg(flag).arg(value);
+                }
+            }
+            let o = c.output().ok()?;
+            let meta: serde_json::Value = serde_json::from_slice(&o.stdout).ok()?;
+            Some(PathBuf::from(meta["target_directory"].as_str()?))
+        })
+        .unwrap_or_else(|| "target".into());
+    let path = std::path::absolute(cwd.join(raw)).unwrap_or_else(|_| cwd.join("target"));
+    let normalized = path
+        .ancestors()
+        .find_map(|parent| {
+            let base = parent.canonicalize().ok()?;
+            Some(base.join(path.strip_prefix(parent).ok()?))
+        })
+        .unwrap_or(path);
+    format!("cargo-target-{}", crate::slots::key_of(&crate::procs::fold(&normalized)))
+}
+
+/// A locality hint only. Cargo still validates every dependency and artifact.
+/// Include the invocation directory, toolchain, tracked dependency inputs,
+/// compilation options (including packages, features, target and profile) and
+/// local manifest changes. Exclude program arguments after the separator.
+pub fn affinity(root: &Path, cwd: &Path, cmd: &[String]) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    let mut add = |bytes: &[u8]| {
+        h.update(bytes.len().to_le_bytes());
+        h.update(bytes);
+    };
+    add(cwd.strip_prefix(root).ok()?.as_os_str().as_encoded_bytes());
+    for arg in cmd.iter().skip(1).take_while(|arg| *arg != "--") {
+        if !matches!(arg.as_str(), "--offline" | "--locked" | "--quiet" | "-q" | "--verbose" | "-v") {
+            add(arg.as_bytes());
+        }
+    }
+    for name in ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_TARGET", "RUSTUP_TOOLCHAIN", "RUSTC"] {
+        add(std::env::var_os(name).unwrap_or_default().as_encoded_bytes());
+    }
+    for path in
+        ["Cargo.lock", "Cargo.toml", ".cargo/config.toml", ".cargo/config", "rust-toolchain.toml", "rust-toolchain"]
+    {
+        add(&fs::read(root.join(path)).unwrap_or_default());
+    }
+    let tree = crate::git::git(root, ["ls-tree", "HEAD", "--", "vendor", "third_party", "third-party"]).ok()?;
+    add(tree.as_bytes());
+    let manifests = crate::git::git(root, ["ls-files", "-z", "--cached", "--", "*/Cargo.toml"]).ok()?;
+    for path in manifests.split_terminator('\0') {
+        if !path.starts_with("vendor/") && !path.starts_with("third_party/") && !path.starts_with("third-party/") {
+            add(path.as_bytes());
+            add(&fs::read(root.join(path)).unwrap_or_default());
+        }
+    }
+    Some(format!("{:x}", h.finalize())[..24].to_string())
+}
+
+pub fn restored_executables(root: &Path) -> Vec<String> {
+    let target = root.join("target");
+    walkdir::WalkDir::new(&target)
+        .min_depth(2)
+        .max_depth(3)
+        .into_iter()
+        .filter_entry(|e| !matches!(e.file_name().to_str(), Some("deps" | "incremental" | "build" | ".fingerprint")))
+        .flatten()
+        .filter(|e| e.file_type().is_file() && e.path().extension().is_some_and(|s| s.eq_ignore_ascii_case("exe")))
+        .take(12)
+        .map(|e| format!("restored executable {}", e.path().strip_prefix(root).unwrap_or(e.path()).display()))
+        .collect()
+}

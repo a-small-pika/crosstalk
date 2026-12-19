@@ -387,6 +387,20 @@ Git ignores inside them.
 
 ### The plug queue
 
+`xt plug --queue` lists live tickets in order, elapsed time, the current check
+and estimated starts. Add `--json` for a script or `-i` for the Landings view.
+`xt status`, `xt build --queue` and MCP `build_queue` include active plugs.
+A waiting plug reports position changes and updates at least every 30 seconds
+while polling. Estimates use the median of up to 15 successful plugs, excluding
+time in the plug queue. Older records supply check durations. Overdue work
+can leave the next start unknown.
+
+When earlier tickets change, a waiting plug tries their merges in the object
+store and warns about likely conflicts. If the wire changed while it waited,
+review the change and plug again. Every plug checks its merge against the trunk
+it actually gets. The Landings detail and `landings.jsonl` show milliseconds
+spent queued, preparing, waiting for a slot, running checks and landing.
+
 `xt plug` merges the wire onto trunk in a scratch worktree, the gate lane, runs every
 check there, and moves trunk only if all pass. The gate lane holds real copies of
 every file, like a build slot's folder, so a check that passes under `xt build`
@@ -771,7 +785,22 @@ it in the browser.
 `xt build -- <command>` runs a heavy command in a build slot, so agents take turns
 instead of all compiling at once. Checks use the same slots.
 
-The queue generally follows arrival order, with two exceptions described below. `xt build --queue` shows what
+Cargo compiles are heavy jobs. Use `xt build --heavy -- <command>` for a script
+that launches one. With three or more slots the scheduler reserves one for
+lighter work. Windows CPU or RAM use of at least 90%, or less than 2 GiB of
+available physical memory, limits new heavy admissions to half the slots
+(rounded down, minimum one). Running jobs keep their slots. Light jobs can
+pass a heavy waiter at the limit up to the next exclusive ticket.
+`xt build --low-contention -- <command>` avoids overlap with other heavy or
+low-contention jobs. Use it for sensitive functional tests. Use `--exclusive`
+for measurements. These classes cover builds admitted through Crosstalk.
+
+In-place Cargo compiles, including `--here`, wait on a named target lock before
+acquiring a slot. Crosstalk checks `--target-dir`, an allowed `CARGO_TARGET_DIR`
+and offline Cargo metadata in that order, falling back to the local `target`.
+Commands wrapped in a shell need their own shared lock.
+
+The queue generally follows arrival order. `xt build --queue` shows what
 is running in each slot and who is waiting, in order; `xt status` shows the same when
 anything is running or waiting, and a build that has to wait says how many are ahead
 of it. The number of slots defaults to one per 16 CPU cores, which is two on a
@@ -794,8 +823,10 @@ or check can take a slot, even if the configured slot count changes.
   waiter gets a turn first. Exclusive runs keep their order.
 - **Backfilling.** While an exclusive at the front waits on running work, idle
   slots can take short jobs, oldest eligible first. At most one fewer than the
-  number of slots may pass that exclusive. Each must have a time limit and a
-  previous run of the same command. Up to five recent runs must all have passed
+  number of slots may pass that exclusive. Use `--short` for a first-time probe.
+  It enforces a command timeout of 10 seconds, or a shorter `--max-hold`,
+  and can backfill when the limit fits the window. An ordinary backfill
+  needs a time limit and a previous run of the same command. Up to five recent runs must all have passed
   and fit within 60 seconds and two thirds of the estimated window. When the
   blocker has no remaining estimate the cutoff is 10 seconds. If a short job
   overruns, the benchmark waits for it to finish. A lease alone never opens a
@@ -1029,6 +1060,23 @@ path, which keeps its `target` from build to build, whichever wire asked:
   supply an older executable. For a custom command that reuses an existing file
   without writing it, build in the wire with `--here`. Do not copy files out of a slot's folder by
   hand: the next build there, by any wire, replaces them.
+- Before queueing, Crosstalk checks relative source and destination names,
+  existing destination types and overlaps. Paths cannot pass through links,
+  Git metadata or a parent directory. Use `--take target/debug/tool.exe=bin/`
+  to copy a file into a folder. Existing files are replaced. Replacing a
+  generated directory requires `--replace` and replaces its **entire contents**.
+  Repeat `--take` to publish a set. All outputs are verified and staged beside
+  their destinations before any replacement. On an installation error, Crosstalk
+  rolls back in reverse order and reports retained backups if recovery fails.
+  Each rename is separate. Readers can see an intermediate state and a process
+  crash can leave staging folders named `.xt-take-*`.
+- Slot selection considers successful builds with the same Cargo arguments
+  (including profile, target and feature choices), working subdirectory,
+  toolchain settings, manifests, lockfile and committed vendor tree. When
+  recent warm and cold times predict a saving, a build may wait up to 15 seconds
+  before joining an empty line for a compatible slot. Cargo still decides
+  what needs rebuilding. Rebuild executables restored from saved output
+  before relying on them as evidence for the current wire.
 - `xt build --here -- ...` builds in the wire itself; `xt build --warm -- ...` uses
   the slot's folder for one command where the setting is off. Commands other than
   `cargo` always run in the wire, `pwsh -Command cargo ...` among them, and say so.
@@ -1364,6 +1412,14 @@ none of the others:
   a lane that was merged into an integration wire loses nothing with its branch.
   Otherwise it is kept and the command says how many commits are not on trunk;
   `xt gc` deletes it later, once trunk has them.
+- `xt status --verbose` expands the seed list. Full status flags changed
+  seeded inputs. Quick status skips this check and omits removal advice.
+  Drop previews summarize routine links into a wire's own base and always
+  name unusual links. `--dry-run --verbose` lists them all.
+- If Git removed the worktree metadata before Windows released the folder,
+  retry `xt wire drop <name> --when-free`. Recovery requires a recorded removal
+  at the original managed path. It only removes empty directories. Inspect
+  any remaining files or links first. The branch is kept for later inspection.
 - `--dry-run` reports all of this and changes nothing. It uses the same in-use check
   as the removal itself, and exits with 4 when a removal would be refused, so a
   script can tell. `--dry-run --json` carries `"blocked": true` or `false`, and the
@@ -1635,7 +1691,7 @@ and letter works with the existing settings; bases are rebuilt when next needed.
 
 | Command | What it does |
 |---|---|
-| `xt --interactive` (`-i`) | Shows the wires, tasks, notes, feedback, builds and landings as views to scroll, filter and open with the keys or the mouse. With `status`, `wire list`, `task list`/`show`, `note list`/`show`, `feedback list`/`show` or `build --queue`, opens there |
+| `xt --interactive` (`-i`) | Shows the wires, tasks, notes, feedback, builds and landings as views to scroll, filter and open with the keys or the mouse. With `status`, `wire list`, `task list`/`show`, `note list`/`show`, `feedback list`/`show` `build --queue` or `plug --queue`, opens there |
 | `xt init [options]` | Sets up a repository, or changes its settings. `--check`, `--check-when`, `--add-check`, `--add-check-when`, `--remove-check <n or command>`, `--check-order fastest\|given`, `--own`, `--add-own`, `--remove-own`, `--keep`, `--keep-limit-gb`, `--seed`, `--cache-dir <folder or none>`, `--feedback on\|off`; `--show` prints the setup as one command |
 | `xt agents install` / `print` / `instructions` / `guide` | Connects agents, shows the hook settings, prints the `AGENTS.md` section, or prints the details for agents. `--mcp`, `--antigravity`, `--instructions`, `--shared`, `--refresh` (refreshes existing integrations and every existing wire in place) |
 | `xt wire new <name>` | Creates a wire, saying each stage as it goes. `--description "<8 to 32 words>"`, `--from <wire, branch or commit>`, `--carry <path>`, `--own <path>`, `--verify`, `--full`, `--no-build-output`, `--light` (no build output and no seed list) |
@@ -1648,14 +1704,14 @@ and letter works with the existing settings; bases are rebuilt when next needed.
 | `xt wire trim [<name>...]` | Removes build output that is cheap to make again |
 | `xt wire migrate <name>` | Moves an adopted worktree onto the wires' volume. `--keep <pattern>`, `--dry-run` |
 | `xt wire ready ["<what it waits for>"]` | Marks a wire as finished and waiting for a review or go-ahead; `xt status` shows it. `--clear`, `--wire <name>` |
-| `xt plug` | Merges the wire onto trunk, runs the checks, lands it if they pass, then removes the wire. `--keep-wire`, `--check <command>`, `--retries <n>`, `--evidence <file>`, `--evidence-note "<text>"`; `--dry-run` says what would run, which changed files no check covers and which ready wires change the same files, with `--with <wire>` to merge others first and `--run-checks` to run the checks on the result |
+| `xt plug` | `--queue` lists live plugs. Merges the wire onto trunk, runs the checks, lands it if they pass, then removes the wire. `--keep-wire`, `--check <command>`, `--retries <n>`, `--evidence <file>`, `--evidence-note "<text>"`; `--dry-run` says what would run, which changed files no check covers and which ready wires change the same files, with `--with <wire>` to merge others first and `--run-checks` to run the checks on the result |
 | `xt evidence add <file>...` / `list` | Keeps files, or a note (`--note "<text>"`), with a landing as evidence, or lists them. In a wire they wait with it and go with its landing. `--landing <last, commit or wire>`, `--all` |
 | `xt check` | Runs the trunk checks against trunk. `--if-due` |
 | `xt cache` | What the shared Rust compile cache holds, and how often it saved a compile. `--trim` removes what no wire can use (and the least recently used when the volume is short); `--clear` |
 | `xt whoami` | Shows, or with `--model`, `--session`, `--transcript` keeps, who is recorded as writing. `--env` prints `XT_*` lines |
 | `xt sync` | Merges the latest trunk into the wire; in the main folder, brings the folder up to trunk. `--from <wire, branch or commit>` merges that instead |
 | `xt own <path>...` | Makes protected paths editable. `--deep`, `--for <ref>` |
-| `xt build -- <command>` | Runs a command in a build slot with fair turns and short-job backfilling; with warm builds on, `cargo` from a wire runs in the slot's warm folder, and `--take <path>[=<where>]` copies a built file into the wire. Ends with a line saying how the command ended and naming the files copied back into the wire. `--queue` shows the line with time estimates; `--exclusive` takes every slot and reports other processes' load; `--max-hold <time>` stops a command that runs too long, and without it a lease from the command's usual time stops one that hangs (`--max-hold none`: no limit); `--here`, `--warm`, `--warm-up`; `--trim` and `--trim-all` trim the slots' warm folders; `--repo <folder>` from outside the repository |
+| `xt build -- <command>` | Options include `--heavy`, `--short`, `--low-contention` and `--replace` for output folders. Runs a command in a build slot with fair turns and short-job backfilling; with warm builds on, `cargo` from a wire runs in the slot's warm folder, and `--take <path>[=<where>]` copies a built file into the wire. Ends with a line saying how the command ended and naming the files copied back into the wire. `--queue` shows the line with time estimates; `--exclusive` takes every slot and reports other processes' load; `--max-hold <time>` stops a command that runs too long, and without it a lease from the command's usual time stops one that hangs (`--max-hold none`: no limit); `--here`, `--warm`, `--warm-up`; `--trim` and `--trim-all` trim the slots' warm folders; `--repo <folder>` from outside the repository |
 | `xt lock <name> -- <command>` | Runs a command while holding a named lock |
 | `xt search <words>` | Finds words and declared names in trunk, every wire and the notes. `--what`, `--in`, `--limit` |
 | `xt index` | Brings the search index up to date and shows what it holds. `--rebuild`, `--skipped` |

@@ -1000,7 +1000,7 @@ pub fn context_for(cwd: &Path, model_known: bool) -> Option<String> {
             ),
         };
         if !compact {
-            text.push_str(" Use `xt build --queue` for wait estimates. Short jobs may run while a timing waits. If disk space is short, use `xt wire trim` in a finished wire or ask the owner for shared cleanup.");
+            text.push_str(" Use `xt plug --queue` for landing order and `xt build --queue` for estimates. Use --short only for commands that can stop after 10s, --heavy for compiler scripts or --low-contention for sensitive tests. Check --take destinations first. Use --replace only for disposable output folders. Expand seed and drop previews with --verbose. If disk space is short, use `xt wire trim` in a finished wire or ask the owner for shared cleanup.");
         }
         if !rec.checks.is_empty() {
             text.push_str(&format!(" This wire's plug also runs: {}.", rec.checks.join("; ")));
@@ -1446,7 +1446,11 @@ its own branch that shares disk space with the others. Work reaches trunk only t
 - Share the machine: heavy builds and test suites as `xt build -- <command>` (quick
   commands directly), with nothing piped after it: its last line says how it ended.
   Use `xt build --exclusive -- <command>` for timings. Short builds can run while it
-  waits for every slot. For shared tools use `xt lock <name> -- <command>`.
+  waits for every slot. Use `xt build --short -- <command>` only with a 10s timeout,
+  `--heavy` for compiler scripts or `--low-contention` for sensitive tests. Repeat
+  `--take` for a set of outputs. Use `--replace` only for disposable folders.
+  See `xt plug --queue` for progress, `xt status --verbose` for seeds and
+  `xt wire drop <name> --dry-run --verbose` for all links. For shared tools use `xt lock <name> -- <command>`.
   If the disk budget is short, trim your finished wire with `xt wire trim`.
 - If a write is refused inside a wire, or a program refuses a file it reaches through a
   link, run `xt own <path>` (`--deep` for a folder). Before a `git cherry-pick`, `merge`,
@@ -1615,6 +1619,15 @@ that shares disk space with the others. Finished work reaches trunk only through
   A pipe (`xt build ... | tail`) gives the command the pipe's exit code, so a failed
   build looks like a success, and `head` cuts that last line. To keep the output
   short, send it to a file and read the end.
+- `xt plug --queue` shows ordered wires, stages and estimated starts. A conflict
+  forecast is advisory. Every landing still needs its actual merge and checks.
+  Use `xt status --verbose` and `xt wire drop <name> --dry-run --verbose` for full lists.
+- Cargo compiles automatically count as heavy. Use `xt build --heavy -- <command>`
+  for scripts that compile. Use `--low-contention` to run beside light commands
+  only, or `--short` for probes that can be stopped after 10 seconds. Use
+  repeated `--take` to stage related artifacts together. A destination ending
+  in / receives a file under its original name. `--replace` allows a whole
+  existing generated folder to be replaced. Rebuild restored executables.
 - `xt build --queue` also says how long each build usually takes and when each waiter
   should start, from earlier runs of the same command: decide from it whether to wait
   or do something else first.

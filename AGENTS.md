@@ -51,7 +51,7 @@ Built:
   by working folder, program, open files from the handle table (`procs::open_under`)
   and command line, with its agent session read from its environment
   (`procs::session_of`), and can stop the orphaned ones; it unlinks links and never
-  follows them, listing each in the dry run (`links_in`), and asks about the wire's
+  follows them, summarizing base links unless `--dry-run --verbose` is used (`links_in`), and asks about the wire's
   scratch folders, marks the record `removing` before it deletes so that a retry
   finishes the removal, and with `--when-free` removes the wire once nothing uses
   it (`landed::remove_when_free`); Crosstalk's own waits to remove a wire and what
@@ -71,7 +71,9 @@ Built:
   rename-and-replace, and automatic in-place `agents install --refresh` across the repo
   and every existing wire without touching work; `install.ps1` for fresh or in-place
   PowerShell installs).
-- **Merging:** `xt plug` (the queue, checks with a time limit, checks limited to
+- **Merging:** `xt plug --queue` (ordered, locked tickets in `plug-line`, progress,
+  advisory forecasts, estimated starts and Landings view, phase times in
+  `checks::Phases`), `xt plug` (the queue, checks with a time limit, checks limited to
   paths with `--check-when`, a record of what each plug ran in `checks.rs`, trunk at
   `refs/crosstalk/trunk` standing for one recorded branch, which follows it, as
   does the plugged wire; then the wire is removed, or marked and removed by a
@@ -109,6 +111,9 @@ Built:
   `slots::waiting` gives an ordinary waiter a turn between timings and
   `slots::backfill` admits a bounded number of short jobs while a timing waits.
   `slots::Forecast` tracks typical durations and lease limits separately.
+  `--short` caps runtime at 10 seconds. `slots::admission` handles heavy Cargo
+  builds, `--heavy` wrappers and `--low-contention` under CPU and memory pressure.
+  `cargo::target_lock` serializes in-place compiles before slot acquisition.
   `xt lock` (named
   locks), `golden save` (Cargo build output for new
   wires). The gate lane is kept from plug to plug as a folder of real copies, like a
@@ -173,7 +178,10 @@ Built:
   its `.d`, restores hits as block clones, and keeps outputs that name their wire for
   that wire only. `xt cache [--clear]`; `xt gc` evicts unused entries. Anything it
   does not understand, and any fault of its own, goes straight to rustc.
-- **Warm builds:** rustc keeps incremental state only in the folder that made it, so
+- **Warm builds:** `cargo::affinity` and `slots::compatible` prefer compatible
+  history. `artifact.rs` plans `--take` before queueing, stages verified outputs
+  and rolls back failed replacements. Existing output folders need `--replace`.
+  rustc keeps incremental state only in the folder that made it, so
   `xt init --warm-builds on` makes `xt build -- cargo ...` from a wire run in its build
   slot's fixed folder (`warm.rs`, `xt_dir/slots/<n>`), brought to a snapshot commit of
   the wire's files, with what the command changes in the wire's own files copied back

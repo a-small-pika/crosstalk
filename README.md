@@ -160,11 +160,17 @@ xt wire new fix-login --description "Fix the login form so a wrong password show
 |---|---|
 | `xt wire new <name>` | Makes a wire and prints its folder |
 | `xt plug` | Lands the current wire: merge, check, move trunk, remove the wire. `--dry-run` says what it would check |
+| `xt plug --queue` | Shows plugs in order, current checks and estimated starts. Add `-i` for live progress |
 | `xt sync` | Merges the latest trunk into the current wire |
 | `xt own <path>` | Makes a protected path in a wire writable |
-| `xt status` | Shows every wire, what it is doing and what uses it |
+| `xt status` | Shows wires, holders and changed seeds. Use `--verbose` for the full seed list |
 | `xt build -- <command>` | Runs a heavy command in a build slot |
 | `xt build --queue` | Shows running jobs, upcoming turns and estimated waits |
+| `xt build --short -- <command>` | Runs a probe with a hard ten-second timeout |
+| `xt build --heavy -- <command>` | Counts a script as a compiler job. Cargo compiles count automatically |
+| `xt build --low-contention -- <command>` | Avoids other heavy jobs while allowing light work |
+| `xt build --take <path> -- cargo build` | Stages requested artifacts together. Use `--replace` for disposable output folders |
+| `xt wire drop <name> --dry-run --verbose` | Shows all links and checks for work to keep |
 | `xt build --exclusive -- <command>` | Holds every slot for a benchmark and reports outside CPU use |
 | `xt note add <topic> "<text>"` | Leaves a note for other agents |
 | `xt task list` | Shows the shared tasks |
