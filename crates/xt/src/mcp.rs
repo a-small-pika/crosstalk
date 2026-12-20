@@ -34,6 +34,8 @@ fn tools(feedback: bool) -> Value {
     let list = all.as_array_mut().unwrap();
     list.push(json!({"name":"seed_group","description":"Preview adding paths to the seed list and group without replacing any members. Set dry_run=false to apply on an owner server (XT_OWNER=1). Hydrate existing wires with wire_seed.",
         "inputSchema":{"type":"object","properties":{"group":{"type":"string"},"paths":{"type":"array","items":{"type":"string"}},"dry_run":{"type":"boolean","default":true}},"required":["group","paths"]}}));
+    list.push(json!({"name":"health","description":"Read the server version, repository, trunk and plug queue after reconnecting. Pass wire and the original clean preview.head to check trunk ancestry before retrying an interrupted plug.",
+        "inputSchema":{"type":"object","properties":{"wire":{"type":"string"},"head":{"type":"string","description":"Original full Git commit ID"}}}}));
     bridge::extend(list, feedback);
     for tool in list.iter_mut() {
         tool["inputSchema"]["properties"]["background"] = json!({"type":"boolean","description":"Return a job_id immediately. Poll job on this connection for the full result."});
@@ -285,7 +287,7 @@ fn base_tools() -> Value {
         },
         {
             "name": "build_queue",
-            "description": "Show the ordered plug queue with active check progress and start estimates, what is running in the repository's build slots, who is waiting in fair dispatch order, estimated starts, backfill opportunities and separate lease limits, and any named locks currently held. Read-only and instant.",
+            "description": "Show maintenance grouped by slot count, --take success during cleanup, the ordered plug queue with active check progress and start estimates, what is running in the repository's build slots, who is waiting in fair dispatch order, estimated starts, backfill opportunities and separate lease limits, and any named locks currently held. Read-only and instant.",
             "inputSchema": { "type": "object", "properties": {"explain":{"type":"boolean","description":"Explain why each waiting job can or cannot start"}} }
         },
         {
@@ -305,7 +307,7 @@ fn base_tools() -> Value {
 pub(crate) const INSTRUCTIONS: &str = "Crosstalk gives each agent an isolated Git worktree (a wire) that shares disk space \
 with the others, and a queue that merges finished wires onto trunk after the project's checks pass. Call `status` \
 first: it says where you are and what the rules are. Read structuredContent.state and isError. \
-Set dry_run to true for plug previews including with or run_checks. Only landed advances trunk. \
+After transport loss reconnect and call health with wire and the original preview.head. Check queue and trunk_contains_head before retrying. Set dry_run to true for plug previews including with or run_checks. Only landed advances trunk. \
 Inspect an incomplete wire_new result before retrying. Claim tasks with task_update status doing. \
 Use takeover only for an agreed handoff. Work in a wire (`wire_new`), commit with Git as usual, then \
 `plug`; after a conflict, `sync`, resolve, commit and plug again. A wire is for one piece of work: after a landing \
@@ -423,6 +425,39 @@ fn flag(args: &Value, key: &str) -> Result<bool> {
     }
 }
 
+const RECOVERY: &str = "After transport loss reconnect to the same repository. Do not retry a write blindly. Check the queue and original head against trunk. If queued, wait. If included, inspect the landing and evidence. Otherwise verify the wire still has the expected head and preview again before deciding to retry. A missing ticket alone proves nothing.";
+
+fn health(repo: &Repo, args: &Value, data: &mut Value) -> Result<String> {
+    let wire = args["wire"].as_str();
+    if wire.is_some_and(|w| !crate::repo::valid_name(w)) {
+        anyhow::bail!("invalid wire name")
+    }
+    let head = args
+        .get("head")
+        .map(|value| {
+            value
+                .as_str()
+                .filter(|s| matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                .context("head must be a full commit ID")
+        })
+        .transpose()?;
+    // Sample the queue before trunk so a landing that completes between
+    // the reads cannot appear to have vanished from both.
+    let queue = plug::queue(repo);
+    let trunk = repo.trunk_commit()?;
+    let contains = head.and_then(|id| {
+        crate::git::git(&repo.main, ["merge-base", id, &trunk]).ok().map(|base| base.eq_ignore_ascii_case(id))
+    });
+    let present = wire.map(|w| repo.record(w).is_some_and(|r| r.path.is_dir()));
+    let last = wire
+        .and_then(|name| crate::checks::records(repo).into_iter().rev().find(|r| r.wire == name))
+        .map(|r| json!({"state":r.state,"commit":r.commit,"when_unix":r.when_unix}));
+    *data = json!({"state":"ok","version":env!("CARGO_PKG_VERSION"),"repository":repo.main,
+        "trunk":trunk,"head":head,"trunk_contains_head":contains,"wire":wire,"wire_present":present,
+        "queue":queue,"last_plug":last,"recovery":RECOVERY});
+    Ok(serde_json::to_string_pretty(data)?)
+}
+
 fn seed_group(repo: &Repo, args: &Value, data: &mut Value) -> Result<String> {
     let preview = args.get("dry_run").is_none() || flag(args, "dry_run")?;
     let group = args["group"].as_str().filter(|s| crate::repo::valid_name(s)).context("invalid seed group name")?;
@@ -476,6 +511,7 @@ fn call(name: &str, args: &Value, cwd: &Path, data: &mut Value, given: &crate::i
         anyhow::bail!("pass a wire name or omit the wire argument");
     }
     match name {
+        "health" => health(&repo, args, data),
         "seed_group" => seed_group(&repo, args, data),
         "status" => {
             let all = args["all"].as_bool().unwrap_or(false);
@@ -1182,7 +1218,7 @@ impl Session {
                 Some(n) => n.as_u64().filter(|n| *n <= 60000).context("wait_ms must be 0..60000")?,
             };
             let (_, job) =
-                self.jobs.iter_mut().find(|(k, _)| k == id).context("unknown or expired job on this connection")?;
+                self.jobs.iter_mut().find(|(k, _)| k == id).context("unknown or expired job on this connection. Check health and reconcile the write before retrying")?;
             return Ok(job.poll(id, wait));
         }
         let background = flag(&args, "background")?;

@@ -247,6 +247,9 @@ Built:
   locks and exact noninteractive options. Keep check commands self-contained.
   Plug phase records split save and advance. An explicit todo releases a
   partial task. `seed_group` previews additive changes by default.
+  `health` reconciles a clean preview head against trunk after disconnect.
+  `slots::collapse_running` groups maintenance for display only. Record the
+  current check failure after computing history so same-commit retries count.
 
 Not built or not verified: packaging;
 Codex, Gemini CLI and opencode; Antigravity's hooks, and its MCP server in a real

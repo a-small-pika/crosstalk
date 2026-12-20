@@ -3167,6 +3167,10 @@ fn run() -> Result<i32> {
             // Trim only what this build left behind while still holding its
             // slot, then release the slot immediately before any periodic or
             // low-disk housekeeping so waiting agents do not stall behind it.
+            let published = !take.is_empty() && code == 0;
+            if published {
+                eprintln!("crosstalk: --take succeeded. Requested outputs are ready. Finishing build cleanup.");
+            }
             let index = held.iter().map(|s| s.index).min();
             let mut freed = housekeep::after_slot(&repo, index);
             if !warm {
@@ -3179,7 +3183,7 @@ fn run() -> Result<i32> {
             }
             drop(held);
             let (global_freed, room) = if let Ok(Some(_guard)) = slots::maintenance(&repo) {
-                housekeep::after_build_global(&repo, index)
+                housekeep::after_build_global(&repo, index, published)
             } else {
                 Default::default()
             };

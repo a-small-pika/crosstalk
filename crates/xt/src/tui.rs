@@ -500,15 +500,10 @@ fn job_detail(job: &crate::slots::Job, word: &str, est: Option<u64>, now: u64) -
 
 fn builds_view(repo: &Repo, now: u64) -> View {
     let mut items = Vec::new();
-    let mut seen: Vec<u32> = Vec::new();
     let (busy, line) = crate::slots::snapshot(repo);
     let past = crate::slots::history(repo);
-    for job in &busy {
-        if seen.contains(&job.pid) {
-            continue;
-        }
-        seen.push(job.pid);
-        let est = crate::slots::estimate_for(repo, job);
+    for (job, slots) in crate::slots::collapse_running(&busy) {
+        let est = crate::slots::estimate_for(repo, &job);
         let left = est.map(|e| {
             let ran = now.saturating_sub(job.since);
             match e > ran {
@@ -521,11 +516,11 @@ fn builds_view(repo: &Repo, now: u64) -> View {
             cells: vec![
                 cell("running", Tone::Accent),
                 cell(job.who.clone(), Tone::Plain),
-                cell(job.what.clone(), Tone::Plain),
+                cell(job.activity(slots), Tone::Plain),
                 cell(ago(now, job.since).replace(" ago", ""), Tone::Dim),
                 cell(left.unwrap_or_default(), Tone::Dim),
             ],
-            detail: job_detail(job, "Running", est, now),
+            detail: job_detail(&job, "Running", est, now),
             settled: false,
         });
     }

@@ -1153,7 +1153,7 @@ pub fn context_for(cwd: &Path, model_known: bool) -> Option<String> {
         }
     }
     if !compact {
-        text.push_str(" MCP supports build, lock, plug_queue, additive seed_group previews and xt_cli. Use background=true and poll job for long calls. Keep plug checks self-contained to avoid stale output. Read phases for timings. Explicit todo releases your task claim.");
+        text.push_str(" MCP supports build, lock, plug_queue, additive seed_group previews and xt_cli. Use background=true and poll job for long calls. Keep plug checks self-contained to avoid stale output. Read phases for timings. After transport loss reconnect and use health with wire and preview.head before retrying a plug. Build queues group cleanup after --take. Explicit todo releases your task claim.");
     }
     // Asked for only while it is not known: what xt writes is signed with it.
     let here = wire::locate(&repo, cwd)
@@ -1487,6 +1487,9 @@ its own branch that shares disk space with the others. Work reaches trunk only t
 - MCP has `build` and `lock` with command arrays, `plug_queue`, `seed_group` previews and
   `xt_cli` for exact CLI options. For long calls such as `wire_new`, set `background: true`
   and poll `job` with the returned `job_id`. Read `phases` for plug timings.
+  After a disconnect, reconnect and use `health` with `wire` and the original clean
+  `preview.head`. Check the queue and trunk before retrying any write.
+  A successful `--take` makes outputs available while cleanup finishes.
 - MCP previews require `dry_run: true`. Check `isError` and `structuredContent.state`.
   If wire setup reports `incomplete`, inspect the returned folder before retrying.
 - If `xt whoami` shows no model, say yours once: `xt whoami --model <model-id>`.
@@ -1863,7 +1866,12 @@ that shares disk space with the others. Finished work reaches trunk only through
   Preview additive changes with `seed_group`. An owner server can apply them with
   `dry_run: false`. Hydrate with `wire_seed`. Setting `todo` releases your task claim
   even with partial progress. Rebuild related executables together and check for
-  running processes before replacing an executable on Windows.
+  running processes before replacing an executable on Windows. Multiple slots
+  held by one cleanup appear together. A successful `--take` precedes cleanup.
+- If MCP closes, reconnect to the same repository. Use `health` with `wire` and
+  the original clean preview's `head`. Check `trunk_contains_head` and the queue.
+  A missing ticket alone cannot tell you whether a plug landed. Check evidence
+  and current wire state before retrying. Job IDs expire on disconnect.
 "#
 }
 

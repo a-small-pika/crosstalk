@@ -327,6 +327,8 @@ fn suggestions(repo: &Repo, files: &[String], have: &[Check]) -> Vec<Suggestion>
 #[derive(Serialize, Debug)]
 pub struct Preview {
     pub wire: String,
+    /// The committed wire tip, available for clean previews.
+    pub head: Option<String>,
     /// The commit the wire would be merged onto.
     pub onto: String,
     /// Commits the wire has that trunk lacks.
@@ -494,6 +496,7 @@ pub fn preview(repo: &Repo, root: &Path, name: &str, extra: &[String], with: &[S
     let mut preview = Preview {
         wire: name.to_string(),
         onto: from.onto.clone(),
+        head: uncommitted.is_empty().then(|| head.clone()),
         commits,
         uncommitted,
         conflicts: Vec::new(),
@@ -1690,8 +1693,8 @@ fn in_lane(job: &Job, lane: &Path, commit: Option<&str>, made: Option<&wire::Mat
             own,
         });
         if !passed {
+            let history = checks::history_line(repo, &check.run, job.name);
             job.record(if volume_full { "volume_full" } else { "failed" }, &merged, &ran, &cov, &build_output);
-            let history = checks::history_line(repo, &check.run, job.name, &merged);
             let flaky = match (runs > 1, failures < runs) {
                 (true, true) => format!(
                     "\nFlaky: it failed {failures} of {runs} runs on the same merged result, so it does not land: a failure \

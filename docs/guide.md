@@ -1661,6 +1661,7 @@ Use the following arguments with the named tools.
 | Tool | Example arguments | Result |
 |---|---|---|
 | `wire_new` | `{"name":"loader","description":"Verify the new asset loader with packaged game tests","background":true}` | Poll `job` before editing. Use `verify: true` for an additional Git check. |
+| `health` | `{"wire":"loader","head":"<full commit ID>"}` | Returns server version, repository, trunk ancestry, active plug tickets and the latest attempt for that wire. |
 | `job` | `{"job_id":"j1","wait_ms":1000}` | Returns `running` or the original result with its error flag. |
 | `build` | `{"wire":"loader","command":["cargo","test"],"exclusive":true,"background":true}` | Uses the same queue, all-slot barrier and load monitor as the CLI. |
 | `lock` | `{"name":"device","command":["python","test.py"]}` | Holds the named lock while running the program. |
@@ -1674,6 +1675,29 @@ Eight jobs can run at once per connection. The server retains up to 64 jobs
 and evicts the oldest completed job first. A clean disconnect waits for
 outstanding jobs. Results expire at disconnect. For the CLI's detached
 `wire new --background` workflow use `wire_wait` instead.
+
+If a transport closes, the write may already have completed. Reconnect or
+restart the server from the same checkout. Use MCP `ping` to check transport
+and `health` to confirm the repository and version. Job IDs are local to the
+original connection. For an interrupted plug, pass `wire` and the full
+`head` from the original clean preview to `health`.
+
+1. Wait if the matching ticket is in `queue`. A missing ticket by itself
+   does not establish whether the plug landed.
+2. If `trunk_contains_head` is true, inspect the landing and evidence. The
+   commit is already included. The latest `last_plug` record is by wire name
+   and may belong to a different attempt.
+3. A null ancestry result means unknown. Verify the original commit first.
+   If ancestry is false, inspect the current wire tip, checks and a fresh
+   preview before deciding to retry. Check other interrupted writes against
+   current tasks, wires or artifacts first. No writes replay automatically.
+
+If MCP is unavailable, inspect `xt plug --queue`, `xt status` and Git history
+on the recorded trunk. The main worktree can lag behind a landing.
+
+During maintenance the queue lists a single activity with its occupied slot
+count. A successful `--take` message means publication finished and the
+outputs are available while cleanup continues. Check the final exit status.
 
 The CLI-backed tools return `exit_code`, `output`, `stderr` and `truncated`
 in structured content. Each output stream retains its last 512 KiB. Complete

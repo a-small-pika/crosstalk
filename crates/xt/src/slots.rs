@@ -89,6 +89,14 @@ pub(crate) fn key_of(command: &str) -> String {
 }
 
 impl Job {
+    pub(crate) fn activity(&self, slots: usize) -> String {
+        if slots > 1 && !self.exclusive {
+            format!("{} ({slots} slots)", self.what)
+        } else {
+            self.what.clone()
+        }
+    }
+
     pub fn new(who: &str, what: &str) -> Job {
         let key = key_of(what);
         let what: String = what.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(70).collect();
@@ -596,10 +604,12 @@ fn minutes(since: u64) -> String {
 
 /// Group running slot records by pid so an exclusive hold across many slots
 /// appears as one job with its slot count and earliest start time.
-fn collapse_running(busy: &[Job]) -> Vec<(Job, usize)> {
+pub(crate) fn collapse_running(busy: &[Job]) -> Vec<(Job, usize)> {
     let mut out: Vec<(Job, usize)> = Vec::new();
     for job in busy {
-        if let Some((existing, slots)) = out.iter_mut().find(|(j, _)| j.pid == job.pid) {
+        if let Some((existing, slots)) = out.iter_mut().find(|(j, _)| {
+            j.pid == job.pid && j.who == job.who && j.what == job.what && j.exclusive == job.exclusive
+        }) {
             *slots += 1;
             existing.since = existing.since.min(job.since);
             existing.exclusive |= job.exclusive;
@@ -655,7 +665,8 @@ fn summarize_running(busy: &[Job], count: usize, skip_pid: Option<u32>) -> Strin
             let hold = j.max_hold.map(|h| format!(", {} {}", j.hold_word(), span(h))).unwrap_or_default();
             if j.exclusive || slots > 1 {
                 let held = if slots >= count { format!("{slots} slots") } else { format!("{slots}/{count} slots") };
-                format!("{} (exclusive, {held}, {cmd}, {}{hold})", j.who, minutes(j.since))
+                let kind = if j.exclusive { "exclusive, " } else { "" };
+                format!("{} ({kind}{held}, {cmd}, {}{hold})", j.who, minutes(j.since))
             } else {
                 format!("{} ({cmd}, {}{hold})", j.who, minutes(j.since))
             }
@@ -890,7 +901,6 @@ pub fn describe(repo: &Repo) -> String {
             if orphan { ", started by a process that has ended" } else { "" }
         )
     };
-    let held_by = |pid: u32| busy.iter().filter(|j| j.pid == pid).count();
     let past = history(repo);
     let now = now_unix();
     let load = load_of(&busy);
@@ -911,15 +921,13 @@ pub fn describe(repo: &Repo) -> String {
         }
     };
     let mut out = format!("Build slots: {} of {count} in use, {} waiting.\n", busy.len(), line.len());
-    let mut shown: Vec<u32> = Vec::new();
-    for job in &busy {
-        if !job.exclusive {
-            out.push_str(&format!("  running   {:<18} {}  {}{}\n", job.who, job.what, details(job), left(job)));
-        } else if held_by(job.pid) == count && !shown.contains(&job.pid) {
-            // One exclusive run, not one line for each slot it holds.
-            shown.push(job.pid);
-            out.push_str(&format!("  exclusive {:<18} {}  {}{}\n", job.who, job.what, details(job), left(job)));
+    for (job, slots) in collapse_running(&busy) {
+        // A partially acquired exclusive belongs in the waiting line.
+        if job.exclusive && slots < count {
+            continue;
         }
+        let label = if job.exclusive { "exclusive" } else { "running" };
+        out.push_str(&format!("  {label:<9} {:<18} {}  {}{}\n", job.who, job.activity(slots), details(&job), left(&job)));
     }
     let estimates = predictions(repo, &busy, &line, &past, now);
     for (place, ((_, job), (est, when))) in line.iter().zip(estimates).enumerate() {
@@ -1851,6 +1859,15 @@ mod tests {
             make(42, "bench-lane", "python bench.py --warm", true, Some(600)),
             make(42, "bench-lane", "python bench.py --warm", true, Some(600)),
         ];
+        let trim = make(77, "xt", "trimming build data", false, None);
+        let mut cleaning = vec![trim; 6];
+        cleaning.push(make(77, "alpha", "plug checks", false, None));
+        let grouped = collapse_running(&cleaning);
+        assert_eq!(grouped.len(), 2);
+        assert_eq!(grouped[0].0.activity(grouped[0].1), "trimming build data (6 slots)");
+        let waiting = summarize_running(&cleaning, 7, None);
+        assert!(waiting.contains("6/7 slots") && waiting.contains("plug checks") && !waiting.contains("exclusive"), "{waiting}");
+        assert_eq!(waiting.matches("trimming build data").count(), 1);
         let summary = summarize_running(&busy, 4, None);
         assert_eq!(summary.matches("bench-lane").count(), 1, "exclusive hold collapses to one entry: {summary}");
         assert!(summary.contains("exclusive, 4 slots") && summary.contains("max-hold 10 min"), "{summary}");

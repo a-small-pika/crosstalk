@@ -302,17 +302,13 @@ impl History {
     }
 }
 
-/// What the record says about a check that just failed in the plug of
-/// `wire`, whose merged commit is `commit` (that plug's own record is left
-/// out). Only the runs since the check last passed tell where a failure
-/// comes from: when it passed last time, the failure most likely comes from
-/// this wire; when other wires have failed it since, trunk is likely at
-/// fault. A rate over months says neither.
-pub fn history_line(repo: &Repo, command: &str, wire: &str, commit: &str) -> String {
+/// Read before recording this plug. Distinct attempts can have the same
+/// merged commit, particularly when retried within the same second.
+pub fn history_line(repo: &Repo, command: &str, wire: &str) -> String {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let all = records(repo);
     let mut earlier: Vec<(&Record, &CheckRun)> = Vec::new();
-    for r in all.iter().rev().filter(|r| r.commit != commit && r.state != "volume_full") {
+    for r in all.iter().rev().filter(|r| r.state != "volume_full") {
         if let Some(c) = r.checks.iter().find(|c| c.command == command) {
             earlier.push((r, c));
         }

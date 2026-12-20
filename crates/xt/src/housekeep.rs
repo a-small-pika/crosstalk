@@ -328,7 +328,7 @@ pub fn trim_slot(repo: &Repo, index: usize) -> Freed {
 
 /// The build slots that are free now, taken so that nothing builds in them
 /// while they are trimmed, besides `holding`, which the caller has already.
-fn take_free_slots(repo: &Repo, holding: Option<usize>) -> (Vec<(usize, Option<crate::slots::Slot>)>, Vec<usize>) {
+fn take_free_slots(repo: &Repo, holding: Option<usize>, activity: &str) -> (Vec<(usize, Option<crate::slots::Slot>)>, Vec<usize>) {
     let mut taken = Vec::new();
     let mut busy = Vec::new();
     if crate::links::is_link(&repo.cfg.xt_dir) || crate::links::is_link(&repo.cfg.xt_dir.join("slots")) {
@@ -342,7 +342,7 @@ fn take_free_slots(repo: &Repo, holding: Option<usize>) -> (Vec<(usize, Option<c
         if !crate::warm::folder(repo, index).is_dir() {
             continue;
         }
-        match crate::slots::try_index(repo, index, "xt", "trimming build data") {
+        match crate::slots::try_index(repo, index, "xt", activity) {
             Ok(Some(slot)) => taken.push((index, Some(slot))),
             _ => busy.push(index),
         }
@@ -354,7 +354,7 @@ fn take_free_slots(repo: &Repo, holding: Option<usize>) -> (Vec<(usize, Option<c
 /// `all_state`, each loses all of its incremental state, and its next build
 /// compiles each crate it edits in full once.
 pub fn trim_slots(repo: &Repo, all_state: bool) -> Freed {
-    let (taken, busy) = take_free_slots(repo, None);
+    let (taken, busy) = take_free_slots(repo, None, "trimming build data");
     let mut out = Freed::default();
     for (index, _slot) in &taken {
         if all_state {
@@ -415,12 +415,13 @@ pub fn after_slot(repo: &Repo, index: Option<usize>) -> Freed {
 /// Global periodic housekeeping and low-disk room recovery, called *after* the
 /// build slot is released so waiting builds are not blocked. Runs at most one
 /// global pass at a time across processes.
-pub fn after_build_global(repo: &Repo, already_trimmed: Option<usize>) -> (Freed, Option<Room>) {
+pub fn after_build_global(repo: &Repo, already_trimmed: Option<usize>, published: bool) -> (Freed, Option<Room>) {
     let Ok(Some(_guard)) = crate::slots::try_named(repo, "housekeep") else {
         return (Freed::default(), None);
     };
     let mut out = Freed::default();
     let is_due = due(repo);
+    let activity = if published { "trimming build data (--take succeeded)" } else { "trimming build data" };
     let low = crate::volume::space(repo).is_some_and(|s| s.needs_room());
     if is_due && !low {
         out.add(trim_cache(repo));
@@ -431,13 +432,13 @@ pub fn after_build_global(repo: &Repo, already_trimmed: Option<usize>) -> (Freed
                 if Some(i) == already_trimmed || !crate::slots::waiting(repo).is_empty() {
                     continue;
                 }
-                if let Ok(Some(_slot)) = crate::slots::try_index(repo, i, "xt", "trimming warm build folder") {
+                if let Ok(Some(_slot)) = crate::slots::try_index(repo, i, "xt", activity) {
                     out.add(trim_slot(repo, i));
                 }
             }
         }
     }
-    let room = if low { make_room(repo, None, Need::Passing) } else { None };
+    let room = if low { make_room_for(repo, None, Need::Passing, activity) } else { None };
     (out, room)
 }
 
@@ -585,6 +586,10 @@ pub fn poor_batch(removed: u64, gained: u64) -> bool {
 /// `holding` is the slot the caller holds. `None` when there is room, or
 /// (in passing) while backing off after a pass that ended short.
 pub fn make_room(repo: &Repo, holding: Option<usize>, need: Need) -> Option<Room> {
+    make_room_for(repo, holding, need, "trimming build data")
+}
+
+fn make_room_for(repo: &Repo, holding: Option<usize>, need: Need, activity: &str) -> Option<Room> {
     let space = crate::volume::space(repo)?;
     let go = match need {
         Need::Passing => space.needs_room() && !backing_off(repo, space.free),
@@ -607,7 +612,7 @@ pub fn make_room(repo: &Repo, holding: Option<usize>, need: Need) -> Option<Room
         false => DORMANT,
     };
     let mut freed = trim_cache(repo);
-    let (taken, busy) = take_free_slots(repo, holding);
+    let (taken, busy) = take_free_slots(repo, holding, activity);
     freed.busy.extend(busy.iter().map(|i| format!("build slot {i}")));
     for (index, _) in &taken {
         freed.add(idle_profiles(&slot_target(repo, *index), DORMANT));

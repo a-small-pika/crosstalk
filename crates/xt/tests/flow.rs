@@ -1023,7 +1023,7 @@ fn mcp_offers_every_tool_and_acts_on_a_named_wire_from_the_main_folder() {
             "wire_seed",
             "build_queue",
             "metrics",
-            "artifact", "seed_group", "init", "doctor", "artifact_list", "artifact_inspect", "artifact_verify",
+            "artifact", "seed_group", "health", "init", "doctor", "artifact_list", "artifact_inspect", "artifact_verify",
             "wire_wait", "wire_list", "wire_trim", "wire_migrate", "evidence_list", "scratch_list", "scratch_remove",
             "cache", "whoami", "check", "build", "lock", "note_list", "note_show", "golden_save", "agents_install",
             "agents_print", "agents_instructions", "agents_guide", "adopt", "du", "hook_worktree_create",
@@ -5637,11 +5637,9 @@ fn mcp_cli_parity_runs_queued_commands_and_guards_scope() {
     for (i, (text, failed)) in replies.iter().enumerate() {
         assert_eq!(*failed, i >= 5, "{i} {text}");
     }
-    assert!(
-        replies[0].0.to_lowercase().contains(&a.display().to_string().replace('\\', "/").to_lowercase()),
-        "{:?}",
-        replies[0]
-    );
+    // Git expands Windows 8.3 names in the runner's TEMP path.
+    let printed = replies[0].0.lines().next().unwrap();
+    assert_eq!(fs::canonicalize(printed).unwrap(), fs::canonicalize(&a).unwrap());
     assert!(replies[1].0.contains("git version"));
     assert!(replies[3].0.contains("chosen"));
 }
@@ -5702,6 +5700,7 @@ fn windows_build_hints_name_stale_siblings_and_live_target_processes() {
         "{}",
         text(&built)
     );
+    assert!(text(&built).contains("--take succeeded"), "{}", text(&built));
     let busy = dir.join("busy.exe");
     fs::copy(PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/ping.exe"), &busy).unwrap();
     let mut running =
@@ -5738,4 +5737,37 @@ fn mcp_can_read_tasks_while_a_slow_command_runs_and_retrieve_failure() {
         ],
     );
     assert!(!calls[0].1 && !calls[1].1 && calls[2].0.contains("Poll job") && calls[3].1, "{calls:?}");
+}
+
+#[test]
+fn mcp_reconnect_reports_original_commit_even_after_wire_removal() {
+    use serde_json::json;
+    let lab = Lab::new("mcp-health");
+    let r = &lab.repo;
+    lab.ok(r, &["init"]);
+    let a = lab.wire("submitted");
+    fs::write(a.join("change"), "stuff").unwrap();
+    lab.commit_all(&a, "new");
+    let head = lab.git(&a, &["rev-parse", "HEAD"]);
+    let probe = || {
+        mcp_session(
+            r,
+            &[
+                json!({"jsonrpc":"2.0","method":"ping","id":1}),
+                json!({"jsonrpc":"2.0","method":"tools/call","id":2,"params":{"name":"health","arguments":{"wire":"submitted","head":head}}}),
+            ],
+        )
+    };
+    let before = probe();
+    assert_eq!(before[0]["result"], json!({}));
+    assert_eq!(before[1]["result"]["structuredContent"]["trunk_contains_head"], false);
+    lab.ok(&a, &["plug", "--keep-wire"]);
+    lab.ok(r, &["wire", "drop", "submitted"]);
+    let after = probe();
+    let info = &after[1]["result"]["structuredContent"];
+    assert_eq!(info["trunk_contains_head"], true, "{info}");
+    assert_eq!(info["wire_present"], false);
+    assert_eq!(info["last_plug"]["state"], "landed");
+    assert!(info["queue"].as_array().unwrap().is_empty());
+    assert!(info["recovery"].as_str().unwrap().contains("retry"));
 }

@@ -3,7 +3,20 @@
 Crosstalk is a preview. Versions before 1.0 may change commands and the layout of
 `.git\crosstalk` between minor versions; the notes below say when one does.
 
-## 0.28.0
+## 0.28.1
+
+This Windows preview includes the changes planned for 0.28.0. The 0.28.0
+tag failed release tests before publication.
+
+- After an MCP disconnect, reconnect and call `health` with the wire and
+  its original clean `preview.head`. Inspect trunk ancestry, active tickets
+  and the latest recorded attempt before deciding whether to retry.
+- Build queues group one cleanup holding multiple slots into a single row.
+  After a successful `--take`, the outputs are ready while cleanup finishes.
+- Preserve check history across retries of the same merged commit. Verify
+  Windows wire paths by filesystem identity in the MCP integration test.
+
+### MCP and reliability
 
 - MCP exposes the public CLI operations through named tools and `xt_cli`.
   Builds and locks take command arrays and use the existing queue and

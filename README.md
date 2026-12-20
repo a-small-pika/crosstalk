@@ -193,7 +193,10 @@ resolve, commit, plug again) and 3 when a check failed (fix, commit, plug again)
 MCP clients can use named tools including `build`, `lock`, `plug_queue` and
 `seed_group`, or pass exact noninteractive arguments to `xt_cli`. A slow
 `wire_new` or `plug` can return a job ID with `background: true`. Poll `job`
-on the same connection while continuing to read tasks and queues. Connect
+on the same connection while continuing to read tasks and queues. After a
+disconnect, reconnect and use `health` with the original wire and clean
+`preview.head` to check whether trunk contains the work before retrying.
+The build queue groups cleanup slots and shows when `--take` succeeded. Connect
 only trusted clients, since MCP can run programs as the server account.
 Owner operations require an owner-enabled server.
 
