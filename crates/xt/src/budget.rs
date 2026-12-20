@@ -73,8 +73,15 @@ fn free(repo: &Repo) -> Option<u64> {
 
 impl<'a> Budget<'a> {
     pub fn start(repo: &'a Repo, slot: usize, at: &Path, commands: &[&str], cold: bool) -> Result<Option<Self>> {
-        let Some(space) = volume::space(repo) else { return Ok(None) };
-        if !fsclone::volume_info(at).is_ok_and(|v| crate::procs::fold(&v.root) == crate::procs::fold(&space.root)) {
+        let Some(space) = volume::space(repo) else {
+            if repo.cfg.storage_limit_gb > 0 {
+                anyhow::bail!("cannot measure storage limit. Check xt doctor")
+            }
+            return Ok(None);
+        };
+        if repo.cfg.storage_limit_gb == 0
+            && !fsclone::volume_info(at).is_ok_and(|v| crate::procs::fold(&v.root) == crate::procs::fold(&space.root))
+        {
             return Ok(None);
         }
         let _turn = slots::acquire_quiet(repo, ".space-budget")?;
@@ -91,6 +98,10 @@ impl<'a> Budget<'a> {
             if let Some(room) = housekeep::make_room(repo, None, housekeep::Need::Budget(wanted)) {
                 eprintln!("crosstalk: {}", room.describe());
             }
+        }
+        if repo.cfg.storage_limit_gb > 0 {
+            let current = volume::space(repo).unwrap_or_else(|| space.clone());
+            crate::storage::enforce(repo, &current, wanted)?;
         }
         let before = free(repo).unwrap_or(available);
         if short(before, own, other) || (cold && !book.active.is_empty()) || before < space.act {

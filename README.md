@@ -206,6 +206,18 @@ Only `landed` means that the call advanced trunk. A wire creation that reports
 `incomplete` returns the folder to inspect before retrying.
 See the [MCP result reference](docs/guide.md#mcp-server).
 
+## Keeping storage bounded
+
+Run `xt du` for unique usage and host space. Inspect `xt gc --dry-run`
+for ordinary cleanup or `xt gc --dry-run --reclaim` for idle Cargo caches.
+Set `--storage-limit-gb` and `--slot-limit-gb` with `xt init`. For large
+generated results, use `xt build --scratch NAME -- <command>` and write to
+`XT_SCRATCH`. Review the folders with `xt scratch list`.
+
+For a cold rebuild, a person can run `xt purge` from the main checkout.
+Review `xt purge --dry-run` first. It preserves in-progress wires. Read
+[cleanup and safeguards](docs/guide.md#clean-up) before using it.
+
 ## Documentation
 
 The [guide](docs/guide.md) covers everything in detail:

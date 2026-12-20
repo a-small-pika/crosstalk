@@ -41,7 +41,7 @@ fn fields(cmd: &clap::Command) -> impl Iterator<Item = &clap::Arg> {
 fn visit(cmd: &clap::Command, path: Vec<String>, native: &[String], tools: &mut Vec<Tool>) {
     if cmd.has_subcommands() {
         for child in cmd.get_subcommands() {
-            if child.is_hide_set() || matches!(child.get_name(), "help" | "mcp") {
+            if child.is_hide_set() || matches!(child.get_name(), "help" | "mcp" | "purge") {
                 continue;
             }
             let mut sub = path.clone();
@@ -163,6 +163,7 @@ pub(super) fn owner() -> Result<()> {
 
 fn authorize(cmd: &Cmd, cwd: &Path) -> Result<()> {
     match cmd {
+        Cmd::Purge { dry_run: false } => bail!("purge is human-only. Use xt purge --dry-run for inspection"),
         Cmd::Mcp { .. }
         | Cmd::CloneTree { .. }
         | Cmd::Measure { .. }
@@ -179,7 +180,7 @@ fn authorize(cmd: &Cmd, cwd: &Path) -> Result<()> {
                 | VolumeCmd::Compact { dry_run: true, .. },
         } => Ok(()),
         Cmd::Init { show: false, .. }
-        | Cmd::Gc { .. }
+        | Cmd::Gc { dry_run: false, .. }
         | Cmd::Golden { .. }
         | Cmd::Unlock { .. }
         | Cmd::Check { .. }

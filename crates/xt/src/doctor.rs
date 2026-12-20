@@ -95,6 +95,8 @@ pub fn run(repo: &Repo) -> Result<()> {
                 human(space.total),
                 human(space.minimum)
             );
+            println!("{}", crate::storage::brief(repo));
+            println!("Inspect xt gc --dry-run and xt gc --dry-run --reclaim. {}", crate::storage::SCRATCH_HELP);
             notes.extend(crate::volume::advice(&space));
         }
     }

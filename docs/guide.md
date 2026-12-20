@@ -1367,6 +1367,87 @@ It needs a terminal: with its output in a pipe or a file, it says so and does no
 
 ### Clean-up
 
+Start with `xt du`. The VHDX size is the space its file takes on the host.
+Space used inside the volume includes shared blocks once. Adding the two
+figures counts data twice. Deleting a clone may free very little. After
+cleanup, free space inside the volume is available for reuse immediately.
+Returning it to the host may require `xt volume compact`, administrator
+rights and a fully idle volume. The amount returned depends on free blocks.
+
+| Goal | Inspect first | Action |
+|---|---|---|
+| Routine maintenance | `xt gc --dry-run` | `xt gc` |
+| Include confirmed idle landings | `xt gc --landed --dry-run` | `xt gc --landed` |
+| Clear idle Cargo intermediates only | `xt gc --dry-run --reclaim` | `xt gc --reclaim` |
+| Cold rebuild and clean up landed wires | `xt purge --dry-run` | Human runs `xt purge` in the main checkout |
+
+The previews support `--json`. Estimates use unique blocks where available.
+The normal GC preview covers age-based and verified cleanup candidates.
+Conditional low-disk batches, Git metadata and changes to active wires can
+change the result. The separate reclaim pass checks detached Git worktrees,
+slot ownership, the trunk-check lock, running users, Cargo locks and file
+identity before removing regenerable dependency and incremental files. It
+preserves final programs, wire targets, unrecognized files, scratch, evidence,
+seeds, shared-only entries and the gate. Locked or changed entries can be
+skipped. The free-space delta may include concurrent work.
+
+#### Storage limits
+
+For example, on a dedicated 250 GiB volume with six slots, use
+`xt init --storage-limit-gb 180 --slot-limit-gb 8`. Both options default to
+zero (off) for compatibility. Review with `xt init --show`. The aggregate
+limit counts all used space on the dedicated volume plus registered and
+retained scratch and managed caches on other volumes. On a shared disk,
+xt measures managed roots and combines their shared blocks by filesystem.
+This can take longer on large repositories. Wire creation checks available
+headroom. Build and check admission also includes growth estimates and
+concurrent reservations. A refusal leaves existing work intact. This is
+admission control. A running process can write more than estimated, and
+programs launched outside xt can still use the disk.
+
+After a warm build has published its outputs, the slot limit trims older
+uniquely held dependency and incremental cache entries. It excludes source,
+shared-only blocks and final output. Use `--take` for anything to keep.
+The limit is a cleanup target, and a busy or unverified folder can exceed it.
+
+#### Scratch output
+
+Use `xt build --scratch proof -- python test.py` inside a wire. The program
+receives the absolute path in `XT_SCRATCH`. The folder is registered to
+that wire and reused by name. In PowerShell, read `$env:XT_SCRATCH` from
+inside the child script. For another destination register the exact folder
+using `xt scratch add <folder>`. Inspect `xt scratch list` and review
+`xt wire drop <name> --dry-run` before choosing `--scratch keep` or
+`--scratch delete`. Automatic removal retains the output. A subsequent
+main-folder listing includes retained paths even after the wire is gone.
+`xt du` and GC previews flag unmanaged scratch and legacy redirects for
+review. They never automatically delete external folders.
+
+The shell hook and build command check common literal legacy offload paths.
+They cannot see arbitrary filesystem writes inside a script or a separate
+process. Do not create unmanaged output directories when a budget is full.
+
+#### Human-only purge
+
+Run `xt purge` interactively at the root of the main checkout. It lists
+its scope and requests a one-time phrase. There is no force or automatic
+confirmation option. Redirected input/output, known agent sessions, CI and
+MCP execution are refused. This is an interactive safeguard, not an OS
+identity guarantee against a program impersonating a human terminal.
+
+The confirmed operation needs an idle build queue and takes the exclusive
+build barrier and plug and trunk-check locks. It checks the plan again.
+It removes only clean, unused wires with a recorded landing of the current
+tip and no open task, pending evidence, unpreserved ignored work or seed
+changes. Fresh wires at trunk, unlanded changes, adopted worktrees and
+interrupted removals stay. It clears the repository's shared Rust compile
+cache, configured sccache directory, saved Cargo snapshots and verified
+Cargo targets for warm slots, gate and trunk checks. It leaves downloads,
+main and in-progress wire targets, source bases, kept files, external
+scratch, seeds and evidence alone. Expect cold builds. A failure may leave
+a partial cleanup. Inspect again before retrying.
+
+
 `xt gc` removes scratch worktrees left by plugs that died, half-built bases, bases
 over an hour old that no wire links into (other than trunk's), check logs older than
 a week, build snapshots nobody will use, folders of kept files older than
@@ -1374,8 +1455,7 @@ a week, build snapshots nobody will use, folders of kept files older than
 landed wires that were waiting for nothing to use them, and trims the build output of
 wires nobody has built in for 12 hours. It also deletes the branch of a wire that was
 removed earlier, once trunk has every commit on it. `--landed` also removes wires
-whose work is on trunk and that hold nothing uncommitted; one that has landed and is
-in use is marked to go as soon as nothing uses it. It trims the build slots' folders
+with confirmed landings and no outstanding work. Busy wires are skipped. It trims the build slots' folders
 and removes kept compiles of wires that are gone (see [Warm builds](#warm-builds) and
 [The shared compile cache](#the-shared-compile-cache)), and the older incremental
 sessions in every wire's `target`.
@@ -1630,7 +1710,7 @@ repository when the server is started outside it; started inside, it uses the fo
 it was started in. The Antigravity plugin passes `--repo`, because Antigravity does not
 say which folder it starts servers in.
 
-The server offers a named tool for each public operation. For example,
+The server offers named tools for public automation operations. Human-only purge is excluded. Use `xt_cli` with `["purge","--dry-run"]` to preview it. Use `gc` with `dry_run: true` and optionally `reclaim: true` to preview cleanup. The `build` tool accepts `scratch` as a name. For example,
 `wire_wait`, `task_import`, `note_show`, `scratch_remove`, `agents_guide` and
 `volume_status` follow their CLI names. Discover the arguments with
 `tools/list`. The table below covers the original tools with specialized
@@ -1918,7 +1998,8 @@ and letter works with the existing settings; bases are rebuilt when next needed.
 | `xt status` | Where you are, the state of each wire, and what the last plug ran. `--all` lists unmanaged worktrees |
 | `xt du` | What each wire owns alone, and the rest of Crosstalk's room |
 | `xt doctor` | Explains the storage mode, the checks, the saved build output, and anything limiting them |
-| `xt gc` | Removes leftovers, trims idle wires and the build slots, reclaims idle surplus slots, removes old kept files and kept compiles no wire can use. `--landed` also removes finished wires |
+| `xt purge [--dry-run]` | Human-only cold reset of managed caches and confirmed idle landings. |
+| `xt gc [--dry-run] [--reclaim]` | Use `--reclaim` only for idle Cargo intermediates. By default removes leftovers, trims idle wires and the build slots, reclaims idle surplus slots, removes old kept files and kept compiles no wire can use. `--landed` also removes finished wires |
 | `xt unlock <folder>` | Lifts the write protection of the bases under a folder so it can be deleted by hand. `--force` |
 | `xt update` | Checks GitHub releases/tags (`--check`) or upgrades `xt` and existing wires in place (`--tag <vX.Y.Z>`, `--from <file>`, `--no-sync`) |
 | `xt volume create` / `status` / `grow` / `compact` / `remove` | Makes, inspects, enlarges, compacts or deletes the shared volume |

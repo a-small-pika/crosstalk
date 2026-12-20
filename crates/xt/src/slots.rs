@@ -957,6 +957,16 @@ fn barrier(repo: &Repo, exclusive: bool) -> Result<Option<std::sync::Arc<File>>>
     }
 }
 
+/// Require a completely idle build queue. Even a slot-count change
+/// cannot admit new workers while a cold reset is running.
+pub fn cold_reset(repo: &Repo) -> Result<std::sync::Arc<File>> {
+    let guard = barrier(repo, true)?.context("builds or maintenance active. Retry when idle")?;
+    if !waiting(repo).is_empty() || !running(repo).is_empty() {
+        anyhow::bail!("build queue is not empty")
+    }
+    Ok(guard)
+}
+
 fn lock_slot(repo: &Repo, i: usize, job: &Job, guard: &std::sync::Arc<File>) -> Result<Option<Slot>> {
     let file = open(slots_dir(repo).join(format!("{i}.lock")))?;
     match file.try_lock() {
@@ -1378,6 +1388,12 @@ pub fn acquire_quiet(repo: &Repo, name: &str) -> Result<Named> {
     let file = open(repo.state.join("locks").join(format!("{name}.lock")))?;
     file.lock().with_context(|| format!("waiting for lock `{name}`"))?;
     Ok(Named { _lock: file, note: None })
+}
+
+/// Non-blocking counterpart to acquire_quiet. Internal names retain dots and plus signs.
+pub(crate) fn try_quiet(repo: &Repo, name: &str) -> Result<Option<Named>> {
+    let file = open(repo.state.join("locks").join(format!("{name}.lock")))?;
+    Ok(if file.try_lock().is_ok() { Some(Named { _lock: file, note: None }) } else { None })
 }
 
 /// The named lock if nobody holds it, without waiting.

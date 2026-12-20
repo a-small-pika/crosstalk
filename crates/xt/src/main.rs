@@ -25,12 +25,14 @@ mod owner;
 mod plug;
 mod procs;
 mod provenance;
+mod purge;
 mod repo;
 mod rustcache;
 mod seed;
 mod setup;
 mod slots;
 mod status;
+mod storage;
 mod symbols;
 mod tasks;
 mod trace;
@@ -249,6 +251,12 @@ enum Cmd {
         /// (default: 15% of a volume of their own, else 10 GB).
         #[arg(long)]
         min_free_gb: Option<u64>,
+        /// Maximum managed physical GiB for build and check admission, including active reservations. 0 disables.
+        #[arg(long)]
+        storage_limit_gb: Option<u64>,
+        /// Unique Cargo intermediate cache GiB per warm slot. 0 disables eviction by size.
+        #[arg(long)]
+        slot_limit_gb: Option<u64>,
         /// Incremental state in wires' builds: `off` (no `incremental` folder,
         /// a full rebuild of each changed crate), `on`, or `default` (as the
         /// project's profiles say).
@@ -517,6 +525,9 @@ enum Cmd {
         /// you need to keep or run.
         #[arg(long, value_name = "PATH[=TO]")]
         take: Vec<String>,
+        /// Create or reuse registered output outside this wire and pass its folder as XT_SCRATCH.
+        #[arg(long, conflicts_with_all=["trim","trim_all","queue","warm_up"])]
+        scratch: Option<String>,
         /// Allow replacing an existing generated folder with --take.
         #[arg(long, requires = "take")]
         replace: bool,
@@ -558,7 +569,7 @@ enum Cmd {
         /// The worktree folder (default: the current folder).
         path: Option<PathBuf>,
     },
-    /// Disk space used by each wire.
+    /// Disk use including shared blocks, retained scratch and offload links. Preview with xt gc --dry-run..
     Du {
         /// Measure only this wire.
         #[arg(long)]
@@ -637,9 +648,21 @@ enum Cmd {
         #[arg(long)]
         force: bool,
     },
-    /// Remove what crashed or finished work left behind.
+    /// Human-only cold reset. Review confirmed landed wires and managed build caches before typing confirmation.
+    Purge {
+        /// Preview only. No interactive confirmation and no deletion.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Clean stale data. Preview with --dry-run. Use --reclaim for idle Cargo caches. Full cold reset is human-only.
     Gc {
-        /// Also remove wires whose work is on trunk and that hold nothing uncommitted.
+        /// Preview candidates and estimated unique bytes without deleting anything.
+        #[arg(long)]
+        dry_run: bool,
+        /// Only clear regenerable Cargo intermediates in idle verified slots and trunk checks.
+        #[arg(long, conflicts_with = "landed")]
+        reclaim: bool,
+        /// Also remove unused clean wires with confirmed landings. Fresh wires and open work stay.
         #[arg(long)]
         landed: bool,
     },
@@ -1264,6 +1287,8 @@ fn run() -> Result<i32> {
             add_seed,
             remove_seed,
             min_free_gb,
+            storage_limit_gb,
+            slot_limit_gb,
             incremental,
             sccache,
             rust_cache,
@@ -1413,6 +1438,14 @@ fn run() -> Result<i32> {
                 list.retain(|p| repo.cfg.seed.contains(p));
                 !list.is_empty()
             });
+            if let Some(gb) = storage_limit_gb {
+                repo.cfg.storage_limit_gb = gb;
+                changed = true;
+            }
+            if let Some(gb) = slot_limit_gb {
+                repo.cfg.slot_limit_gb = gb;
+                changed = true;
+            }
             if let Some(gb) = min_free_gb {
                 repo.cfg.min_free_gb = Some(gb);
                 changed = true;
@@ -1886,8 +1919,15 @@ fn run() -> Result<i32> {
             );
             println!("Nothing was deleted. A base that xt uses again is protected again.");
         }
-        Cmd::Gc { landed } => {
+        Cmd::Purge { dry_run } => purge::run(&Repo::open(&cwd)?, dry_run, cli.json)?,
+        Cmd::Gc { landed, dry_run, reclaim } => {
             let repo = Repo::open(&cwd)?;
+            if dry_run || reclaim {
+                storage::plan(&repo, dry_run, reclaim, landed)?.print(cli.json)?;
+                return Ok(0);
+            }
+            let _maintenance =
+                slots::maintenance(&repo)?.context("exclusive timing active or waiting. Retry gc later")?;
             let r = gc::run(&repo, landed)?;
             println!(
                 "Removed {} stale gate lane(s), {} half-built base(s), {} unused base(s), {} old log(s), {} old build snapshot(s), {} dead record(s).",
@@ -1898,12 +1938,6 @@ fn run() -> Result<i32> {
             }
             for w in &r.wires {
                 println!("Removed landed wire {w}");
-            }
-            if !r.marked.is_empty() {
-                println!(
-                    "In use, so removed as soon as nothing uses them: {}. `xt status` names what uses them.",
-                    r.marked.join(", ")
-                );
             }
             if r.surplus_slots > 0 {
                 println!("Removed {} idle surplus warm build folder(s).", r.surplus_slots);
@@ -2417,6 +2451,11 @@ fn run() -> Result<i32> {
         }
         Cmd::Cache { clear, trim } => {
             let repo = Repo::open(&cwd)?;
+            let _guard = if clear || trim {
+                Some(slots::maintenance(&repo)?.context("exclusive timing active or waiting")?)
+            } else {
+                None
+            };
             if clear {
                 rustcache::clear(&repo)?;
                 println!("Removed everything the Rust compile cache held.");
@@ -2693,6 +2732,12 @@ fn run() -> Result<i32> {
                             println!("{:<30} {}  ({size})", rec.name, path.display());
                         }
                     }
+                    for (name, path) in storage::retained(&repo) {
+                        if only.as_ref().is_none_or(|w| *w == name) {
+                            any = true;
+                            println!("{name} (retained) {}  ({})", path.display(), human(fsclone::measure(&path).1));
+                        }
+                    }
                     if !any {
                         println!("No scratch folders are recorded.");
                     }
@@ -2777,6 +2822,7 @@ fn run() -> Result<i32> {
             trim_all,
             repo: named_repo,
             take,
+            scratch,
             replace,
             command,
         } => {
@@ -2797,6 +2843,7 @@ fn run() -> Result<i32> {
                 }
                 if explain {
                     print!("{}", slots::explain(&repo));
+                    println!("{} {}", storage::brief(&repo), storage::SCRATCH_HELP);
                 }
                 print!("{}", plug::describe_queue(&repo, false));
                 print!("{}", slots::describe_locks(&repo));
@@ -2860,6 +2907,10 @@ fn run() -> Result<i32> {
                 &cwd,
                 &require_input,
             )?;
+            storage::check_output(&repo, &who, &command)?;
+            if scratch.is_some() && wire_here.is_none() {
+                bail!("--scratch needs a wire")
+            }
             let plan = artifact::plan(&cwd, &take, replace, warm)?;
             let last = if warm { warm::last_slot(&repo, &who) } else { None };
             let asked = std::time::Instant::now();
@@ -2940,6 +2991,10 @@ fn run() -> Result<i32> {
             });
             let mut extra_env_owned: Vec<(&str, String)> =
                 run_token.iter().map(|t| (procs::BUILD_RUN_VAR, t.clone())).collect();
+            if let Some(name) = scratch {
+                let path = storage::scratch(&repo, &who, &name)?;
+                extra_env_owned.push(("XT_SCRATCH", path.to_string_lossy().into_owned()));
+            }
             if compile
                 && !exclusive
                 && std::env::var_os("CARGO_BUILD_JOBS").is_none()
@@ -3173,6 +3228,9 @@ fn run() -> Result<i32> {
             }
             let index = held.iter().map(|s| s.index).min();
             let mut freed = housekeep::after_slot(&repo, index);
+            if let (true, Some(slot)) = (warm, index) {
+                storage::bound_slot(&repo, slot);
+            }
             if !warm {
                 if let Some((root, _)) = &wire_here {
                     let mine = housekeep::trim_target(&root.join("target"), None);
@@ -3295,6 +3353,7 @@ fn run() -> Result<i32> {
         }
         Cmd::Golden { cmd: GoldenCmd::Save { from } } => {
             let repo = Repo::open(&cwd)?;
+            let _guard = slots::maintenance(&repo)?.context("exclusive timing active or waiting")?;
             let saved = cargo::save(&repo, &from.unwrap_or(cwd), None, None)?;
             // Only the newest of each kind is used: older ones only cost room.
             for old in gc::old_goldens(&repo) {
@@ -3406,6 +3465,12 @@ fn show_setup(repo: &Repo) -> String {
     let quote = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
     let mut out = String::new();
     let mut command = vec!["xt init".to_string()];
+    for (flag, gb) in [("storage-limit-gb", repo.cfg.storage_limit_gb), ("slot-limit-gb", repo.cfg.slot_limit_gb)] {
+        if gb > 0 {
+            out.push_str(&format!("Storage policy --{flag} {gb}\n"));
+            command.push(format!("--{flag} {gb}"));
+        }
+    }
     match repo.cfg.checks.is_empty() {
         true => out.push_str("Checks: none.\n"),
         false => {
@@ -3660,6 +3725,8 @@ fn status(repo: &Repo, cwd: &Path, json: bool, all: bool, quick: bool, verbose: 
 }
 
 fn du(repo: &Repo, only: Option<&str>, json: bool) -> Result<()> {
+    let _guard =
+        slots::maintenance(repo)?.context("exclusive timing active or waiting. Retry disk measurement later")?;
     let mut rows = wire::usage(repo, only)?;
     rows.sort_by(|a, b| b.owned.cmp(&a.owned).then(b.bytes.cmp(&a.bytes)));
     // Crosstalk's own folders, when every wire is measured.
@@ -3726,6 +3793,9 @@ fn du(repo: &Repo, only: Option<&str>, json: bool) -> Result<()> {
                 "scratch": scratch_json,
                 "volume": space,
                 "accounting": account,
+                "storage_limit_gb":repo.cfg.storage_limit_gb,
+                "slot_limit_gb":repo.cfg.slot_limit_gb,
+                "audit":if only.is_none(){storage::audit(repo)}else{Vec::new()},
             }))?
         );
         return Ok(());
@@ -3744,6 +3814,11 @@ fn du(repo: &Repo, only: Option<&str>, json: bool) -> Result<()> {
         println!("{:>10}  {:>10}  {:>8}  scratch {}", human(f.owned), human(f.logical), f.files, p.display());
     }
     if only.is_none() {
+        println!("{}", storage::brief(repo));
+        for line in storage::audit(repo) {
+            println!("{line}");
+        }
+        println!("Inspect xt gc --dry-run and xt gc --dry-run --reclaim. {}", storage::SCRATCH_HELP);
         println!("Warm folders are caches (`--build-slots`). Kept files are saved wire output (`--kept-days`). The owner can run `xt gc` for idle surplus slots and expired keeps.");
     }
     match (repo.tier(), measured) {

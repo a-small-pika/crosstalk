@@ -325,7 +325,7 @@ shared notes and tasks. `note_add` and the `task_*` tools record findings and pr
 `checkpoint` saves uncommitted work. These tools act on the wire the server was started in; pass `wire` to name \
 another. Use background=true on long calls such as wire_new and plug, then poll job with job_id for the final result. \
 Use build and lock with command arrays or xt_cli with exact noninteractive arguments. Owner actions require XT_OWNER=1 on the server. \
-Use seed_group to preview additive configuration. Explicit todo releases your task claim. Keep checks self-contained to avoid stale output. \
+Use build scratch NAME and write to XT_SCRATCH. Never use unmanaged offloads. Inspect gc with dry_run and optional reclaim. Purge is human-only. Use xt_cli with purge --dry-run for review. Use seed_group to preview additive configuration. Explicit todo releases your task claim. Keep checks self-contained to avoid stale output. \
 Read phases on a landing or failure. In a shell use `xt build -- <command>` and `xt lock <name> -- <command>`. The last build line says how \
 the command ended. A timing that needs the machine to itself is \
 `xt build --exclusive -- <command>`: every other build waits for it, so keep it short, and it says whether other \
@@ -566,6 +566,7 @@ fn call(name: &str, args: &Value, cwd: &Path, data: &mut Value, given: &crate::i
             text.push_str(&crate::slots::describe_locks(&repo));
             if flag(args, "explain")? {
                 text.push_str(&crate::slots::explain(&repo));
+                text.push_str(&format!("\n{} {}", crate::storage::brief(&repo), crate::storage::SCRATCH_HELP));
             }
             Ok(text)
         }
@@ -1256,6 +1257,7 @@ impl Session {
 pub fn serve(repo: Option<&Path>) -> Result<()> {
     // Checks started by `plug` must not outlive a server that is killed.
     let _tie = crate::procs::Tie::new();
+    std::env::set_var("XT_MCP_CHILD", "1");
     let cwd = session_folder(repo)?;
     let stdin = std::io::stdin();
     let mut out = std::io::stdout();

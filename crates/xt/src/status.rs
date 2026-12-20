@@ -144,6 +144,7 @@ pub struct Report {
     pub trunk_checks: bool,
     /// Room on the wires' volume.
     pub volume: Option<crate::volume::Space>,
+    pub storage: String,
     /// How many tasks are not done, when that could be read.
     pub open_tasks: Option<usize>,
     /// When `xt du` last measured the wires.
@@ -371,6 +372,7 @@ pub fn gather(repo: &Repo, cwd: &Path, quick: bool) -> Result<Report> {
         last_plug,
         last_trunk_check,
         trunk_checks: !repo.cfg.trunk_checks.is_empty(),
+        storage: crate::storage::brief(repo),
         volume,
         open_tasks,
         measured_unix,
@@ -576,6 +578,7 @@ pub fn render(report: &Report, all: bool) -> String {
         (None, true) => out.push_str("Trunk checks: configured, not run yet. `xt check` runs them.\n"),
         (None, false) => {}
     }
+    out.push_str(&format!("{}\n", report.storage));
     if let Some(space) = &report.volume {
         for line in crate::volume::status_advice(space) {
             out.push_str(&format!("Disk: {line}\n"));

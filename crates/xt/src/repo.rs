@@ -106,6 +106,10 @@ pub struct Config {
     /// `xt doctor` warn, in GB. `None` means 15% of a volume of their own (`volume_file`), else 10 GB.
     #[serde(default)]
     pub min_free_gb: Option<u64>,
+    #[serde(default)]
+    pub storage_limit_gb: u64,
+    #[serde(default)]
+    pub slot_limit_gb: u64,
     /// `Some(false)` builds in wires without incremental state
     /// (`CARGO_INCREMENTAL=0`); `None` leaves it to the project.
     #[serde(default)]
@@ -531,6 +535,8 @@ impl Repo {
             seed: Vec::new(),
             seed_groups: Default::default(),
             min_free_gb: None,
+            storage_limit_gb: 0,
+            slot_limit_gb: 0,
             cargo_incremental: None,
             sccache: false,
             trunk_checks: Vec::new(),
@@ -620,6 +626,12 @@ impl Repo {
     }
 
     pub fn remove_record(&self, name: &str) {
+        if let Some(rec) = self.record(name) {
+            if let Err(e) = crate::storage::remember_scratch(self, &rec) {
+                eprintln!("crosstalk: retaining wire record because scratch tracking failed: {e}");
+                return;
+            }
+        }
         let _ = fs::remove_file(self.record_path(name));
     }
 

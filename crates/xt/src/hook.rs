@@ -503,6 +503,16 @@ fn guard_shell(input: &serde_json::Value) -> Result<()> {
     let command = input["tool_input"]["command"].as_str().unwrap_or("");
     // Looked at as text first: most commands are none of these, and opening
     // the repository costs more than reading the line.
+    if command.to_ascii_lowercase().contains("purge")
+        && simple_commands(command).iter().any(|w| {
+            after_program(w, "xt").is_some_and(|args| {
+                args.iter().any(|s| s == "purge") && !args.iter().any(|s| s == "--dry-run" || s == "--help")
+            })
+        })
+    {
+        deny("Crosstalk: purge is human-only. Use xt purge --dry-run. Never run it for the owner.");
+        return Ok(());
+    }
     let stash = command.contains("stash") && uses_git_stash(command);
     let powershell = input["tool_name"].as_str() == Some("PowerShell");
     let by_owner = std::env::var_os("XT_OWNER").is_some() || command.contains("XT_OWNER=1");
@@ -510,18 +520,29 @@ fn guard_shell(input: &serde_json::Value) -> Result<()> {
     let removal = ["rm", "Remove-Item", "rmdir", "rd ", "del ", "ri ", "worktree"].iter().any(|w| command.contains(w));
     let target = command.contains("CARGO_TARGET_DIR") || command.contains("--target-dir");
     let lower = command.to_lowercase();
+    let legacy = lower.contains("xt-offload") && !lower.contains("scratch add") && !by_owner;
     let stops = !by_owner
         && (["taskkill", "stop-process", "spps", "pkill", "killall"].iter().any(|w| lower.contains(w))
             || (powershell && lower.contains("kill")));
     let wire_rules = !by_owner && command.contains("xt") && (command.contains("plug") || command.contains("new"));
     let git_writes = command.contains("git") && GIT_WRITES.iter().any(|w| command.contains(w));
-    if !stash && owner.is_none() && !removal && !target && !stops && !wire_rules && !git_writes {
+    if !legacy && !stash && owner.is_none() && !removal && !target && !stops && !wire_rules && !git_writes {
         return Ok(());
     }
     let cwd = input_cwd(input);
     let Ok(repo) = Repo::open(&cwd) else { return Ok(()) };
     if !repo.initialised {
         return Ok(());
+    }
+    if legacy {
+        let who = crate::wire::locate(&repo, &cwd)
+            .and_then(|(p, _)| repo.records().into_iter().find(|r| r.path == p))
+            .map(|r| r.name)
+            .unwrap_or_default();
+        if crate::storage::check_output(&repo, &who, &[command.to_owned()]).is_err() {
+            deny(crate::storage::SCRATCH_HELP);
+            return Ok(());
+        }
     }
     if stash {
         deny(
@@ -1155,6 +1176,9 @@ pub fn context_for(cwd: &Path, model_known: bool) -> Option<String> {
     if !compact {
         text.push_str(" MCP supports build, lock, plug_queue, additive seed_group previews and xt_cli. Use background=true and poll job for long calls. Keep plug checks self-contained to avoid stale output. Read phases for timings. After transport loss reconnect and use health with wire and preview.head before retrying a plug. Build queues group cleanup after --take. Explicit todo releases your task claim.");
     }
+    if !compact {
+        text.push_str(" Use xt build --scratch NAME for generated output and write to XT_SCRATCH. Inspect xt gc --dry-run --reclaim before requesting cache cleanup. Never create unmanaged offloads or execute human-only purge.");
+    }
     // Asked for only while it is not known: what xt writes is signed with it.
     let here = wire::locate(&repo, cwd)
         .and_then(|(root, _)| repo.records().into_iter().find(|r| r.path == root))
@@ -1483,6 +1507,11 @@ its own branch that shares disk space with the others. Work reaches trunk only t
   naming files is marked `Possibly stale` once trunk changes them); track work with
   `xt task claim <id>`. Use `xt task claim <id> --takeover` only for an agreed handoff.
   Return partial work with `xt task update <id> --status todo --progress 30` to release your claim.
+- For large generated output use `xt build --scratch NAME -- <command>` and write
+  to `XT_SCRATCH`. Register other external output with `xt scratch add <folder>`.
+  Never create unmanaged offloads. Preserve evidence before removing a wire.
+  Check `xt du` and `xt gc --dry-run --reclaim` when space is short. Ask the
+  owner to reclaim caches. Cold reset with `xt purge` is human-only.
 - Keep plug checks self-contained. Build and test in one command to avoid stale output.
 - MCP has `build` and `lock` with command arrays, `plug_queue`, `seed_group` previews and
   `xt_cli` for exact CLI options. For long calls such as `wire_new`, set `background: true`
@@ -1853,6 +1882,13 @@ that shares disk space with the others. Finished work reaches trunk only through
   `XT_OWNER=1 xt ...` (in PowerShell, `$env:XT_OWNER=1; xt ...`). Builds and plugs give
   back room on their own when the volume is short. `xt status` shows how
   the last trunk check (`xt check`) went.
+- Use `xt scratch list` to review external output. `xt build --scratch NAME -- <command>`
+  registers a folder and supplies `XT_SCRATCH` to the command. Keep shared inputs,
+  source and final evidence separate. Review retained output before deletion.
+  Never work around a storage refusal with an unmanaged directory. Read `xt du`,
+  `xt gc --dry-run` and `xt gc --dry-run --reclaim` or MCP gc with dry_run.
+  Cleanup frees internal space. Compacting a VHDX requires an idle volume.
+  Only a person may confirm `xt purge`. Agents can use `xt purge --dry-run`.
 - Many commands take `--json`. If a `crosstalk` MCP server is connected, its tools do
   the same things from outside a sandboxed shell. If your session's permission rules
   refuse an `xt` command in the shell, use the tool of the same name (`sync`, `plug`,

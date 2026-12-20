@@ -116,13 +116,6 @@ fn short_why(used: &wire::InUse) -> String {
     format!("by {}", names.join(", "))
 }
 
-/// Mark a wire to be removed as soon as nothing uses it, and start watching.
-pub fn mark_for_removal(repo: &Repo, name: &str, head: &str) -> Result<()> {
-    queue(repo, name, head)?;
-    watch(repo, name);
-    Ok(())
-}
-
 fn queue(repo: &Repo, name: &str, head: &str) -> Result<()> {
     let mut rec = repo.record(name).ok_or_else(|| anyhow::anyhow!("not registered"))?;
     rec.remove_when_free = Some(head.to_string());

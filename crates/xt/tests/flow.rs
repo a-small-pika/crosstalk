@@ -5771,3 +5771,137 @@ fn mcp_reconnect_reports_original_commit_even_after_wire_removal() {
     assert!(info["queue"].as_array().unwrap().is_empty());
     assert!(info["recovery"].as_str().unwrap().contains("retry"));
 }
+
+#[test]
+fn storage_gc_previews_idle_cargo_without_touching_unknown_files() {
+    let lab = Lab::new("storage-plan");
+    let r = &lab.repo;
+    lab.ok(r, &["init", "--build-slots", "1"]);
+    let a = lab.wire("use-cache");
+    lab.ok(&a, &["build", "--warm", "--", "git", "--version"]);
+    let xt = lab.root.join("repo/.git/crosstalk");
+    let config: serde_json::Value = serde_json::from_slice(&fs::read(xt.join("config.json")).unwrap()).unwrap();
+    let slots = PathBuf::from(config["xt_dir"].as_str().unwrap()).join("slots");
+    let profile = slots.join("0/target/debug");
+    for d in ["deps", "incremental", ".fingerprint"] {
+        fs::create_dir_all(profile.join(d)).unwrap();
+    }
+    let cache = profile.join("deps/libtest-0123456789abcdef.rlib");
+    fs::write(&cache, vec![9; 8192]).unwrap();
+    fs::File::options().write(true).open(&cache).unwrap().sync_all().unwrap();
+    let precious = profile.join("deps/notes.txt");
+    fs::write(&precious, "mine").unwrap();
+    fs::create_dir_all(slots.join("9/target/debug/deps")).unwrap();
+    let unknown = slots.join("9/target/debug/deps/libabc-0123456789abcdef.rlib");
+    fs::write(&unknown, "unmanaged").unwrap();
+    let plan = lab.ok(r, &["gc", "--dry-run", "--reclaim", "--json"]);
+    let value: serde_json::Value = serde_json::from_str(&plan).unwrap();
+    assert!(value["estimated_bytes"].as_u64().unwrap() >= 8192, "{plan}");
+    assert!(cache.exists());
+    let lock = fs::OpenOptions::new().write(true).open(xt.join("slots/0.lock")).unwrap();
+    lock.lock().unwrap();
+    lab.ok(r, &["gc", "--reclaim"]);
+    assert!(cache.exists());
+    drop(lock);
+    lab.ok(r, &["gc", "--reclaim"]);
+    assert!(!cache.exists());
+    assert!(precious.exists() && unknown.exists());
+}
+
+#[test]
+fn storage_admission_reserves_capacity_and_explains_recovery() {
+    let lab = Lab::new("storage-limit");
+    let r = &lab.repo;
+    lab.ok(r, &["init", "--storage-limit-gb", "1", "--slot-limit-gb", "3"]);
+    let setup = lab.ok(r, &["init", "--show"]);
+    assert!(setup.contains("--storage-limit-gb 1") && setup.contains("--slot-limit-gb 3"), "{setup}");
+    let a = lab.wire("test-limit");
+    let out = lab.xt(&a, &["build", "--warm", "--", "git", "--version"]);
+    assert!(
+        !out.status.success() && text(&out).contains("storage limit") && text(&out).contains("gc --dry-run"),
+        "{}",
+        text(&out)
+    );
+    lab.ok(r, &["init", "--storage-limit-gb", "0"]);
+    lab.ok(&a, &["build", "--warm", "--", "git", "--version"]);
+}
+
+#[test]
+fn purge_demands_a_person_preserves_open_wires_and_reports_cache_scope() {
+    let lab = Lab::new("purge");
+    let r = &lab.repo;
+    lab.ok(r, &["init"]);
+    let a = lab.wire("landed");
+    fs::write(a.join("new"), "written").unwrap();
+    lab.commit_all(&a, "work");
+    lab.ok(&a, &["plug", "--keep-wire"]);
+    let b = lab.wire("in-progress");
+    fs::write(b.join("edited"), "unfinished").unwrap();
+    let fresh = lab.wire("fresh");
+    let cache = lab.root.join("repo.xt/cache/rust");
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(cache.join("cache"), "kept").unwrap();
+    let plan = lab.ok(r, &["purge", "--dry-run", "--json"]);
+    let info: serde_json::Value = serde_json::from_str(&plan).unwrap();
+    assert_eq!(info["landed"], serde_json::json!(["landed"]), "{plan}");
+    assert!(plan.contains("Rust compile cache") && plan.contains("in-progress") && plan.contains("fresh"));
+    let locked = lab.xt(r, &["purge"]);
+    assert!(!locked.status.success() && text(&locked).contains("terminal"), "{}", text(&locked));
+    let mcp = mcp_calls(r, &[("xt_cli", serde_json::json!({"args":["purge"]}))]);
+    assert!(mcp[0].1 && mcp[0].0.contains("human"), "{mcp:?}");
+    assert!(cache.join("cache").exists() && a.exists() && b.join("edited").exists() && fresh.exists());
+    fs::write(a.join("later"), "new edits").unwrap();
+    assert!(serde_json::from_str::<serde_json::Value>(&lab.ok(r, &["purge", "--dry-run", "--json"])).unwrap()
+        ["landed"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn managed_build_scratch_registers_preserves_and_reports_disconnected_output() {
+    let lab = Lab::new("scratch-out");
+    let r = &lab.repo;
+    lab.ok(r, &["init"]);
+    let a = lab.wire("jobs");
+    let mut cmd = vec!["build", "--here", "--scratch", "proof", "--"];
+    if cfg!(windows) {
+        cmd.extend(["cmd", "/C", "echo ok>%XT_SCRATCH%\\report.txt"])
+    } else {
+        cmd.extend(["sh", "-c", "echo ok >$XT_SCRATCH/report.txt"])
+    }
+    lab.ok(&a, &cmd);
+    let scratch = lab.ok(&a, &["scratch", "list"]);
+    assert!(scratch.contains("proof"), "{scratch}");
+    let plan = lab.ok(r, &["gc", "--dry-run", "--json"]);
+    assert!(plan.contains("proof"), "{plan}");
+    assert!(!lab.xt(&a, &["build", "--scratch", "../bad", "--", "git", "--version"]).status.success());
+    assert!(!lab.xt(&a, &["build", "--here", "--", "git", "--version", "C:/xt-offload/temp"]).status.success());
+    lab.ok(r, &["wire", "drop", "jobs", "--scratch", "keep"]);
+    let list = lab.ok(r, &["scratch", "list"]);
+    assert!(list.contains("proof") && list.contains("retained"), "{list}");
+}
+
+#[test]
+fn storage_protects_fresh_wires_and_exclusive_timings() {
+    let lab = Lab::new("storage-exclusive");
+    let r = &lab.repo;
+    lab.ok(r, &["init"]);
+    let a = lab.wire("untouched");
+    let barrier = r.join(".git/crosstalk/slots/barrier.lock");
+    let lock = fs::File::options().read(true).write(true).open(&barrier).unwrap();
+    lock.lock().unwrap();
+    for args in [vec!["gc", "--dry-run"], vec!["gc", "--reclaim"], vec!["purge", "--dry-run"]] {
+        let out = lab.xt(r, &args);
+        assert!(!out.status.success() && text(&out).contains("exclusive"), "{}", text(&out));
+    }
+    drop(lock);
+    lab.ok(r, &["gc", "--landed"]);
+    assert!(a.join(".git").exists(), "a clean wire at trunk has no landing");
+    let instructions = lab.ok(r, &["agents", "instructions"]);
+    assert!(
+        instructions.contains("XT_SCRATCH")
+            && instructions.contains("human-only")
+            && instructions.contains("gc --dry-run")
+    );
+}

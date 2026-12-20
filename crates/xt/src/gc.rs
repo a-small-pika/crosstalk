@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use crate::fsclone;
-use crate::git::{git, git_ok};
+use crate::git::git;
 use crate::repo::Repo;
 use crate::wire;
 
@@ -23,8 +23,6 @@ pub struct Report {
     /// Branches of removed wires, deleted now that trunk has their commits.
     pub branches: Vec<String>,
     pub wires: Vec<String>,
-    /// Landed wires in use, marked to go as soon as nothing uses them.
-    pub marked: Vec<String>,
     /// Folders of kept files past their age.
     pub kept: usize,
     /// Wires whose build output was trimmed because nothing has built in
@@ -44,11 +42,6 @@ pub struct Report {
 
 /// A wire nobody has built in for this long has its build output trimmed.
 const IDLE: Duration = Duration::from_secs(12 * 3600);
-
-/// Whether a wire has landed since it was made, by the record of plugs.
-pub fn has_landed(repo: &Repo, name: &str, created_unix: u64) -> bool {
-    crate::checks::records(repo).iter().any(|r| r.wire == name && r.state == "landed" && r.when_unix >= created_unix)
-}
 
 fn older_than(path: &Path, age: Duration) -> bool {
     fs::metadata(path)
@@ -185,27 +178,17 @@ pub fn run(repo: &Repo, landed: bool) -> Result<Report> {
     // Wires whose work is on trunk and that hold nothing uncommitted.
     if landed {
         let trunk = repo.trunk_commit()?;
-        let users = wire::Users::look(repo);
+        let records = crate::checks::records(repo);
+        let tasks = crate::tasks::list(repo)?;
         for rec in repo.records() {
-            if rec.adopted || !rec.path.is_dir() || rec.remove_when_free.is_some() {
+            let Some(_turn) = crate::slots::try_quiet(repo, &format!("remove-{}", crate::repo::dir_name(&rec.name)))?
+            else {
                 continue;
-            }
-            let clean = wire::status(&rec.path, &[]).map(|s| s.is_empty()).unwrap_or(false);
-            let done = git_ok(&rec.path, ["merge-base", "--is-ancestor", "HEAD", &trunk]);
-            if !clean || !done {
-                continue;
-            }
-            if users.of_quickly(&rec.path).is_none() {
-                if wire::drop_wire(repo, &rec.name, false).is_ok() {
-                    report.wires.push(rec.name);
-                }
-            } else if has_landed(repo, &rec.name, rec.created_unix) {
-                // A session is still open in it: it goes when that ends.
-                let marked = git(&rec.path, ["rev-parse", "HEAD"])
-                    .and_then(|head| crate::landed::mark_for_removal(repo, &rec.name, &head));
-                if marked.is_ok() {
-                    report.marked.push(rec.name);
-                }
+            };
+            if crate::purge::eligible(repo, &rec, &trunk, &records, &tasks).is_ok()
+                && wire::drop_wire_in_turn(repo, &rec.name, false).is_ok()
+            {
+                report.wires.push(rec.name);
             }
         }
     }
@@ -269,4 +252,109 @@ pub fn run(repo: &Repo, landed: bool) -> Result<Report> {
     report.bytes += report.build_data.bytes;
     report.room = crate::housekeep::make_room(repo, None, crate::housekeep::Need::Now);
     Ok(report)
+}
+
+/// Report candidates without running a sweep, pruning Git or changing a wire.
+pub fn preview(repo: &Repo, landed: bool, plan: &mut crate::storage::Plan) -> Result<()> {
+    let hour = Duration::from_secs(3600);
+    let dirs = |p: &Path| fs::read_dir(p).into_iter().flatten().flatten().map(|e| e.path()).collect::<Vec<_>>();
+    let days = repo.cfg.kept_days();
+    for p in dirs(&repo.cfg.xt_dir.join("kept")) {
+        if days > 0
+            && fs::metadata(&p)
+                .and_then(|m| m.created().or_else(|_| m.modified()))
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|a| a.as_secs() > days.saturating_mul(86400))
+        {
+            plan.candidate("expired keep", &p);
+        }
+    }
+    let lane = crate::cargo::lane_path(repo);
+    for p in dirs(&repo.cfg.xt_dir.join("gate")) {
+        if p != lane && !crate::links::is_link(&p) {
+            plan.candidate("stale gate lane (if idle)", &p)
+        }
+    }
+    for p in dirs(&repo.cfg.xt_dir.join("staging")) {
+        if older_than(&p, hour) {
+            plan.candidate("stale staging", &p)
+        }
+    }
+    for p in dirs(&repo.state.join("logs")) {
+        if older_than(&p, Duration::from_secs(7 * 86400)) {
+            plan.candidate("old log", &p)
+        }
+    }
+    for p in old_goldens(repo) {
+        plan.candidate("superseded snapshot", &p)
+    }
+    let copy = repo.cfg.xt_dir.join("seed");
+    if copy.is_dir() && (repo.cfg.seed.is_empty() || crate::seed::copy_dir(repo).is_none()) {
+        plan.candidate("unused seed copy", &copy)
+    }
+    let trunk = repo.trunk_commit()?;
+    for p in crate::base::prunable(repo, &trunk, hour) {
+        plan.candidate("unused base", &p)
+    }
+    let users = wire::Users::look(repo);
+    for p in dirs(&repo.cfg.xt_dir.join("slots")) {
+        let Some(i) = p.file_name().and_then(|s| s.to_str()).and_then(|s| s.parse::<usize>().ok()) else { continue };
+        if p != crate::warm::folder(repo, i) || !crate::warm::registered(repo, i) {
+            plan.skipped.push(format!("unverified slot {}", p.display()));
+            continue;
+        }
+        if !crate::storage::idle(repo, i) || users.of(&p).is_some() {
+            plan.skipped.push(format!("busy slot {i}"));
+            continue;
+        }
+        if i >= repo.build_slots() {
+            plan.candidate("surplus warm slot", &p)
+        } else {
+            crate::storage::profile_preview(plan, &p.join("target"));
+        }
+    }
+    let records = crate::checks::records(repo);
+    let tasks = crate::tasks::list(repo)?;
+    for r in repo.records() {
+        if !r.path.exists() {
+            plan.notes.push(format!("Missing wire record {}", r.name));
+            continue;
+        }
+        if r.removing.is_some() {
+            plan.notes.push(format!("Interrupted removal {}. Inspect before retrying wire drop.", r.name));
+            continue;
+        }
+        if landed || r.remove_when_free.is_some() {
+            match crate::purge::eligible(repo, &r, &trunk, &records, &tasks) {
+                Ok(_) => plan.candidate("landed wire subject to drop checks", &r.path),
+                Err(e) => plan.skipped.push(format!("wire {}: {e}", r.name)),
+            }
+        }
+    }
+    if let Ok(trees) = crate::git::worktrees(&repo.main) {
+        if let Ok(names) =
+            git(&repo.main, ["for-each-ref", "--format=%(refname:short)", "--merged", &trunk, "refs/heads/wire/"])
+        {
+            for name in names.lines().filter(|b| {
+                !b.is_empty()
+                    && !trees
+                        .iter()
+                        .any(|w| w.branch.as_deref().is_some_and(|s| s.trim_start_matches("refs/heads/") == *b))
+            }) {
+                plan.notes.push(format!("Merged branch without a checkout: {name}"));
+            }
+        }
+    }
+    let days = match repo.cfg.rust_cache_days {
+        0 => 14,
+        n => n,
+    };
+    for k in crate::rustcache::kept(repo) {
+        if k.last.elapsed().is_ok_and(|age| age.as_secs() > days.saturating_mul(86400)) {
+            plan.candidate("expired Rust compile", &k.path)
+        }
+    }
+    plan.notes.push("Estimate excludes conditional disk-pressure eviction, shared blocks, Git metadata and changes to active wires. Use xt gc --dry-run --reclaim to inspect idle Cargo intermediates separately.".into());
+    Ok(())
 }

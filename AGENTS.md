@@ -251,6 +251,14 @@ Built:
   `slots::collapse_running` groups maintenance for display only. Record the
   current check failure after computing history so same-commit retries count.
 
+- **Storage policy (0.29)**. `storage.rs` accounts for physical usage and
+  external scratch. `budget::Budget` reserves concurrent growth. Warm slots
+  evict older unique Cargo intermediates under slot and Cargo locks. Keep
+  `gc --dry-run` and `--reclaim` separate from the human-only cold reset in
+  `purge.rs`. Never execute purge as an agent. Use `xt purge --dry-run`.
+  Use `xt build --scratch NAME -- <command>` for generated output and
+  `XT_SCRATCH` inside the command. Never create unmanaged offload folders.
+
 Not built or not verified: packaging;
 Codex, Gemini CLI and opencode; Antigravity's hooks, and its MCP server in a real
 Antigravity session; re-attaching the volume after a real reboot; `xt volume grow`

@@ -617,6 +617,10 @@ pub fn create(repo: &Repo, name: &str, from: Option<&str>, verify: bool, full: b
     }
     crate::metrics::begin_wire();
     let _quiet = crate::slots::background(repo)?;
+    if repo.cfg.storage_limit_gb > 0 {
+        let volume = crate::volume::space(repo).context("cannot measure storage limit")?;
+        crate::storage::enforce(repo, &volume, 256 << 20)?;
+    }
     crate::rustcache::ensure(repo);
     // A description that is given must be one; none at all is recorded as such.
     let description = purpose.description.as_deref().map(crate::repo::check_description).transpose()?;

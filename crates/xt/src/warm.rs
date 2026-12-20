@@ -166,6 +166,14 @@ fn note_made(record: &Path, at: &Path, wire: &str, files: Vec<String>) {
     }
 }
 
+pub fn registered(repo: &Repo, index: usize) -> bool {
+    let path = folder(repo, index);
+    let Some(held) = fs::read(held_file(repo, index)).ok().and_then(|b| serde_json::from_slice::<Held>(&b).ok()) else {
+        return false;
+    };
+    crate::storage::verified(repo, &path) && head_of(&path).as_ref() == Some(&held.head)
+}
+
 fn held_file(repo: &Repo, index: usize) -> PathBuf {
     repo.state.join("slots").join("held").join(format!("{index}.json"))
 }
@@ -829,6 +837,7 @@ pub fn warm_up(repo: &Repo, command: &[String], limit: Option<std::time::Duratio
         keep_record(repo, index, held);
         note_made(&held_file(repo, index), &at, WARM_UP, made.ignored);
         crate::housekeep::trim_slot(repo, index);
+        crate::storage::bound_slot(repo, index);
         out.push((index, code, began.elapsed().as_secs()));
     }
     Ok(out)

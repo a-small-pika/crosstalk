@@ -371,6 +371,9 @@ pub fn advice(s: &Space) -> Vec<String> {
             human(s.host_free.unwrap_or(0)),
         ));
     }
+    if s.short() {
+        out.push("Inspect xt gc --dry-run --reclaim for idle Cargo caches. Use xt build --scratch NAME for external output. Never create unmanaged offloads.".into());
+    }
     if !s.low {
         return out;
     }
@@ -535,6 +538,9 @@ pub fn compact(repo: &crate::repo::Repo, dry_run: bool) -> Result<String> {
     if dry_run {
         return Ok(format!("Would run, with administrator rights:\n\n{script}"));
     }
+    let _guard = crate::slots::cold_reset(repo)?;
+    let _plug = crate::slots::try_named(repo, "plug-queue")?.context("plug active")?;
+    let _check = crate::slots::try_named(repo, "trunk-check")?.context("trunk check active")?;
     must_be_idle(&s.root)?;
     run_as_admin(&script)
 }

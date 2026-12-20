@@ -3,6 +3,26 @@
 Crosstalk is a preview. Versions before 1.0 may change commands and the layout of
 `.git\crosstalk` between minor versions; the notes below say when one does.
 
+## 0.29.0
+
+- Use `xt gc --dry-run` to inspect maintenance and `xt gc --dry-run --reclaim`
+  to preview a separate cleanup of idle Cargo intermediates. Both support
+  JSON. `xt gc --reclaim` checks ownership and locks again before cleanup.
+- `xt purge` is a human-only cold reset. It previews the scope and requires
+  typed confirmation from a local terminal in the main checkout. It leaves
+  in-progress wires alone. Agents can inspect `xt purge --dry-run`.
+- `xt gc --landed` now requires a recorded landing. A clean new wire at trunk
+  stays put. Busy wires are skipped.
+- Set `xt init --storage-limit-gb` for aggregate admission and
+  `--slot-limit-gb` to bound uniquely held Cargo intermediates per warm slot.
+  Use zero to turn either policy off.
+- `xt build --scratch NAME` registers an external output folder and sets
+  `XT_SCRATCH`. Retained output remains visible after a wire goes away.
+  Inspect external links and abandoned scratch with `xt du`.
+- Status, doctor, queue explanations, CLI help, MCP and generated agent
+  instructions cover storage recovery and safe scratch use. Cleanup and
+  cold resets respect exclusive benchmarks.
+
 ## 0.28.1
 
 This Windows preview includes the changes planned for 0.28.0. The 0.28.0

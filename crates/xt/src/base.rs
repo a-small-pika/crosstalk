@@ -155,7 +155,7 @@ pub fn choose(repo: &Repo, commit: &str) -> Result<(Base, Option<Delta>)> {
 
 /// Remove every complete base but the one for `keep` and those a wire still
 /// links into, if it is at least `min_age` old. The base lock must be held.
-fn prune_locked(repo: &Repo, keep: &str, min_age: std::time::Duration) -> usize {
+pub fn prunable(repo: &Repo, keep: &str, min_age: std::time::Duration) -> Vec<PathBuf> {
     let in_use: Vec<String> = repo.records().into_iter().map(|r| r.base).collect();
     let all = existing(repo);
     // With no base for `keep`, the newest stays: the next base is derived
@@ -164,14 +164,25 @@ fn prune_locked(repo: &Repo, keep: &str, min_age: std::time::Duration) -> usize 
         true => keep.to_string(),
         false => all.first().map(|(commit, _, _)| commit.clone()).unwrap_or_default(),
     };
-    let mut removed = 0;
+    let mut candidates = Vec::new();
     for (old_commit, old_dir, when) in all {
         let old_enough = SystemTime::now().duration_since(when).map(|age| age >= min_age).unwrap_or(false);
         if old_commit != keep && old_enough && old_dir.starts_with(base_root(repo)) && !in_use.contains(&old_commit) {
-            unprotect(&old_dir.join("tree"));
-            if fs::remove_dir_all(&old_dir).is_ok() {
-                removed += 1;
-            }
+            candidates.push(old_dir);
+        }
+    }
+    candidates
+}
+
+fn prune_locked(repo: &Repo, keep: &str, min_age: std::time::Duration) -> usize {
+    let mut removed = 0;
+    for old_dir in prunable(repo, keep, min_age) {
+        if old_dir.ancestors().any(crate::links::is_link) {
+            continue;
+        }
+        unprotect(&old_dir.join("tree"));
+        if fs::remove_dir_all(&old_dir).is_ok() {
+            removed += 1;
         }
     }
     removed

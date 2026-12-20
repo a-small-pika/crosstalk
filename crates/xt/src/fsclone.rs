@@ -619,9 +619,6 @@ impl Shared {
 /// What files share is kept aside, so that it can be counted once over many
 /// folders.
 pub fn footprint(root: &Path) -> Footprint {
-    let vol = volume_info(root).ok();
-    let cluster = vol.as_ref().map(|v| v.cluster).unwrap_or(4096);
-    let supports_clone = vol.as_ref().is_some_and(|v| v.supports_clone);
     let files: Vec<(PathBuf, u64)> = walkdir::WalkDir::new(root)
         .follow_root_links(false)
         .follow_links(false)
@@ -633,6 +630,13 @@ pub fn footprint(root: &Path) -> Footprint {
             (e.into_path(), len)
         })
         .collect();
+    selected(root, files, None)
+}
+
+pub fn selected(root: &Path, files: Vec<(PathBuf, u64)>, sizes: Option<&mut Vec<u64>>) -> Footprint {
+    let vol = volume_info(root).ok();
+    let cluster = vol.as_ref().map(|v| v.cluster).unwrap_or(4096);
+    let supports_clone = vol.as_ref().is_some_and(|v| v.supports_clone);
     // (size, own bytes, several names, measured, what it shares)
     type Row = (u64, u64, bool, Option<bool>, Option<FileBlocks>);
     let rows: Vec<Row> = files
@@ -661,6 +665,9 @@ pub fn footprint(root: &Path) -> Footprint {
             },
         )
         .collect();
+    if let Some(sizes) = sizes {
+        sizes.extend(rows.iter().map(|row| row.1));
+    }
     let mut out = Footprint { files: rows.len() as u64, ..Footprint::default() };
     out.shared.cluster = cluster;
     for (len, own, hard, measured, blocks) in rows {
