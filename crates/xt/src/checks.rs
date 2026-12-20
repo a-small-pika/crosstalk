@@ -364,11 +364,16 @@ pub fn failure_context(earlier: &[(&Record, &CheckRun)], wire: &str, now: u64) -
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default)]
+#[serde(default)]
 pub struct Phases {
     pub queue_ms: u64,
     pub preparation_ms: u64,
     pub slot_wait_ms: u64,
     pub checks_ms: u64,
+    pub save_ms: u64,
+    pub advance_ms: u64,
+    pub saved_files: u64,
+    pub saved_bytes: u64,
     pub landing_ms: u64,
 }
 

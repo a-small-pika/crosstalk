@@ -3,6 +3,23 @@
 Crosstalk is a preview. Versions before 1.0 may change commands and the layout of
 `.git\crosstalk` between minor versions; the notes below say when one does.
 
+## 0.28.0
+
+- MCP exposes the public CLI operations through named tools and `xt_cli`.
+  Builds and locks take command arrays and use the existing queue and
+  exclusive timing barrier. Connect only trusted clients. Owner operations
+  require a server started with `XT_OWNER=1`.
+- Pass `background: true` for slow operations, including wire creation,
+  builds and plugs. Poll `job` for the original result while the connection
+  remains available. `seed_group` previews additive changes before applying.
+- Returning a task to `todo` releases the owner's claim even when progress
+  is supplied. Explicit assignments and takeover protection still apply.
+- Plug previews warn about check order and stale gate output. Landings and
+  failed checks include phase timings. Long saves report file and byte
+  progress in the plug queue.
+- Windows builds flag possible stale companion executables and identify
+  programs running under the Cargo target after an in-place compile fails.
+
 ## 0.27.1
 
 Windows Cargo receipts recognize short and long spellings of the same

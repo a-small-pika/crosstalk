@@ -232,7 +232,7 @@ xt wire seed --wire docs-build --group manual
 
 The first line is for a new setup. In an existing repository, `--seed` replaces
 the list, so use `--add-seed` to extend it or just `--seed-group NAME=PATTERN`
-for a pattern already present. Repeat the flag to add group entries.
+for a pattern already present. Repeated flags append members without replacing existing entries or adding duplicates.
 `--seed-group NAME=none` removes the group. `xt init --show` lists definitions.
 `xt wire new <name> --seed-group NAME` accepts multiple groups. `--no-seed`
 retains saved build output. `--light` skips both. Full seeding is the default.
@@ -548,6 +548,16 @@ check that fails does so before a long build has run. `xt plug --dry-run` lists 
 in that order. `xt init --check-order given` runs them in the order given instead, and
 `--check-order fastest` goes back.
 
+Keep every check self-contained. An extra test can run before a project
+build and find a stale executable in the gate folder. Chain its own build
+and test in one check, or use a test command that builds its own inputs.
+A plug preview shows the planned order. A landing or failed check returns
+`phases` with `queue_ms`, `preparation_ms`, `slot_wait_ms`, `checks_ms`,
+`save_ms`, `advance_ms`, `saved_files` and `saved_bytes`. The existing
+`landing_ms` includes saving and advancing. Final evidence and worktree
+updates can add to total elapsed time. During copying, `xt plug --queue`
+shows progress at most once every two seconds.
+
 A change can need a check the repository does not run, such as a soak test or a
 benchmark. Add it for one plug, or for every plug of the wire:
 
@@ -787,7 +797,9 @@ xt task done t1
   check and the update happen in the same transaction. For an agreed handoff,
   run `xt task claim t1 --takeover`. Reassigning with `xt task update t1 --owner
   beta --takeover` records the previous owner too. The owner can release a task
-  with `--owner ""`. Anyone can pick up a landed task without a takeover.
+  with `--owner ""`. Use `xt task update t1 --status todo --progress 40` to
+  release your claim and keep partial progress. An explicit owner overrides
+  this default. Progress alone still moves a todo task to doing. Anyone can pick up a landed task without a takeover.
 - Each task keeps when it was made and last changed, who made it, and who wrote each
   line of its log (see [Who wrote it](#who-wrote-it)).
 - `xt task import <plan.md>` files a written plan's pieces as tasks: the rows of its
@@ -1528,6 +1540,13 @@ Keep output under ignored paths so it does not change the source tree.
 Receipts live under the repository's Crosstalk state. Evidence aliases must
 be single filenames. Two equal names receive distinct numbered copies.
 
+On Windows, a failed in-place Cargo compile lists running programs under
+its target directory. For an access error, wait for them to exit or publish
+a warm build to a separate path with `--take`. When recording executables,
+xt warns about a related sibling (such as `demo.exe` and `demo-runner.exe`)
+from a restore or at least a day older, unless both came from this run.
+These hints do not change the build result.
+
 MCP `artifact` lists receipts or takes `path` to inspect or `verify` as an
 array of paths. MCP `metrics` accepts `replay`. `build_queue` accepts
 `explain`. Use `no_seed` or `seed_groups` on `wire_new`, `groups` or `paths`
@@ -1611,17 +1630,67 @@ repository when the server is started outside it; started inside, it uses the fo
 it was started in. The Antigravity plugin passes `--repo`, because Antigravity does not
 say which folder it starts servers in.
 
+The server offers a named tool for each public operation. For example,
+`wire_wait`, `task_import`, `note_show`, `scratch_remove`, `agents_guide` and
+`volume_status` follow their CLI names. Discover the arguments with
+`tools/list`. The table below covers the original tools with specialized
+results. The additional tools derive their arguments from the CLI. Use
+underscores for field names, strings for option values (including durations
+and counts), booleans for switches and string arrays for repeated options.
+Pass `json: true` to request machine-readable output where supported.
+
+Use `xt_cli` to supply any noninteractive CLI options exactly. Provide
+`args` without the program name, for example `["wire","seed","--all"]` or
+`["checkpoint","--all"]`. Use `["build","--help"]` for command help. The
+server calls its own executable with an argument vector. It refuses nested
+MCP servers, interactive terminal mode, internal workers and a build
+`--repo` override. Use the listing tools for the terminal views. Use
+`wire` to select an existing checkout. Hook calls take an event object in
+`input`. Feedback operations require feedback to be enabled in the repository.
+
+Only connect trusted clients. The server can run programs with its account's
+permissions through builds, locks and plug checks. For setup changes, hook
+events, installation, storage management and other owner operations, start a
+separate server with `XT_OWNER=1` after the owner authorizes the action.
+Ordinary installations leave this unset. `init` with `show: true`, volume
+status and volume dry runs are available without it. Owner checks help
+prevent accidental changes. They do not sandbox commands.
+
+Use the following arguments with the named tools.
+
+| Tool | Example arguments | Result |
+|---|---|---|
+| `wire_new` | `{"name":"loader","description":"Verify the new asset loader with packaged game tests","background":true}` | Poll `job` before editing. Use `verify: true` for an additional Git check. |
+| `job` | `{"job_id":"j1","wait_ms":1000}` | Returns `running` or the original result with its error flag. |
+| `build` | `{"wire":"loader","command":["cargo","test"],"exclusive":true,"background":true}` | Uses the same queue, all-slot barrier and load monitor as the CLI. |
+| `lock` | `{"name":"device","command":["python","test.py"]}` | Holds the named lock while running the program. |
+| `plug_queue` | `{}` | Lists ordered tickets, including the progress of a long save. |
+| `seed_group` | `{"group":"game","paths":["assets/maps","assets/music"]}` | Returns `before`, `after` and `added_to_seed_list`. The default is a preview. Set `dry_run: false` on an owner server to append and deduplicate. Use `wire_seed` to hydrate existing wires. |
+
+Add `background: true` to a slow operation to get a connection-local
+`job_id` immediately. Other requests can proceed on the same connection.
+A poll waits zero milliseconds by default and up to 60000 on request.
+Eight jobs can run at once per connection. The server retains up to 64 jobs
+and evicts the oldest completed job first. A clean disconnect waits for
+outstanding jobs. Results expire at disconnect. For the CLI's detached
+`wire new --background` workflow use `wire_wait` instead.
+
+The CLI-backed tools return `exit_code`, `output`, `stderr` and `truncated`
+in structured content. Each output stream retains its last 512 KiB. Complete
+JSON output requested with `--json` is parsed. A nonzero exit sets `isError`.
+Use the specialized `plug` tool for landing states and timing details.
+
 | Tool | Same as | Arguments |
 |---|---|---|
-| `status` | `xt status` plus the session's rules | `all`, `quick` |
-| `wire_new` | `xt wire new` | `name`, `description`, `from`, `full`, `no_build_output`, `carry`, `own` |
+| `status` | `xt status` plus the session's rules | `all`, `quick`, `verbose` |
+| `wire_new` | `xt wire new` | `name`, `description`, `from`, `full`, `verify`, `light`, `no_seed`, `seed_groups`, `no_build_output`, `carry`, `own` |
 | `wire_describe` | `xt wire describe` | `description`, `wire` |
 | `wire_ready` | `xt wire ready` | `note`, `clear`, `wire` |
-| `wire_seed` | `xt wire seed` | `wire` |
+| `wire_seed` | `xt wire seed` | `wire`, `groups`, `paths` |
 | `feedback` | `xt feedback add`, offered only where feedback is on | `text`, `kind`, `about`, `same_as`, `wire` |
 | `feedback_list` | `xt feedback list` and `guide`, offered only where feedback is on | `guide`, `all`, `id` |
 | `feedback_mark` | `xt feedback mark`, offered only where feedback is on | `ids`, `state`, `note`, `version`, `wire` |
-| `plug` | `xt plug` | `wire`, `keep_wire`, `checks`, `retries`, `evidence`, `evidence_note`, `dry_run`, `with`, `run_checks` |
+| `plug` | `xt plug` | `wire`, `keep_wire`, `checks`, `retries`, `evidence`, `evidence_note`, `dry_run`, `with`, `run_checks`, `group`, `cancel` |
 | `sync` | `xt sync` | `from`, `wire` |
 | `own` | `xt own` | `paths`, `deep`, `for`, `wire` |
 | `checkpoint` | `xt checkpoint` | `restore`, `wire` |
@@ -1631,10 +1700,10 @@ say which folder it starts servers in.
 | `task_list` | `xt task list` and `show` | `all`, `id` |
 | `task_add` | `xt task add` | `title`, `note`, `wire` |
 | `task_update` | `xt task update`, `claim` and `done` | `id`, `status`, `progress`, `note`, `owner`, `takeover`, `wire` |
-| `wire_drop` | `xt wire drop` | `name`, `dry_run`, `force`, `stop_orphans`, `keep`, `allow_large_keep`, `scratch`, `group`, `when_free` |
+| `wire_drop` | `xt wire drop` | `name`, `dry_run`, `force`, `verbose`, `stop_orphans`, `keep`, `allow_large_keep`, `scratch`, `group`, `when_free` |
 | `wire_checks` | `xt wire checks` | `add`, `remove`, `wire` |
 | `scratch_add` | `xt scratch add` | `path`, `wire` |
-| `evidence_add` | `xt evidence add` | `files`, `note`, `wire`, `landing` |
+| `evidence_add` | `xt evidence add` | `files`, `name`, `note`, `wire`, `landing` |
 
 A tool that acts on one wire uses the wire the server was started in. `wire` names
 another, so the tools also work when the session started in the main folder. The
@@ -1655,11 +1724,6 @@ Omit `wire` to sign notes and task changes from the current folder.
 | `wire_new` | `created` includes the wire, branch and path. `incomplete` is an error with the same details. Inspect the existing wire before retrying. |
 | `wire_drop` | A dry run reports `ready` or `blocked`. Check `blocked` and `errors` for the affected wires. An immediate successful removal reports `removed`. |
 | `task_list`, `task_add`, `task_update` | Read `tasks` for a list or `task` for an individual task. Claim with `status: "doing"`. An ownership conflict returns `owned` with the current `owner` and task `id`. Pass `takeover: true` only for an agreed handoff. |
-
-Not offered as tools, on purpose: `xt build` and `xt lock` run commands, so agents run
-them in a shell; set-up and housekeeping (`init`, `agents`, `volume`, `gc`, `golden`,
-`adopt`, `wire migrate`, `check`, `doctor`, `du`, `index --rebuild`) are for the
-repository's owner.
 
 ### The shared volume
 

@@ -49,6 +49,7 @@ pub enum Outcome {
         /// A trunk check (`xt check`) was started in the background.
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         trunk_check_started: bool,
+        phases: checks::Phases,
         ms: u64,
     },
     /// Trunk already had everything.
@@ -64,6 +65,7 @@ pub enum Outcome {
         /// room did not get it through: the work itself may well be fine.
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         volume_full: bool,
+        phases: checks::Phases,
     },
 }
 
@@ -253,6 +255,8 @@ fn cover(all: Vec<Check>, changed: &[String]) -> Coverage {
 
 /// The checks a wire's plug runs beside the repository's: the wire's own
 /// (`xt wire checks`), then the ones given for this plug (`--check`).
+const CHECK_ORDER: &str = "Keep each check self-contained. Checks may run shortest first or be skipped. Build and test in one command to avoid stale gate executables.";
+
 fn own_checks(repo: &Repo, name: &str, extra: &[String]) -> Vec<Check> {
     repo.record(name).map(|r| r.checks).unwrap_or_default().iter().chain(extra.iter()).map(|c| Check::always(c)).collect()
 }
@@ -336,6 +340,8 @@ pub struct Preview {
     pub changed: Vec<String>,
     /// The checks that would run on the merged result.
     pub would_run: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     #[serde(skip)]
     selected: Vec<Check>,
     /// Checks left out because the merge changes nothing they cover.
@@ -493,6 +499,7 @@ pub fn preview(repo: &Repo, root: &Path, name: &str, extra: &[String], with: &[S
         conflicts: Vec::new(),
         changed: Vec::new(),
         would_run: Vec::new(),
+        warning: None,
         selected: Vec::new(),
         skipped: Vec::new(),
         uncovered: Vec::new(),
@@ -580,6 +587,9 @@ pub fn preview(repo: &Repo, root: &Path, name: &str, extra: &[String], with: &[S
     let mut run = cov.run.clone();
     checks::order(repo, &mut run);
     preview.would_run = run.iter().map(Check::describe).collect();
+    if !mine.is_empty() {
+        preview.warning = Some(CHECK_ORDER.into());
+    }
     preview.selected = run;
     preview.skipped = cov.skipped;
     preview.uncovered = cov.uncovered;
@@ -735,6 +745,9 @@ pub fn describe_preview(p: &Preview) -> String {
              merges it first, and `--run-checks` runs the checks on the two together.\n",
             checks::name_some(files, 4)
         ));
+    }
+    if let Some(warning) = &p.warning {
+        out.push_str(&format!("  {warning}\n"));
     }
     match p.would_run.is_empty() {
         true => out.push_str(
@@ -945,7 +958,8 @@ impl Job<'_> {
         self.queue.say("advancing trunk");
         git(&repo.main, ["update-ref", "-m", &self.message, TRUNK_REF, commit, expected])
             .context("trunk moved while this plug was being checked")?;
-        phases.landing_ms += millis(landing);
+        phases.advance_ms = millis(landing);
+        phases.landing_ms += phases.advance_ms;
         self.phases.set(phases);
         self.record("landed", commit, &checks, &cov, &build_output);
         // Evidence is kept with the landing; a file that cannot be kept never
@@ -994,6 +1008,7 @@ impl Job<'_> {
             wire_note,
             wire_after: None,
             trunk_check_started: false,
+            phases,
             ms: self.started.elapsed().as_millis() as u64,
         })
     }
@@ -1339,6 +1354,9 @@ fn plug_in_queue(repo: &Repo, root: &Path, name: &str, options: &PlugOptions) ->
     let from = start(repo)?;
     let mut onto = from.onto.clone();
     let mut mine = own_checks(repo, name, &options.checks);
+    if !mine.is_empty() || !group.is_empty() {
+        eprintln!("crosstalk: {CHECK_ORDER}");
+    }
     if !group.is_empty() {
         if members(repo, name, &options.group)? != group {
             bail!("group changed while waiting to plug")
@@ -1459,10 +1477,11 @@ fn plug_in_queue(repo: &Repo, root: &Path, name: &str, options: &PlugOptions) ->
     }
     // A failure may not be the wire's: say what else was in the merge.
     match outcome {
-        Ok(Outcome::Failed { check, log, tail, volume_full }) if from.direct > 0 && !volume_full => Ok(Outcome::Failed {
+        Ok(Outcome::Failed { check, log, tail, volume_full, phases }) if from.direct > 0 && !volume_full => Ok(Outcome::Failed {
             check,
             log,
             volume_full,
+            phases,
             tail: format!(
                 "{tail}\nNote: the merge that was checked also holds {} commit(s) made directly on branch `{}`, \
                  which trunk does not have yet. If they are what fails, fix them on that branch.",
@@ -1704,6 +1723,7 @@ fn in_lane(job: &Job, lane: &Path, commit: Option<&str>, made: Option<&wire::Mat
                 tail: tail_of(&log, 25) + &note + &flaky + &missing_note,
                 log,
                 volume_full,
+                phases,
             });
         }
     }
@@ -1716,15 +1736,33 @@ fn in_lane(job: &Job, lane: &Path, commit: Option<&str>, made: Option<&wire::Mat
     // A lane that passed its checks is the only source of fully valid build
     // output. Saved before trunk moves, so the next wire made from the new
     // trunk finds it.
-    if lane.join("target").is_dir()
-        && cargo::save(repo, lane, Some(cargo::LaneSource { commit: &merged, base: &base_commit })).is_ok()
-    {
-        // Every change to the lockfile leaves an output behind.
-        for old in crate::gc::old_goldens(repo) {
-            let _ = fs::remove_dir_all(old);
+    if lane.join("target").is_dir() {
+        // Parallel file copies share a single rate-limited ticket writer.
+        let mut entry = job.queue.entry.clone();
+        entry.expected_end = job.queue.expected.get();
+        let note = &job.queue.ticket.note;
+        let last = std::sync::Mutex::new((saving, entry));
+        let progress = |files, bytes| {
+            let Ok(mut state) = last.try_lock() else { return };
+            if state.0.elapsed().as_secs() >= 2 {
+                state.0 = Instant::now();
+                state.1.stage = format!("saving checked build output ({files} files, {bytes} bytes)");
+                if let Ok(data) = serde_json::to_vec(&state.1) {
+                    let _ = crate::repo::atomic_write(note, data);
+                }
+            }
+        };
+        let source = cargo::LaneSource { commit: &merged, base: &base_commit };
+        if let Ok(saved) = cargo::save(repo, lane, Some(source), Some(&progress)) {
+            phases.saved_files = saved.stats.files;
+            phases.saved_bytes = saved.stats.bytes;
+            for old in crate::gc::old_goldens(repo) {
+                let _ = fs::remove_dir_all(old);
+            }
         }
     }
-    phases.landing_ms = millis(saving);
+    phases.save_ms = millis(saving);
+    phases.landing_ms = phases.save_ms;
     job.phases.set(phases);
     job.land(&merged, ran, cov, build_output)
 }
@@ -1901,7 +1939,7 @@ pub fn describe(outcome: &Outcome) -> String {
             "Conflict with trunk in: {}. Run `xt sync` in the wire, resolve, commit, and plug again.",
             files.join(", ")
         ),
-        Outcome::Failed { check, log, tail, volume_full: true } => format!(
+        Outcome::Failed { check, log, tail, volume_full: true, .. } => format!(
             "Not landed: the wires' volume filled up while `{check}` ran, and removing build data that builds can make \
              again did not free enough. No check failed, so the work in this wire is not at fault: do not debug the check. \
              Trunk was not changed. Plug again once there is room (the repository's owner frees it). Full log: {}\n\

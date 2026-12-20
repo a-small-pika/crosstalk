@@ -1023,7 +1023,14 @@ fn mcp_offers_every_tool_and_acts_on_a_named_wire_from_the_main_folder() {
             "wire_seed",
             "build_queue",
             "metrics",
-            "artifact"
+            "artifact", "seed_group", "init", "doctor", "artifact_list", "artifact_inspect", "artifact_verify",
+            "wire_wait", "wire_list", "wire_trim", "wire_migrate", "evidence_list", "scratch_list", "scratch_remove",
+            "cache", "whoami", "check", "build", "lock", "note_list", "note_show", "golden_save", "agents_install",
+            "agents_print", "agents_instructions", "agents_guide", "adopt", "du", "hook_worktree_create",
+            "hook_worktree_remove", "hook_session_start", "hook_subagent_start", "hook_pre_tool_use",
+            "hook_post_tool_use", "index", "task_show", "task_claim", "task_done", "task_import", "web",
+            "volume_create", "volume_remove", "volume_grow", "volume_compact", "volume_status", "unlock",
+            "gc", "update", "plug_queue", "xt_cli", "job"
         ]
     );
     for t in tools {
@@ -5521,4 +5528,214 @@ fn in_place_cargo_executable_has_fresh_receipts() {
         assert!(info.contains(state), "{info}");
         lab.ok(&a, &["artifact", "verify", path]);
     }
+}
+
+#[test]
+fn explicit_todo_releases_partial_work_for_the_next_wire() {
+    use serde_json::json;
+    let lab = Lab::new("todo-handoff");
+    let r = &lab.repo;
+    lab.ok(r, &["init"]);
+    let a = lab.wire("first");
+    let b = lab.wire("next");
+    lab.ok(r, &["task", "add", "Check the handoff"]);
+    lab.ok(&a, &["task", "claim", "t1"]);
+    assert!(!lab.xt(&b, &["task", "update", "t1", "--status", "todo"]).status.success());
+    lab.ok(&a, &["task", "update", "t1", "--status", "todo", "--progress", "30", "--note", "continue later"]);
+    let show = lab.ok(r, &["task", "show", "t1", "--json"]);
+    let task: serde_json::Value = serde_json::from_str(&show).unwrap();
+    assert_eq!(task["status"], "todo");
+    assert_eq!(task["progress"], 30);
+    assert_eq!(task["owner"], "");
+    lab.ok(&b, &["task", "claim", "t1"]);
+    let reply = mcp_calls(r, &[("task_update", json!({"id":"t1","wire":"next","status":"todo","progress":40}))]);
+    assert!(!reply[0].1, "{:?}", reply);
+    lab.ok(&a, &["task", "claim", "t1"]);
+}
+
+#[test]
+fn mcp_plug_reports_order_warning_and_save_phases() {
+    use serde_json::json;
+    let lab = Lab::new("plug-timing");
+    let r = &lab.repo;
+    lab.ok(r, &["init", "--check", "git --version"]);
+    let a = lab.wire("phase");
+    fs::write(a.join("src/new"), "new").unwrap();
+    lab.commit_all(&a, "addition");
+    let replies = mcp_session(
+        r,
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"plug","arguments":{"wire":"phase","checks":["python test.py"],"dry_run":true}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"plug","arguments":{"wire":"phase","keep_wire":true}}}),
+        ],
+    );
+    let preview = &replies[0]["result"];
+    assert!(preview.to_string().contains("self-contained") && preview.to_string().contains("stale"), "{preview}");
+    let landed = &replies[1]["result"]["structuredContent"];
+    assert_eq!(landed["state"], "landed", "{landed}");
+    for key in ["queue_ms", "slot_wait_ms", "preparation_ms", "checks_ms", "save_ms", "advance_ms"] {
+        assert!(landed["phases"][key].is_u64(), "{key} {landed}");
+    }
+}
+
+#[test]
+fn mcp_background_wire_keeps_reads_live_and_returns_original_result() {
+    use serde_json::json;
+    let lab = Lab::new("mcpjobs");
+    let r = &lab.repo;
+    lab.ok(r, &["init"]);
+    let call = |id, name: &str, args| json!({"jsonrpc":"2.0","method":"tools/call","id":id,"params":{"name":name,"arguments":args}});
+    let results = mcp_session(
+        r,
+        &[
+            call(
+                1,
+                "wire_new",
+                json!({"name":"future","description":"Run the wire creation asynchronously and preserve session identity","background":true,"session":"earlier"}),
+            ),
+            call(2, "task_list", json!({})),
+            call(3, "job", json!({"job_id":"j1","wait_ms":30000})),
+            call(4, "job", json!({"job_id":"j1"})),
+        ],
+    );
+    let start = &results[0]["result"]["structuredContent"];
+    assert_eq!(start["state"], "running", "{start}");
+    assert_eq!(start["job_id"], "j1");
+    assert_eq!(results[1]["result"]["isError"], false);
+    let done = &results[2]["result"];
+    assert_eq!(done["isError"], false, "{done}");
+    assert!(done["structuredContent"]["path"].is_string(), "{done}");
+    assert_eq!(done, &results[3]["result"]);
+}
+
+#[test]
+fn mcp_cli_parity_runs_queued_commands_and_guards_scope() {
+    use serde_json::json;
+    let lab = Lab::new("mcpcli");
+    let r = &lab.repo;
+    lab.ok(r, &["init"]);
+    let a = lab.wire("chosen");
+    let replies = mcp_calls(
+        r,
+        &[
+            (
+                "build",
+                json!({"wire":"chosen","exclusive":true,"here":true,"command":["git","rev-parse","--show-toplevel"]}),
+            ),
+            ("lock", json!({"name":"test","command":["git","--version"]})),
+            ("xt_cli", json!({"args":["init","--show"]})),
+            ("wire_list", json!({"json":true})),
+            ("plug_queue", json!({})),
+            ("xt_cli", json!({"args":["build","--repo","somewhere","--","git","--version"]})),
+            ("xt_cli", json!({"args":["feedback","list"]})),
+            ("xt_cli", json!({"args":["mcp"]})),
+            ("xt_cli", json!({"args":["init","--feedback","on"]})),
+            ("build", json!({"command":["git","nonsense"]})),
+            ("task_show", json!({"id":"t1","unknown":true})),
+        ],
+    );
+    for (i, (text, failed)) in replies.iter().enumerate() {
+        assert_eq!(*failed, i >= 5, "{i} {text}");
+    }
+    assert!(
+        replies[0].0.to_lowercase().contains(&a.display().to_string().replace('\\', "/").to_lowercase()),
+        "{:?}",
+        replies[0]
+    );
+    assert!(replies[1].0.contains("git version"));
+    assert!(replies[3].0.contains("chosen"));
+}
+
+#[test]
+fn mcp_seed_group_previews_and_appends_only_with_owner() {
+    use serde_json::json;
+    let lab = Lab::new("seed-edit");
+    let r = &lab.repo;
+    lab.ok(r, &["init", "--add-seed", "old", "--seed-group", "fps=old"]);
+    let event = |dry| json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"seed_group","arguments":{"group":"fps","paths":["two","one","two"],"dry_run":dry}}});
+    let results = mcp_session(r, &[event(true), event(false)]);
+    let preview = &results[0]["result"]["structuredContent"];
+    assert_eq!(preview["before"], json!(["old"]), "{results:?}");
+    assert_eq!(preview["after"], json!(["old", "one", "two"]));
+    assert_eq!(results[1]["result"]["isError"], true);
+    let config = r.join(".git/crosstalk/config.json");
+    assert!(!fs::read_to_string(&config).unwrap().contains("\"two\""));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_xt"))
+        .arg("mcp")
+        .env("XT_OWNER", "1")
+        .current_dir(r)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write;
+    writeln!(child.stdin.take().unwrap(), "{}", event(false)).unwrap();
+    let reply: serde_json::Value = serde_json::from_slice(&child.wait_with_output().unwrap().stdout).unwrap();
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    let cfg: serde_json::Value = serde_json::from_slice(&fs::read(config).unwrap()).unwrap();
+    assert_eq!(cfg["seed_groups"]["fps"], preview["after"]);
+    assert_eq!(cfg["seed"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn windows_build_hints_name_stale_siblings_and_live_target_processes() {
+    if !cfg!(windows) {
+        return;
+    }
+    let lab = Lab::new("exe-hints");
+    let r = &lab.repo;
+    fs::write(r.join(".gitignore"), "target/\n").unwrap();
+    lab.commit_all(r, "ignore outputs");
+    lab.ok(r, &["init"]);
+    let a = lab.wire("programs");
+    let dir = a.join("target/fast");
+    fs::create_dir_all(&dir).unwrap();
+    let old = fs::File::create(dir.join("demo-runner.exe")).unwrap();
+    old.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(172800)).unwrap();
+    drop(old);
+    let built = lab.xt(
+        &a,
+        &["build", "--here", "--take", "target/fast/demo.exe", "--", "cmd", "/C", "echo new>target\\fast\\demo.exe"],
+    );
+    assert!(
+        built.status.success() && text(&built).contains("demo-runner.exe") && text(&built).contains("stale sibling"),
+        "{}",
+        text(&built)
+    );
+    let busy = dir.join("busy.exe");
+    fs::copy(PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/ping.exe"), &busy).unwrap();
+    let mut running =
+        Command::new(&busy).args(["-n", "60", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+    let failed = lab.xt(&a, &["build", "--here", "--", "cargo", "build", "--offline", "--target-dir", "target"]);
+    let _ = running.kill();
+    let _ = running.wait();
+    assert!(
+        !failed.status.success()
+            && text(&failed).contains("busy.exe")
+            && text(&failed).contains(&running.id().to_string())
+            && text(&failed).contains("--take"),
+        "{}",
+        text(&failed)
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn mcp_can_read_tasks_while_a_slow_command_runs_and_retrieve_failure() {
+    use serde_json::json;
+    let lab = Lab::new("job-failure");
+    lab.ok(&lab.repo, &["init"]);
+    let calls = mcp_calls(
+        &lab.repo,
+        &[
+            (
+                "lock",
+                json!({"name":"slow","command":["cmd","/C","ping -n 5 127.0.0.1 >nul & exit /b 7"],"background":true}),
+            ),
+            ("task_list", json!({})),
+            ("job", json!({"job_id":"j1"})),
+            ("job", json!({"job_id":"j1","wait_ms":30000})),
+        ],
+    );
+    assert!(!calls[0].1 && !calls[1].1 && calls[2].0.contains("Poll job") && calls[3].1, "{calls:?}");
 }

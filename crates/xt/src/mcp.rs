@@ -1,6 +1,8 @@
 //! A small MCP server over stdio (JSON-RPC 2.0, one message per line). It
 //! runs outside an agent's sandbox, so it can do what a sandboxed shell cannot.
 
+mod bridge;
+
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
@@ -29,6 +31,15 @@ fn tools(feedback: bool) -> Value {
             list.extend(feedback_tools());
         }
     }
+    let list = all.as_array_mut().unwrap();
+    list.push(json!({"name":"seed_group","description":"Preview adding paths to the seed list and group without replacing any members. Set dry_run=false to apply on an owner server (XT_OWNER=1). Hydrate existing wires with wire_seed.",
+        "inputSchema":{"type":"object","properties":{"group":{"type":"string"},"paths":{"type":"array","items":{"type":"string"}},"dry_run":{"type":"boolean","default":true}},"required":["group","paths"]}}));
+    bridge::extend(list, feedback);
+    for tool in list.iter_mut() {
+        tool["inputSchema"]["properties"]["background"] = json!({"type":"boolean","description":"Return a job_id immediately. Poll job on this connection for the full result."});
+    }
+    list.push(json!({"name":"job","description":"Poll a background operation on this connection for its original result, including errors.",
+        "inputSchema":{"type":"object","properties":{"job_id":{"type":"string"},"wait_ms":{"type":"integer","minimum":0,"maximum":60000}},"required":["job_id"]}}));
     all
 }
 
@@ -90,6 +101,7 @@ fn base_tools() -> Value {
                 "name": { "type": "string", "description": "Letters, digits, . _ - and /" },
                 "description": { "type": "string", "description": "What the wire is for and what done looks like, in 8 to 32 words" },
                 "from": { "type": "string", "description": "What to start from instead of trunk: another wire's name (to stack on its unlanded work), a branch or a commit" },
+                "verify": {"type":"boolean","description":"Check that the new worktree matches its commit"},
                 "full": { "type": "boolean", "description": "Make every folder a real, writable copy instead of linking any to the shared base. Slower" },
                 "no_seed":{"type":"boolean","description":"Skip seeds while keeping saved build output"},
                 "seed_groups":{"type":"array","items":{"type":"string"},"description":"Only these configured seed groups"},
@@ -101,7 +113,7 @@ fn base_tools() -> Value {
         },
         {
             "name": "plug",
-            "description": "For previews set dry_run to true. Read structuredContent.state and isError. Only landed advances trunk. Merge a wire onto trunk, run the project's checks on the merged result, and land it only if they pass. Commit first: uncommitted work is not plugged. Returns landed (with the commit, exactly which checks were run on the merged result, which were left out because the merge changes nothing they cover, and whether the main folder followed) or nothing to plug. After a landing the wire is removed, or, while a session or other process uses it, removed as soon as nothing does, unless it gets new work first (and unless the repository keeps landed wires, or keep_wire is true). Start the next piece of work in a new wire with wire_new. A landing proves only what those checks test; with none configured it proves only that the merge was clean. A conflict (with the files; call sync, resolve, commit, plug again) and a failed or timed-out check (with the last lines of the log) come back as error results; trunk is unchanged in both. A result saying the wires' volume filled up is not a failed check: the work is not at fault, so plug again once there is room. Trunk is a fixed branch, whatever the main folder has checked out.",
+            "description": "For previews set dry_run to true. Read structuredContent.state and isError. Only landed advances trunk. Read phases for timings and saved bytes. Merge a wire onto trunk, run the project's checks on the merged result, and land it only if they pass. Commit first: uncommitted work is not plugged. Returns landed (with the commit, exactly which checks were run on the merged result, which were left out because the merge changes nothing they cover, and whether the main folder followed) or nothing to plug. After a landing the wire is removed, or, while a session or other process uses it, removed as soon as nothing does, unless it gets new work first (and unless the repository keeps landed wires, or keep_wire is true). Start the next piece of work in a new wire with wire_new. A landing proves only what those checks test; with none configured it proves only that the merge was clean. A conflict (with the files; call sync, resolve, commit, plug again) and a failed or timed-out check (with the last lines of the log) come back as error results; trunk is unchanged in both. A result saying the wires' volume filled up is not a failed check: the work is not at fault, so plug again once there is room. Trunk is a fixed branch, whatever the main folder has checked out.",
             "inputSchema": { "type": "object", "properties": signed(json!({
                 "wire": wire.clone(),
                 "cancel":{"type":"boolean","description":"Withdraw a waiting plug belonging to this session"},
@@ -110,7 +122,7 @@ fn base_tools() -> Value {
                 "dry_run": { "type": "boolean", "description": "Change nothing: say whether it merges, which checks would run, which changed files no check covers, and which other ready wires change the same files" },
                 "with": { "type": "array", "items": { "type": "string" }, "description": "Requires dry_run: true. Other wires to merge onto trunk first, in order, as if they had landed before this one, to see whether they merge together" },
                 "run_checks": { "type": "boolean", "description": "Requires dry_run: true. Also run the checks a plug would run on the merged result (with the wires in `with`), in a build slot's folder; nothing lands" },
-                "checks": { "type": "array", "items": { "type": "string" }, "description": "Commands to run for this plug only, beside the repository's checks and the wire's own (wire_checks), such as a soak test only this work needs; recorded with the landing" },
+                "checks": { "type": "array", "items": { "type": "string" }, "description": "Keep checks self-contained. They may run shortest first and see stale gate output. Build and test together. Commands for this plug only, beside the repository's checks and the wire's own (wire_checks), such as a soak test only this work needs; recorded with the landing" },
                 "retries": { "type": "integer", "minimum": 0, "description": "Run a failed check up to this many times more, to tell a flaky check from a failing one. A check that failed once still fails the plug" },
                 "evidence": { "type": "array", "items": { "type": "string" }, "description": "Files to keep with the landing as evidence of what was verified outside the checks: a long run's log, timings, picture diffs (200 MB each at most). Evidence given earlier with evidence_add in the wire goes with the landing too" },
                 "evidence_note": { "type": "string", "description": "A few words of what was verified by hand and how, kept with the landing as a note" }
@@ -190,7 +202,7 @@ fn base_tools() -> Value {
         },
         {
             "name": "task_update",
-            "description": "Record progress on a task: a status (todo, doing, blocked, landed, done), a progress figure from 0 to 100, and a note saying what changed. Each call adds a dated line to the task's log. Set status to doing to claim a task. An open task held by another wire requires explicit takeover. Progress above 0 moves a todo task to doing. Status done sets progress to 100. A plug moves unchanged tasks of the submitted work to landed: set done when that finished the task, or doing to carry on.",
+            "description": "Record progress on a task: a status (todo, doing, blocked, landed, done), a progress figure from 0 to 100, and a note saying what changed. Each call adds a dated line to the task's log. Set status to doing to claim a task. An open task held by another wire requires explicit takeover. Explicit todo releases your claim while keeping partial progress. Progress alone moves todo to doing. Status done sets progress to 100. A plug moves unchanged tasks of the submitted work to landed: set done when that finished the task, or doing to carry on.",
             "inputSchema": { "type": "object", "required": ["id"], "properties": signed(json!({
                 "id": { "type": "string" },
                 "status": { "type": "string", "enum": ["todo", "doing", "blocked", "landed", "done"] },
@@ -309,8 +321,10 @@ of the wire with `wire_checks`), and the `evidence` files of what you verified b
 outside the wire that holds its output. `search` looks through trunk, every wire and the \
 shared notes and tasks. `note_add` and the `task_*` tools record findings and progress for other agents. \
 `checkpoint` saves uncommitted work. These tools act on the wire the server was started in; pass `wire` to name \
-another. Heavy builds and anything only one agent may use at a time are not tools: run them in a shell as \
-`xt build -- <command>` and `xt lock <name> -- <command>`, with nothing piped after `xt build`: its last line says how \
+another. Use background=true on long calls such as wire_new and plug, then poll job with job_id for the final result. \
+Use build and lock with command arrays or xt_cli with exact noninteractive arguments. Owner actions require XT_OWNER=1 on the server. \
+Use seed_group to preview additive configuration. Explicit todo releases your task claim. Keep checks self-contained to avoid stale output. \
+Read phases on a landing or failure. In a shell use `xt build -- <command>` and `xt lock <name> -- <command>`. The last build line says how \
 the command ended. A timing that needs the machine to itself is \
 `xt build --exclusive -- <command>`: every other build waits for it, so keep it short, and it says whether other \
 processes loaded the machine meanwhile. Short jobs may run while it waits. Use build_queue or `xt plug --queue` for expected starts. \
@@ -360,11 +374,6 @@ fn target(repo: &Repo, cwd: &Path, args: &Value) -> Result<(PathBuf, String)> {
 /// nobody gave.
 static CLIENT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-/// What a caller on this connection last said about who it is: one
-/// connection is one session, so saying it once is enough.
-static CONNECTION: std::sync::Mutex<crate::ident::Given> =
-    std::sync::Mutex::new(crate::ident::Given { model: None, session: None, transcript: None, fallback_model: None });
-
 /// The strings of a JSON array; nothing for anything else.
 fn strings(v: &Value) -> Vec<String> {
     v.as_array().map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect()).unwrap_or_default()
@@ -373,29 +382,13 @@ fn strings(v: &Value) -> Vec<String> {
 /// Who an entry is signed with: the wire, and the model, session and
 /// transcript the call gives, else the server's variables, else what was
 /// saved for the session.
-fn author(repo: &Repo, cwd: &Path, args: &Value) -> Result<crate::ident::Author> {
+fn author(repo: &Repo, cwd: &Path, args: &Value, given: &crate::ident::Given) -> Result<crate::ident::Author> {
     let wire = match args.get("wire") {
         None => here(repo, cwd).map(|(_, n)| n).unwrap_or_else(|_| "main".into()),
         Some(v) if v.as_str().is_some_and(|w| !w.trim().is_empty()) => target(repo, cwd, args)?.1,
         _ => anyhow::bail!("pass a wire name or omit `wire`"),
     };
-    let text = |key: &str| args[key].as_str().map(String::from).filter(|v| !v.trim().is_empty());
-    let given = {
-        let mut known = CONNECTION.lock().unwrap_or_else(|e| e.into_inner());
-        let known = &mut *known;
-        for (key, slot) in [("model", &mut known.model), ("session", &mut known.session), ("transcript", &mut known.transcript)] {
-            if let Some(v) = text(key) {
-                *slot = Some(v);
-            }
-        }
-        crate::ident::Given {
-            model: known.model.clone(),
-            session: known.session.clone(),
-            transcript: known.transcript.clone(),
-            fallback_model: CLIENT.get().cloned(),
-        }
-    };
-    Ok(crate::ident::Author::with(Some(repo), &wire, &given))
+    Ok(crate::ident::Author::with(Some(repo), &wire, given))
 }
 
 /// A line to add to a reply when the caller did not say who it is.
@@ -430,13 +423,60 @@ fn flag(args: &Value, key: &str) -> Result<bool> {
     }
 }
 
-fn call(name: &str, args: &Value, cwd: &Path, data: &mut Value) -> Result<String> {
+fn seed_group(repo: &Repo, args: &Value, data: &mut Value) -> Result<String> {
+    let preview = args.get("dry_run").is_none() || flag(args, "dry_run")?;
+    let group = args["group"].as_str().filter(|s| crate::repo::valid_name(s)).context("invalid seed group name")?;
+    let paths = string_list(args, "paths")?;
+    if paths.is_empty() {
+        anyhow::bail!("provide at least one relative seed pattern")
+    }
+    if !preview {
+        bridge::owner()?;
+    }
+    let _lock = crate::slots::acquire_quiet(repo, "config.edit")?;
+    let mut current = Repo::open(&repo.main)?;
+    let before = current.cfg.seed_groups.get(group).cloned().unwrap_or_default();
+    let mut after = before.clone();
+    let mut added = Vec::new();
+    for path in paths {
+        let path = path.trim().replace('\\', "/");
+        let path = path.trim_end_matches('/');
+        if path == "none"
+            || path.contains(':')
+            || path.split('/').any(|p| matches!(p, "" | "." | "..") || p.eq_ignore_ascii_case(".git"))
+        {
+            anyhow::bail!("invalid relative seed pattern {path}")
+        }
+        if !current.cfg.seed.iter().any(|p| p == path) {
+            current.cfg.seed.push(path.into());
+            added.push(path.to_owned());
+        }
+        after.push(path.into());
+    }
+    after.sort();
+    after.dedup();
+    if !preview {
+        current.cfg.seed_groups.insert(group.to_owned(), after.clone());
+        current.save_config()?;
+    }
+    *data = json!({"state":if preview {"preview"}else{"updated"},"group":group,
+        "before":before,"after":after,"added_to_seed_list":added});
+    Ok(serde_json::to_string_pretty(data)?)
+}
+
+fn call(name: &str, args: &Value, cwd: &Path, data: &mut Value, given: &crate::ident::Given) -> Result<String> {
+    let author = |r: &Repo, c: &Path, a: &Value| author(r, c, a, given);
     let cwd = cwd.to_path_buf();
+    if matches!(name, "xt_cli" | "init" | "volume_create" | "volume_status" | "volume_remove" | "update" | "unlock") {
+        return bridge::run(name, args, &cwd, data, given);
+    }
     let repo = Repo::open(&cwd)?;
+    if !repo.cfg.feedback && name.starts_with("feedback") { anyhow::bail!("feedback is disabled"); }
     if args.get("wire").is_some_and(|v| v.as_str().is_none_or(|s| s.trim().is_empty())) {
         anyhow::bail!("pass a wire name or omit the wire argument");
     }
     match name {
+        "seed_group" => seed_group(&repo, args, data),
         "status" => {
             let all = args["all"].as_bool().unwrap_or(false);
             let quick = args["quick"].as_bool().unwrap_or(false);
@@ -510,9 +550,15 @@ fn call(name: &str, args: &Value, cwd: &Path, data: &mut Value) -> Result<String
             let from_arg = args.get("from").map(|v| v.as_str().context("from must be a string")).transpose()?;
             let inputs =
                 wire::Inputs::validate(&repo, from_arg, &string_list(args, "carry")?, &string_list(args, "own")?)?;
-            let made = wire::create(&repo, wire_name, from_arg, false, full, purpose)?;
-            *data = json!({ "state": "incomplete", "wire": wire_name, "path": made.record.path, "branch": made.record.branch });
-            let (carried, owned) = inputs.apply(&made.record)?;
+            let mut created = None;
+            wire::launch(&repo, wire_name, false, || {
+                let made = wire::create(&repo, wire_name, from_arg, flag(args, "verify")?, full, purpose)?;
+                *data = json!({ "state": "incomplete", "wire": wire_name, "path": made.record.path, "branch": made.record.branch });
+                let (carried, owned) = inputs.apply(&made.record)?;
+                created = Some((made, carried, owned));
+                Ok(0)
+            })?;
+            let (made, carried, owned) = created.context("wire did not finish creation")?;
             data["state"] = json!("created");
             let owned_names: Vec<String> = owned.iter().map(|(p, _)| p.clone()).collect();
             let s = made.record.stats.clone().unwrap_or_default();
@@ -636,9 +682,8 @@ fn call(name: &str, args: &Value, cwd: &Path, data: &mut Value) -> Result<String
                 let mut preview =
                     plug::preview(&repo, &root, &wire_name, &checks, if group.is_empty() { &with } else { &group })?;
                 if run_checks {
-                    let tie = crate::procs::Tie::new();
+                    // The server already ties children to its lifetime.
                     plug::try_checks(&repo, &mut preview, &wire_name)?;
-                    tie.finished();
                 }
                 let (state, code) = preview.verdict();
                 *data = json!({ "state": state, "dry_run": true, "preview": preview });
@@ -1030,7 +1075,7 @@ fn call(name: &str, args: &Value, cwd: &Path, data: &mut Value) -> Result<String
             )?;
             Ok(marked.describe())
         }
-        other => anyhow::bail!("unknown tool `{other}`"),
+        other => bridge::run(other, args, &cwd, data, given),
     }
 }
 
@@ -1050,12 +1095,135 @@ fn session_folder(repo: Option<&Path>) -> Result<PathBuf> {
     }
 }
 
+fn response(text: String, data: Value, failed: bool) -> Value {
+    json!({"content":[{"type":"text","text":text}], "structuredContent":data, "isError":failed})
+}
+
+fn failure(e: anyhow::Error, mut data: Value) -> Value {
+    if let Some(c) = e.downcast_ref::<crate::tasks::ClaimConflict>() {
+        data = json!({"state":"owned","id":c.id,"owner":c.owner});
+    }
+    if data.is_null() {
+        data = json!({"state":"error"});
+    }
+    response(format!("{e:#}"), data, true)
+}
+
+fn execute(name: &str, args: &Value, cwd: &Path, given: &crate::ident::Given) -> Value {
+    let mut data = Value::Null;
+    match call(name, args, cwd, &mut data, given) {
+        Err(e) => failure(e, data),
+        Ok(text) => {
+            if data.is_null() {
+                data = json!({"state":"ok"});
+            }
+            response(text, data, false)
+        }
+    }
+}
+
+struct Job {
+    name: String,
+    worker: Option<std::thread::JoinHandle<Value>>,
+    result: Option<Value>,
+}
+
+impl Job {
+    fn poll(&mut self, id: &str, ms: u64) -> Value {
+        if let Some(worker) = &self.worker {
+            let start = std::time::Instant::now();
+            while !worker.is_finished() && start.elapsed().as_millis() < ms.into() {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            if !worker.is_finished() {
+                return running(id, &self.name);
+            }
+            self.result =
+                Some(self.worker.take().unwrap().join().unwrap_or_else(|_| {
+                    failure(anyhow::anyhow!("background worker stopped unexpectedly"), Value::Null)
+                }));
+        }
+        self.result.clone().unwrap()
+    }
+}
+
+fn running(id: &str, name: &str) -> Value {
+    response(
+        format!("Started {name}. Poll job with job_id {id} on this connection."),
+        json!({"state":"running","job_id":id,"tool":name}),
+        false,
+    )
+}
+
+#[derive(Default)]
+struct Session {
+    given: crate::ident::Given,
+    next: u64,
+    jobs: std::collections::VecDeque<(String, Job)>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // A clean EOF must not interrupt a merge or leave a half-created wire.
+        for (_, job) in &mut self.jobs {
+            if let Some(worker) = job.worker.take() {
+                let _ = worker.join();
+            }
+        }
+    }
+}
+
+impl Session {
+    fn dispatch(&mut self, name: &str, args: Value, cwd: &Path) -> Result<Value> {
+        if name == "job" {
+            let id = args["job_id"].as_str().context("job_id is required")?;
+            let wait = match args.get("wait_ms") {
+                None => 0,
+                Some(n) => n.as_u64().filter(|n| *n <= 60000).context("wait_ms must be 0..60000")?,
+            };
+            let (_, job) =
+                self.jobs.iter_mut().find(|(k, _)| k == id).context("unknown or expired job on this connection")?;
+            return Ok(job.poll(id, wait));
+        }
+        let background = flag(&args, "background")?;
+        let known = &mut self.given;
+        for (key, slot) in
+            [("model", &mut known.model), ("session", &mut known.session), ("transcript", &mut known.transcript)]
+        {
+            if let Some(v) = args[key].as_str().filter(|s| !s.trim().is_empty()) {
+                *slot = Some(v.to_owned());
+            }
+        }
+        known.fallback_model = CLIENT.get().cloned();
+        if !background {
+            return Ok(execute(name, &args, cwd, known));
+        }
+        let finished = |j: &Job| j.worker.as_ref().is_none_or(|w| w.is_finished());
+        if self.jobs.iter().filter(|(_, j)| !finished(j)).count() >= 8 {
+            anyhow::bail!("eight jobs are already running on this connection")
+        }
+        if self.jobs.len() >= 64 {
+            if let Some(i) = self.jobs.iter().position(|(_, j)| finished(j)) {
+                self.jobs.remove(i);
+            }
+        }
+        let (tool, folder, given) = (name.to_owned(), cwd.to_owned(), known.clone());
+        let worker =
+            std::thread::Builder::new().stack_size(16 << 20).spawn(move || execute(&tool, &args, &folder, &given))?;
+        self.next += 1;
+        let id = format!("j{}", self.next);
+        self.jobs.push_back((id.clone(), Job { name: name.into(), worker: Some(worker), result: None }));
+        Ok(running(&id, name))
+    }
+}
+
 pub fn serve(repo: Option<&Path>) -> Result<()> {
     // Checks started by `plug` must not outlive a server that is killed.
     let _tie = crate::procs::Tie::new();
     let cwd = session_folder(repo)?;
     let stdin = std::io::stdin();
     let mut out = std::io::stdout();
+    let mut session = Session::default();
     for line in stdin.lock().lines() {
         let line = line?;
         let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
@@ -1084,23 +1252,7 @@ pub fn serve(repo: Option<&Path>) -> Result<()> {
             "tools/call" => {
                 let name = msg["params"]["name"].as_str().unwrap_or("");
                 let args = msg["params"].get("arguments").cloned().unwrap_or(json!({}));
-                let mut data = Value::Null;
-                let (text, failed) = match call(name, &args, &cwd, &mut data) {
-                    Ok(text) => (text, false),
-                    Err(e) => {
-                        if let Some(conflict) = e.downcast_ref::<crate::tasks::ClaimConflict>() {
-                            data = json!({ "state": "owned", "id": conflict.id, "owner": conflict.owner });
-                        }
-                        (format!("{e:#}"), true)
-                    }
-                };
-                if data.is_null() {
-                    data = json!({ "state": if failed { "error" } else { "ok" } });
-                }
-                Some(Ok(json!({
-                    "content": [{ "type": "text", "text": text }],
-                    "structuredContent": data, "isError": failed
-                })))
+                Some(Ok(session.dispatch(name, args, &cwd).unwrap_or_else(|e| failure(e, Value::Null))))
             }
             _ if id.is_some() => Some(Err((-32601, format!("method not found: {method}")))),
             _ => None, // a notification: no reply

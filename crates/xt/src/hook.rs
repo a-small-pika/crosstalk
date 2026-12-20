@@ -1152,6 +1152,9 @@ pub fn context_for(cwd: &Path, model_known: bool) -> Option<String> {
             ));
         }
     }
+    if !compact {
+        text.push_str(" MCP supports build, lock, plug_queue, additive seed_group previews and xt_cli. Use background=true and poll job for long calls. Keep plug checks self-contained to avoid stale output. Read phases for timings. Explicit todo releases your task claim.");
+    }
     // Asked for only while it is not known: what xt writes is signed with it.
     let here = wire::locate(&repo, cwd)
         .and_then(|(root, _)| repo.records().into_iter().find(|r| r.path == root))
@@ -1479,6 +1482,11 @@ its own branch that shares disk space with the others. Work reaches trunk only t
   with `xt search <words>`. Leave findings with `xt note add <topic> "<text>"` (an entry
   naming files is marked `Possibly stale` once trunk changes them); track work with
   `xt task claim <id>`. Use `xt task claim <id> --takeover` only for an agreed handoff.
+  Return partial work with `xt task update <id> --status todo --progress 30` to release your claim.
+- Keep plug checks self-contained. Build and test in one command to avoid stale output.
+- MCP has `build` and `lock` with command arrays, `plug_queue`, `seed_group` previews and
+  `xt_cli` for exact CLI options. For long calls such as `wire_new`, set `background: true`
+  and poll `job` with the returned `job_id`. Read `phases` for plug timings.
 - MCP previews require `dry_run: true`. Check `isError` and `structuredContent.state`.
   If wire setup reports `incomplete`, inspect the returned folder before retrying.
 - If `xt whoami` shows no model, say yours once: `xt whoami --model <model-id>`.
@@ -1847,7 +1855,15 @@ that shares disk space with the others. Finished work reaches trunk only through
   refuse an `xt` command in the shell, use the tool of the same name (`sync`, `plug`,
   `own`, `wire_drop`) instead of working around it. `wire_drop` takes `stop_orphans`,
   `keep`, `allow_large_keep`, `scratch` and `group` too, and `plug` takes `checks`,
-  `retries` and `evidence`.
+  `retries` and `evidence`. Keep checks self-contained. A shorter check can run first
+  against stale gate output. Build and test together. Read `phases` and `plug_queue`.
+- For MCP `build` or `lock` pass `command` as an argument array. Set `exclusive: true`
+  for timings. Use `xt_cli` with `args` for exact noninteractive options. For slow
+  operations set `background: true` and poll `job` with `job_id` on the same connection.
+  Preview additive changes with `seed_group`. An owner server can apply them with
+  `dry_run: false`. Hydrate with `wire_seed`. Setting `todo` releases your task claim
+  even with partial progress. Rebuild related executables together and check for
+  running processes before replacing an executable on Windows.
 "#
 }
 

@@ -3642,8 +3642,10 @@ pub fn launch(repo: &Repo, name: &str, background: bool, run: impl FnOnce() -> R
     }
     let file = creation_file(repo, name);
     let flag = "XT_BACKGROUND_CREATION";
-    let worker = std::env::var_os(flag).is_some();
-    std::env::remove_var(flag);
+    let worker = background && std::env::var_os(flag).is_some();
+    if worker {
+        std::env::remove_var(flag);
+    }
     let lock = format!("new-{}", dir_name(name));
     let _guard = if worker {
         crate::slots::acquire_quiet(repo, &lock)?

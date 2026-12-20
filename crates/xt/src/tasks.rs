@@ -216,7 +216,13 @@ fn update_if(repo: &Repo, id: &str, change: &Change, author: &Author, expected: 
             bail!("task {id} changed while the plug ran");
         }
         let mut said = Vec::new();
-        let owner = change.owner.or_else(|| (change.status == Some("doing")).then_some(author.wire.as_str()));
+        // Returning partial work to the backlog releases the claim in
+        // the same transaction. An explicit assignment still takes precedence.
+        let owner = change.owner.or(match change.status {
+            Some("doing") => Some(author.wire.as_str()),
+            Some("todo") if !t.owner.is_empty() => Some(""),
+            _ => None,
+        });
         if let Some(next) = owner {
             let release = next.is_empty() && t.owner == author.wire;
             if !release && !t.owner.is_empty() && t.owner != next && t.is_open() {
@@ -238,7 +244,7 @@ fn update_if(repo: &Repo, id: &str, change: &Change, author: &Author, expected: 
         if let Some(p) = change.progress {
             t.progress = p;
             said.push(format!("{p}%"));
-            if t.status == "todo" && p > 0 {
+            if change.status.is_none() && t.status == "todo" && p > 0 {
                 t.status = "doing".into();
             }
         }

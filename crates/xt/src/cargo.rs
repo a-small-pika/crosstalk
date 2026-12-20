@@ -120,7 +120,7 @@ pub struct LaneSource<'a> {
 
 /// Save `from/target` as the golden for its lockfile and compiler. A gate
 /// lane says what it was built from; anything else is asked for its commit.
-pub fn save(repo: &Repo, from: &Path, lane: Option<LaneSource>) -> Result<Saved> {
+pub fn save(repo: &Repo, from: &Path, lane: Option<LaneSource>, report: Option<fsclone::Progress>) -> Result<Saved> {
     let started = Instant::now();
     let target = from.join("target");
     if !target.is_dir() {
@@ -143,7 +143,7 @@ pub fn save(repo: &Repo, from: &Path, lane: Option<LaneSource>) -> Result<Saved>
     let keep = move |rel: &Path, is_dir: bool| {
         lane_kind || !(is_dir && rel.file_name().map(|n| n == "incremental").unwrap_or(false))
     };
-    let stats = match fsclone::clone_tree(&target, &staging, &cloner, &keep) {
+    let stats = match fsclone::clone_reporting(&target, &staging, &cloner, &keep, report) {
         Ok(s) => s,
         Err(e) => {
             let _ = fs::remove_dir_all(&staging);
@@ -554,7 +554,7 @@ fn option(cmd: &[String], name: &str) -> Option<String> {
 /// Resolve workspace/config defaults before joining the slot queue. Metadata
 /// is offline and does not build dependencies. An invalid manifest should
 /// still get Cargo's own error from the actual command.
-pub fn target_lock(cwd: &Path, cmd: &[String], keep: bool) -> String {
+pub fn target_lock(cwd: &Path, cmd: &[String], keep: bool) -> (String, PathBuf) {
     let raw = option(cmd, "--target-dir")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("CARGO_TARGET_DIR").filter(|_| keep).map(PathBuf::from))
@@ -583,7 +583,22 @@ pub fn target_lock(cwd: &Path, cmd: &[String], keep: bool) -> String {
             Some(base.join(path.strip_prefix(parent).ok()?))
         })
         .unwrap_or(path);
-    format!("cargo-target-{}", crate::slots::key_of(&crate::procs::fold(&normalized)))
+    (format!("cargo-target-{}", crate::slots::key_of(&crate::procs::fold(&normalized))), normalized)
+}
+
+/// Windows refuses to replace an executable in use. A process under this
+/// target is a lead, not proof that the compile failed for this reason.
+pub fn running_targets(path: &Path) {
+    let prefix = format!("{}\\", crate::procs::fold(path));
+    let active: Vec<_> = crate::procs::list()
+        .into_iter()
+        .filter(|p| p.exe.as_ref().is_some_and(|exe| exe.starts_with(&prefix)))
+        .take(6)
+        .map(|p| format!("{} (PID {})", p.name, p.pid))
+        .collect();
+    if !active.is_empty() {
+        eprintln!("crosstalk: running under {}: {}. For access denied (OS error 5) or a sharing violation, wait for the program to exit or use a warm build and --take to a separate destination. xt own cannot unlock a running executable.", path.display(), active.join(", "));
+    }
 }
 
 /// A locality hint only. Cargo still validates every dependency and artifact.

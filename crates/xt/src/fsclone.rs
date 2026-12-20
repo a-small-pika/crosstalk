@@ -400,7 +400,8 @@ pub fn is_protected(path: &Path) -> bool {
 
 /// Running totals shared by the threads of one [`clone_tree`].
 #[derive(Default)]
-struct Tally {
+struct Tally<'a> {
+    report: Option<Progress<'a>>,
     files: AtomicU64,
     dirs: AtomicU64,
     bytes: AtomicU64,
@@ -411,7 +412,7 @@ struct Tally {
     error: std::sync::Mutex<Option<io::Error>>,
 }
 
-impl Tally {
+impl Tally<'_> {
     fn fail(&self, e: io::Error) {
         self.failed.store(true, Ordering::Relaxed);
         let mut slot = self.error.lock().unwrap_or_else(|p| p.into_inner());
@@ -433,7 +434,7 @@ fn clone_dir<'s>(
     rel: PathBuf,
     cloner: &'s Cloner,
     keep: Keep<'s>,
-    tally: &'s Tally,
+    tally: &'s Tally<'_>,
 ) {
     if tally.failed.load(Ordering::Relaxed) {
         return;
@@ -487,8 +488,11 @@ fn clone_dir<'s>(
         }
         match cloner.clone_file(from, to) {
             Ok(how) => {
-                tally.files.fetch_add(1, Ordering::Relaxed);
-                tally.bytes.fetch_add(*len, Ordering::Relaxed);
+                let files = tally.files.fetch_add(1, Ordering::Relaxed) + 1;
+                let bytes = tally.bytes.fetch_add(*len, Ordering::Relaxed) + len;
+                if let Some(report) = tally.report {
+                    report(files, bytes);
+                }
                 match how {
                     Method::Shared => {
                         tally.shared_files.fetch_add(1, Ordering::Relaxed);
@@ -515,8 +519,16 @@ fn clone_dir<'s>(
 /// `keep` is asked for each entry (path relative to `src`, and whether it is a
 /// folder); returning false leaves that entry, and everything under it, out.
 pub fn clone_tree(src: &Path, dst: &Path, cloner: &Cloner, keep: Keep) -> io::Result<TreeStats> {
+    clone_reporting(src, dst, cloner, keep, None)
+}
+
+pub type Progress<'a> = &'a (dyn Fn(u64, u64) + Sync);
+
+pub fn clone_reporting(
+    src: &Path, dst: &Path, cloner: &Cloner, keep: Keep, report: Option<Progress>,
+) -> io::Result<TreeStats> {
     fs::create_dir_all(dst)?;
-    let tally = Tally::default();
+    let tally = Tally { report, ..Default::default() };
     rayon::scope(|scope| clone_dir(scope, src, dst, PathBuf::new(), cloner, keep, &tally));
     if let Some(e) = tally.error.lock().unwrap_or_else(|p| p.into_inner()).take() {
         return Err(e);

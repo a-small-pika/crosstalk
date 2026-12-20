@@ -190,6 +190,13 @@ xt wire new fix-login --description "Fix the login form so a wrong password show
 resolve, commit, plug again) and 3 when a check failed (fix, commit, plug again). The
 [command reference](docs/guide.md#command-reference) lists every command and option.
 
+MCP clients can use named tools including `build`, `lock`, `plug_queue` and
+`seed_group`, or pass exact noninteractive arguments to `xt_cli`. A slow
+`wire_new` or `plug` can return a job ID with `background: true`. Poll `job`
+on the same connection while continuing to read tasks and queues. Connect
+only trusted clients, since MCP can run programs as the server account.
+Owner operations require an owner-enabled server.
+
 For MCP clients, set `dry_run: true` when previewing a plug with `with` or
 `run_checks`. Read `isError` and `structuredContent.state` before continuing.
 Only `landed` means that the call advanced trunk. A wire creation that reports

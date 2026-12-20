@@ -234,7 +234,8 @@ enum Cmd {
         /// on the wires' volume and each wire gets clones of it.
         #[arg(long)]
         seed: Vec<String>,
-        /// Name a set of existing seed patterns. Repeat for multiple entries.
+        /// Append an existing seed pattern to a group without replacing other members.
+        /// Repeat to add more. GROUP=none clears that group.
         #[arg(long, value_name = "GROUP=PATTERN")]
         seed_group: Vec<String>,
         /// Add a path to the seed list, keeping the rest (repeatable).
@@ -1283,6 +1284,8 @@ fn run() -> Result<i32> {
                 print!("{}", show_setup(&repo));
                 return Ok(0);
             }
+            let _config = slots::acquire_quiet(&repo, "config.edit")?;
+            repo = Repo::discover(&cwd)?;
             let first = !repo.initialised;
             let on_off = |value: &str, option: &str| -> Result<bool> {
                 match value {
@@ -2874,8 +2877,8 @@ fn run() -> Result<i32> {
             };
             let compile = cargo::compiles(&command);
             let _target = if !warm && compile {
-                let name = cargo::target_lock(&cwd, &command, keep_target_dir);
-                Some(slots::acquire_named(&repo, &name, &who, &command.join(" "))?)
+                let (name, path) = cargo::target_lock(&cwd, &command, keep_target_dir);
+                Some((slots::acquire_named(&repo, &name, &who, &command.join(" "))?, path))
             } else {
                 None
             };
@@ -3059,6 +3062,11 @@ fn run() -> Result<i32> {
             // Taken while the slot is still held, so no other build has
             // written there since; never from a build that failed.
             let mut code = code;
+            if cfg!(windows) && code != 0 {
+                if let Some((_, path)) = &_target {
+                    cargo::running_targets(path);
+                }
+            }
             if automatic && code == 0 {
                 if let Some(c) = &capture {
                     if let Err(e) = c.programs(&repo, &who, &command, &local_outputs) {
@@ -3283,7 +3291,7 @@ fn run() -> Result<i32> {
         }
         Cmd::Golden { cmd: GoldenCmd::Save { from } } => {
             let repo = Repo::open(&cwd)?;
-            let saved = cargo::save(&repo, &from.unwrap_or(cwd), None)?;
+            let saved = cargo::save(&repo, &from.unwrap_or(cwd), None, None)?;
             // Only the newest of each kind is used: older ones only cost room.
             for old in gc::old_goldens(&repo) {
                 let _ = std::fs::remove_dir_all(old);

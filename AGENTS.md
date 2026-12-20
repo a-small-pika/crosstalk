@@ -241,6 +241,13 @@ Built:
   restored executables. Verification covers Git inputs, file hashes and the
   shared run identifier. It cannot attest ignored inputs or external tools.
 
+- **MCP and diagnostics (0.28)**. `mcp::Session` snapshots identity for
+  background jobs. `mcp/bridge.rs` derives additional tools from Clap,
+  checks owner-only actions and invokes the same CLI for queued builds,
+  locks and exact noninteractive options. Keep check commands self-contained.
+  Plug phase records split save and advance. An explicit todo releases a
+  partial task. `seed_group` previews additive changes by default.
+
 Not built or not verified: packaging;
 Codex, Gemini CLI and opencode; Antigravity's hooks, and its MCP server in a real
 Antigravity session; re-attaching the volume after a real reboot; `xt volume grow`

@@ -152,6 +152,42 @@ impl Capture {
         self.save(repo, who, cmd, files)
     }
 
+    /// Related Windows tools are often located beside the launcher. An
+    /// older sibling can silently take precedence over a pinned tool.
+    fn warn_siblings(&self, folder: &Path, files: &[(PathBuf, &str)]) {
+        let exe = |p: &Path| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+        let current: std::collections::HashSet<_> =
+            files.iter().filter(|(p, _)| exe(p)).map(|(p, _)| fold(p)).collect();
+        for (path, _) in files.iter().filter(|(p, _)| exe(p)).take(64) {
+            let Some(parent) = path.parent() else { continue };
+            let stem = path.file_stem().unwrap_or_default().to_string_lossy().to_lowercase();
+            let Ok(time) = fs::metadata(self.root.join(path)).and_then(|m| m.modified()) else { continue };
+            let Ok(entries) = fs::read_dir(self.root.join(parent)) else { continue };
+            for entry in entries.flatten() {
+                let sibling = parent.join(entry.file_name());
+                if !exe(&sibling) || current.contains(&fold(&sibling)) {
+                    continue;
+                }
+                let other = sibling.file_stem().unwrap_or_default().to_string_lossy().to_lowercase();
+                if !other.starts_with(&format!("{stem}-")) && !stem.starts_with(&format!("{other}-")) {
+                    continue;
+                }
+                let Ok(old) = entry.metadata().and_then(|m| m.modified()) else { continue };
+                let restored = fs::read(folder.join(key(&sibling)))
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<Receipt>(&b).ok())
+                    .is_some_and(|r| {
+                        r.origin == "restored"
+                            && r.built_unix == old.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs()
+                    });
+                if restored || time.duration_since(old).is_ok_and(|d| d.as_secs() >= 86400) {
+                    eprintln!("crosstalk: possible stale sibling {} beside {} ({}). Rebuild and --take both together, or pin the intended path and check xt artifact verify.", sibling.display(), path.display(), if restored { "restored" } else { "over a day older" });
+                    return;
+                }
+            }
+        }
+    }
+
     fn save(&self, repo: &Repo, who: &str, cmd: &[String], files: Vec<(PathBuf, &str)>) -> Result<()> {
         let folder = dir(repo, &self.root);
         fs::create_dir_all(&folder)?;
@@ -175,6 +211,9 @@ impl Capture {
         } else {
             cmd.first().cloned().into_iter().collect()
         };
+        if cfg!(windows) && !cmd.is_empty() {
+            self.warn_siblings(&folder, &files);
+        }
         for (path, origin) in files {
             let absolute = self.root.join(&path);
             let receipt = Receipt {
