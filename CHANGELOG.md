@@ -3,6 +3,58 @@
 Crosstalk is a preview. Versions before 1.0 may change commands and the layout of
 `.git\crosstalk` between minor versions; the notes below say when one does.
 
+## 0.31.0
+
+Fixes for builds with C++ in them, for timings that Crosstalk itself disturbed, and for
+several dead ends that agents ran into. Close and reopen any `xt --interactive` window
+and restart MCP servers after updating: the old ones keep their old behaviour.
+
+### Fixed
+
+- Crates that build C++ with CMake no longer fail in a new wire, a build slot or the
+  gate lane with "The current CMakeCache.txt directory ... is different than the
+  directory ... where CMakeCache.txt was created". Build output copied from another
+  folder kept CMake caches that name that folder. They are now removed when output is
+  copied and before each build, so existing folders are repaired too. Libraries that were
+  built stay.
+- `xt --interactive` loads the machine far less. It ran `git status` in every wire at
+  once and again 15 seconds later. With 18 wires of 65,000 files, one window kept up to
+  five processor cores busy for as long as it was open, and every `--exclusive` timing
+  on that machine was reported as contaminated. It now reads the wires' files at most
+  every 3 minutes, three at a time, leaves out landed wires at rest, reads less when
+  nobody touches it, and pauses while a timing runs.
+- A new wire is no longer shown as `IN USE` by something that cannot be named, such as a
+  virus scanner reading its new files.
+
+### Added
+
+- `xt plug --dry-run` names files with uncommitted edits in the main folder that the
+  landing also changes, and what that means: the main folder stays behind trunk until
+  they are dealt with, or, when the content is the same, they are taken as they are.
+- `xt sync`, `xt status` and `xt plug --dry-run` say when what a wire changes, uncommitted
+  files included, is on trunk already, and which landing brought it.
+- `xt sync` names ignored output (`dist`, `build`, `out`) that is older than the sources
+  it merged.
+- `xt own --like <wire or commit>` makes everything editable that an earlier wire, landed
+  or not, or a commit changed. MCP `own` has `like`.
+- `xt build --with <path>` lends the build folder an ignored file or folder for one build.
+- `xt plug --cancel` also stops a running plug of the same session. Before, it could only
+  withdraw one that waits.
+- A plug check that writes nothing for 5 minutes, long after its usual time, is stopped
+  and reported as hanging.
+- `xt wire path`, `xt wire show` and `xt wire seed --list`.
+- `xt metrics` counts looks at the queues (`queue_looks`).
+
+### Changed
+
+- The queue gives a range where a command's times differ widely (`usually 2 to 7 min`)
+  in place of one figure that was often wrong.
+- A contaminated timing names what started the programs that disturbed it, and how much
+  came from programs too brief to name. The instructions for agents no longer say to
+  repeat it at once.
+- `xt whoami --model` without a session says so when it changes the model recorded for
+  somebody else's session.
+
 ## 0.30.0
 
 Landings save their build output faster, and agents read much less. Restart running

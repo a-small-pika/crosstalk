@@ -47,7 +47,7 @@ pub fn last_slot(repo: &Repo, wire: &str) -> Option<usize> {
 /// The entries of `git status --porcelain -z`, as (state, path). The old
 /// path of a rename is an entry of its own, as a deletion; that of a copy is
 /// left out, since it is still there.
-fn entries(listing: &str) -> Vec<(String, String)> {
+pub(crate) fn entries(listing: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut fields = listing.split('\0');
     while let Some(entry) = fields.next() {
@@ -226,6 +226,20 @@ fn bring_at(
     }
     let _t = crate::trace::span("kept build folder, every file");
     crate::trunkcheck::prepare_made(repo, at, commit)
+}
+
+/// Before a compile in the folder `at`: see [`crate::cargo::settle_cmake`].
+/// Asked every time, and not only when build output is copied, because
+/// folders filled by an earlier xt still hold such caches.
+pub fn settle_cmake(target: &Path) {
+    let _t = crate::trace::span("CMake caches");
+    match crate::cargo::settle_cmake(target) {
+        0 => {}
+        n => eprintln!(
+            "crosstalk: {n} CMake cache(s) here named the folder this build output was copied from, which CMake refuses: \
+             removed, and CMake configures again if it needs to"
+        ),
+    }
 }
 
 /// The record of what the gate lane holds; see [`Held`].
@@ -496,6 +510,7 @@ pub fn in_slot<T>(repo: &Repo, index: usize, commit: &str, wire: &str, f: impl F
     for failed in crate::seed::fill(repo, &at).failed {
         eprintln!("crosstalk: not seeded into slot {index}'s folder: {failed}");
     }
+    settle_cmake(&at.join("target"));
     let since = SystemTime::now();
     std::env::set_var("XT_KEEP_INCREMENTAL", "1");
     let out = f(&at);
@@ -637,6 +652,76 @@ impl Outputs {
     }
 }
 
+/// The paths of `--with`, relative to the wire at `root`: files Git ignores
+/// that one build needs, in the wire or else in the main folder. Checked
+/// before the build waits for a slot.
+pub fn extras(repo: &Repo, root: &Path, cwd: &Path, asked: &[PathBuf]) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for path in asked {
+        let abs = if path.is_absolute() { path.clone() } else { cwd.join(path) };
+        let (_, rel) = crate::wire::locate(repo, &abs)
+            .filter(|(r, _)| crate::repo::same_path(r, root))
+            .with_context(|| format!("--with {}: not a path inside this wire", path.display()))?;
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        if !removable(&rel) {
+            anyhow::bail!("--with {}: name a file or folder of the wire that is not build output", path.display());
+        }
+        if !git(root, ["ls-files", "--", &rel])?.is_empty() {
+            anyhow::bail!("--with {rel}: Git tracks files there, and a build has those already");
+        }
+        if !root.join(&rel).exists() && !repo.main.join(&rel).exists() {
+            anyhow::bail!("--with {rel}: it is neither in this wire nor in the main folder");
+        }
+        out.push(rel);
+    }
+    Ok(out)
+}
+
+/// Copy the paths `with` into the build folder `at` as plain files, which a
+/// wire's own may not be (they can be links into its base). On record as
+/// made for this wire before the command runs, so that they are cleared even
+/// if it is killed. Returns the files copied; one that is there already stays.
+fn lend(repo: &Repo, root: &Path, at: &Path, record: &Path, wire: &str, with: &[String]) -> Result<Vec<String>> {
+    let mut lent = Vec::new();
+    for rel in with {
+        let from = Some(root.join(rel)).filter(|p| p.exists()).unwrap_or_else(|| repo.main.join(rel));
+        let cloner = crate::fsclone::Cloner::for_paths(&from, at);
+        for entry in walkdir::WalkDir::new(&from).follow_links(true) {
+            let entry = entry.with_context(|| format!("reading {}", from.display()))?;
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let inner = entry.path().strip_prefix(&from).unwrap_or(Path::new(""));
+            let to = if inner.as_os_str().is_empty() { at.join(rel) } else { at.join(rel).join(inner) };
+            if fs::symlink_metadata(&to).is_ok() {
+                continue;
+            }
+            if let Some(dir) = to.parent() {
+                fs::create_dir_all(dir)?;
+            }
+            cloner.clone_file(entry.path(), &to).with_context(|| format!("copying {} into the build folder", to.display()))?;
+            lent.push(to.strip_prefix(at).unwrap_or(&to).to_string_lossy().replace('\\', "/"));
+        }
+        eprintln!("crosstalk: --with {rel}: copied into the build folder for this build only");
+    }
+    if !lent.is_empty() {
+        note_made(record, at, wire, lent.clone());
+    }
+    Ok(lent)
+}
+
+/// Remove what [`lend`] copied, and the folders that leaves empty.
+fn take_back(at: &Path, lent: &[String]) {
+    let mut dirs = std::collections::BTreeSet::new();
+    for rel in lent {
+        let _ = fs::remove_file(at.join(rel));
+        dirs.extend(Path::new(rel).ancestors().skip(1).filter(|d| !d.as_os_str().is_empty()).map(Path::to_path_buf));
+    }
+    for dir in dirs.iter().rev() {
+        let _ = fs::remove_dir(at.join(dir));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     repo: &Repo,
@@ -648,6 +733,7 @@ pub fn run(
     extra_env: &[(&str, &str)],
     taking: bool,
     required: &[PathBuf],
+    with: &[String],
 ) -> Result<(i32, Warm)> {
     // One look at the wire serves the snapshot and, through the times of its
     // uncommitted files, the copy back: a file the wire changed while the
@@ -667,6 +753,7 @@ pub fn run(
     for failed in crate::seed::fill(repo, &at).failed {
         eprintln!("crosstalk: not seeded into slot {index}'s folder: {failed}");
     }
+    let lent = lend(repo, root, &at, &held_file(repo, index), wire, with)?;
     if let Some(parent) = last_file(repo, wire).parent() {
         let _ = fs::create_dir_all(parent);
     }
@@ -675,6 +762,7 @@ pub fn run(
     let cwd = std::env::current_dir()?;
     let inside = crate::wire::locate(repo, &cwd).map(|(_, rel)| rel).unwrap_or_default();
     let run_at = at.join(&inside);
+    settle_cmake(&at.join("target"));
     let since = SystemTime::now();
     // Compiles here keep their incremental state (see `rustcache`).
     std::env::set_var("XT_KEEP_INCREMENTAL", "1");
@@ -683,6 +771,8 @@ pub fn run(
     let opts = crate::slots::RunOptions { limit, cwd: Some(&run_at), keep_target_dir: false, extra_env };
     let mut outputs = Outputs { since, artifacts: Default::default(), fresh: Default::default(), programs: Vec::new() };
     let code = if taking { outputs.build(repo, command, opts)? } else { crate::slots::run_with(repo, command, opts)? };
+    // For this command only: the next must not find by luck what it lacks.
+    take_back(&at, &lent);
     let (made, held) = after_command(&at, &commit, since);
     keep_record(repo, index, held);
     // New files, ignored or not, stay in the folder: test output and

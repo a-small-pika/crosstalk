@@ -175,23 +175,64 @@ pub struct Report {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub being_made: Vec<String>,
     pub main_behind: Option<String>,
+    /// What this wire changes that trunk has already, in words.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub already: Option<String>,
 }
 
 /// Gather status for every wire. With `quick`, skips untracked-file walks,
 /// global handle-table probes, and cross-wire overlap diffs for faster status
 /// checks in large repositories.
 pub fn gather(repo: &Repo, cwd: &Path, quick: bool) -> Result<Report> {
-    collect(repo, cwd, quick, false)
+    collect(repo, cwd, quick, false, None)
+}
+
+/// What was last seen in each wire, for something that asks again and again
+/// (`xt --interactive`): asking Git about a wire of many files costs a second
+/// or more of CPU time, and a window left open would do that all day.
+#[derive(Default)]
+pub struct Looks {
+    /// How long a look at a wire's files is good for.
+    pub fresh_for: std::time::Duration,
+    /// How long looking at all of them took, for whoever sets `fresh_for`.
+    pub cost: std::time::Duration,
+    seen: std::sync::Mutex<std::collections::HashMap<String, Look>>,
+}
+
+#[derive(Clone, Default)]
+struct Look {
+    /// The trunk and wire commits that `counts` compares: it holds for good.
+    commits: (String, String),
+    counts: String,
+    /// When the files were looked at, with the wire at which commit.
+    files: Option<(std::time::Instant, String, usize, Option<String>)>,
+}
+
+impl Looks {
+    fn of(&self, fold: &str) -> Look {
+        self.seen.lock().ok().and_then(|seen| seen.get(fold).cloned()).unwrap_or_default()
+    }
+
+    fn keep(&self, fold: &str, look: Look) {
+        if let Ok(mut seen) = self.seen.lock() {
+            seen.insert(fold.to_string(), look);
+        }
+    }
+}
+
+/// [`gather`] with `quick`, taking what `looks` still knows from there.
+pub fn gather_again(repo: &Repo, cwd: &Path, looks: &Looks) -> Result<Report> {
+    collect(repo, cwd, true, false, Some(looks))
 }
 
 /// What [`brief`] needs and no more. In a wire, the other wires are only
 /// counted against trunk: asking Git about each takes a second or more where
 /// there are many files, all of them at once several.
 pub fn gather_brief(repo: &Repo, cwd: &Path, quick: bool) -> Result<Report> {
-    collect(repo, cwd, quick, true)
+    collect(repo, cwd, quick, true, None)
 }
 
-fn collect(repo: &Repo, cwd: &Path, quick: bool, brief: bool) -> Result<Report> {
+fn collect(repo: &Repo, cwd: &Path, quick: bool, brief: bool, looks: Option<&Looks>) -> Result<Report> {
     let records = repo.records();
     let record_folds: Vec<String> = records.iter().map(|r| crate::procs::fold(&r.path)).collect();
     let mine = wire::locate(repo, cwd).map(|(root, _)| crate::procs::fold(&root));
@@ -231,12 +272,19 @@ fn collect(repo: &Repo, cwd: &Path, quick: bool, brief: bool) -> Result<Report> 
                 .map(|w| {
                     let exists = w.path.is_dir();
                     let w_fold = crate::procs::fold(&w.path);
-                    let level = exists && heads.iter().any(|(p, h)| *p == w_fold && !trunk.is_empty() && *h == trunk);
+                    let head = heads.iter().find(|(p, _)| *p == w_fold).map(|(_, h)| h.clone()).unwrap_or_default();
+                    let level = exists && !trunk.is_empty() && head == trunk;
+                    let mut look = looks.map(|l| l.of(&w_fold)).unwrap_or_default();
+                    let commits = (trunk.clone(), head.clone());
                     let counts = match !exists || level {
                         true => "0 0".to_string(),
+                        false if look.commits == commits && !look.counts.is_empty() => look.counts.clone(),
                         false => git(&w.path, ["rev-list", "--left-right", "--count", &format!("{trunk}...HEAD")])
                             .unwrap_or_default(),
                     };
+                    if !level {
+                        (look.commits, look.counts) = (commits, counts.clone());
+                    }
                     let mut nums = counts.split_whitespace().filter_map(|n| n.parse::<u64>().ok());
                     let (behind, ahead) = (nums.next().unwrap_or(0), nums.next().unwrap_or(0));
                     let record = records.iter().zip(&record_folds).find(|(_, f)| **f == w_fold).map(|(r, _)| r);
@@ -252,10 +300,18 @@ fn collect(repo: &Repo, cwd: &Path, quick: bool, brief: bool) -> Result<Report> 
                     // when something else uses it.
                     let held = used.is_some();
                     let used = used.and_then(|u| u.without_this_command());
+                    // Something nobody can name has a wire open that was just
+                    // made: a virus scanner or an indexer reading its new files.
+                    let used = used.filter(|u| !u.holders.is_empty() || now.saturating_sub(created) > 600);
                     let in_use = used.is_some();
                     let has_landed =
                         landings.iter().any(|r| r.wire == w.name && r.state == "landed" && r.when_unix >= created);
+                    // A timing that began since: what was seen last must do.
+                    let hold = looks.is_some() && crate::slots::timing_under_way(repo);
                     let closely = match (brief, &mine) {
+                        _ if looks.is_some() && hold && look.files.is_none() => false,
+                        // Landed and at rest: the same for a window as for the short view.
+                        _ if looks.is_some() => !has_landed || ahead > 0 || in_use,
                         (false, _) => true,
                         (true, Some(mine)) => *mine == w_fold,
                         // Many landed wires at rest would each cost a look at every file.
@@ -263,13 +319,23 @@ fn collect(repo: &Repo, cwd: &Path, quick: bool, brief: bool) -> Result<Report> 
                     };
                     // A wire Git refuses is not clean: nobody can work in it.
                     let status_args: &[&str] = if quick { &["--untracked-files=no"] } else { &[] };
+                    let known = look.files.as_ref().filter(|(at, then, _, _)| {
+                        hold || *then == head && looks.is_some_and(|l| at.elapsed() < l.fresh_for)
+                    });
                     let (uncommitted, refused) = match exists && closely {
+                        true if known.is_some() => known.map(|(_, _, n, why)| (*n, why.clone())).unwrap_or_default(),
                         true => match wire::status(&w.path, status_args) {
                             Ok(s) => (s.lines().count(), None),
                             Err(e) => (0, Some(refusal(&w.path, &e))),
                         },
                         false => (0, None),
                     };
+                    if let Some(looks) = looks {
+                        if known.is_none() && exists && closely {
+                            look.files = Some((std::time::Instant::now(), head, uncommitted, refused.clone()));
+                        }
+                        looks.keep(&w_fold, look);
+                    }
                     // As `xt du` last measured them: walking a scratch folder
                     // (a build's output) on every status would take long.
                     let scratch = record
@@ -364,6 +430,13 @@ fn collect(repo: &Repo, cwd: &Path, quick: bool, brief: bool) -> Result<Report> 
             }
         }
     }
+    // Work picked up again after a while may have landed another way.
+    let already = mine
+        .as_ref()
+        .and_then(|fold| wires.iter().find(|w| crate::procs::fold(&w.path) == *fold))
+        .filter(|w| !quick && w.behind > 0 && (w.uncommitted > 0 || w.ahead > 0) && (w.age_days > 0 || w.behind >= 10))
+        .and_then(|w| crate::already::on_trunk(repo, &w.path))
+        .map(|a| a.describe());
     let last_plug = landings.last().cloned();
     let last_trunk_check = crate::trunkcheck::records(repo).pop();
     let measured_unix = sizes.wires.iter().map(|(_, _, when)| *when).min();
@@ -410,6 +483,7 @@ fn collect(repo: &Repo, cwd: &Path, quick: bool, brief: bool) -> Result<Report> 
         update_available: crate::update::available(),
         main_behind: crate::mainfollow::behind_line(repo),
         being_made: crate::wire::making_lines(repo),
+        already,
     })
 }
 
@@ -510,6 +584,32 @@ fn needs(w: &WireStatus) -> Vec<String> {
     out
 }
 
+/// One wire in full: `xt wire show`.
+pub fn one(report: &Report, w: &WireStatus) -> String {
+    let mut out = format!("Wire {} ({}, {}, {})\n", w.name, work(w), versus(w), age(w));
+    out.push_str(&format!("  Folder: {}\n  Branch: {}\n", w.path.display(), w.branch));
+    if !w.description.is_empty() {
+        out.push_str(&format!("  For: {}\n", w.description));
+    }
+    if let Some(from) = &w.from {
+        out.push_str(&format!("  Started from: {from}\n"));
+    }
+    if w.landed {
+        let goes = if w.queued { "it goes when nothing uses it" } else { "`xt gc --landed` removes it once nothing uses it" };
+        out.push_str(&format!("  Landed, and holds nothing else: {goes}.\n"));
+    }
+    if let Some(by) = &w.in_use_by {
+        out.push_str(&format!("  In use: {by}\n"));
+    }
+    for line in needs(w) {
+        out.push_str(&format!("  {line}\n"));
+    }
+    if let Some(line) = report.already.as_ref().filter(|_| report.here == format!("wire {}", w.name)) {
+        out.push_str(&format!("  {line}\n"));
+    }
+    out
+}
+
 /// The names in `wires`, a few of them, and how many more there are.
 fn names(wires: &[&WireStatus], limit: usize) -> String {
     let name = |w: &&WireStatus| format!("{}{}", w.name, if w.in_use && !w.in_use_harmless { " (in use)" } else { "" });
@@ -544,6 +644,9 @@ pub fn brief(report: &Report) -> String {
                 true => {}
             }
             for line in needs(w) {
+                out.push_str(&format!("  {line}\n"));
+            }
+            if let Some(line) = &report.already {
                 out.push_str(&format!("  {line}\n"));
             }
         }
@@ -666,6 +769,9 @@ pub fn render(report: &Report, all: bool) -> String {
         Tier::Plain => "Storage: PLAIN. Every wire is a full copy; `xt doctor` explains why.\n",
     });
     out.push_str(&format!("You are in: {}\n", report.here));
+    if let Some(line) = &report.already {
+        out.push_str(&format!("{line}\n"));
+    }
     if let Some(line) = &report.main_behind {
         out.push_str(&format!("{line}\n"));
     }

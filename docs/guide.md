@@ -244,6 +244,11 @@ seed inputs. A present folder does not prove that every dependency exists.
 `--background` starts a separate process. `xt status` shows setup stages.
 `xt wire wait <name>` waits for creation, carry and ownership changes, and
 reports a worker error instead of assuming a visible folder is ready.
+`xt build --with PATH` copies an ignored file or folder into the build folder for one
+build, from this wire or else from the main folder, and removes it afterwards. It is for
+an input that one test needs and that does not belong on the seed list. What it copies is
+plain files, also where the wire's own are links.
+
 `xt build --require-input PATH` checks a relative path before queueing and again
 in a warm folder when used. Repeat it for all required assets. It checks
 existence only. Missing paths suggest matching configured groups.
@@ -386,7 +391,9 @@ copied, because sharing them costs more than it saves.
 whole folder. When you already know which read-only path a new wire will edit, pass
 `--own <path>` (repeatable) on `xt wire new` (or `own` on MCP `wire_new`) to make it
 editable upfront. `xt own --for <ref>` prepares everything a merge, cherry-pick, rebase or
-checkout of `<ref>` would write. A refused edit, "Permission denied" or "Access is
+checkout of `<ref>` would write. `xt own --like <wire or commit>` makes everything that
+an earlier piece of work changed editable, also when its wire has landed and is gone: the
+one step to take before running the same generator again. A refused edit, "Permission denied" or "Access is
 denied" inside a wire means `xt own` is needed. In Claude Code, the hook does this
 before a `git cherry-pick`, `merge`, `rebase`, `revert`, `checkout`, `switch`, `reset`
 or `restore` runs in a wire with linked folders; when Git still stops half way on a
@@ -423,11 +430,14 @@ A conflict, changed member or failed check prevents advancement. The extra
 wires stay available. The initiating wire follows the normal cleanup policy.
 `--with` remains a preview option.
 
-`xt plug --cancel` withdraws a waiting ticket for the current wire and session.
-The submitting session must be identified. It never kills an active check.
+`xt plug --cancel` takes back the plug of the current wire that this session started. One
+that waits leaves the line. One that runs stops with its check, and trunk is unchanged;
+if its checks have passed already, it still lands. The session must be identified.
 Running gates report the process, time limit and log activity every 30 seconds.
-Ninety seconds without new log bytes flags a possible stall. Silence alone
-does not terminate the check. An eligible gate can take one priority turn
+Ninety seconds without new log bytes flags a possible stall. A check is stopped when it
+has written nothing for 5 minutes and has also run for five times its usual time, and at
+least 10 minutes more than that time. It then counts as failed, and the message says that
+it hung. An eligible gate can take one priority turn
 ahead of ordinary builds without jumping an exclusive or its fair turn.
 
 Check reuse is off by default. Owners may repeat
@@ -688,6 +698,18 @@ Merges the latest trunk into the wire. Used after a conflict, or to pick up othe
 agents' landed work. In the main folder it brings the folder up to trunk, as a
 landing does, and says what stops it.
 
+A sync also says two things that are easy to miss:
+
+- **Work that trunk has already.** Files the wire changes, uncommitted ones included, that
+  are on trunk with the same content are named with the landing that brought them. This
+  happens when somebody carried work over from an old wire by hand. When it is all of
+  them, nothing is left to land. `xt status` in the wire and `xt plug --dry-run` say it
+  too, and a sync that Git refuses because of uncommitted changes says which of them can
+  be discarded without loss.
+- **Output older than its sources.** Folders named `dist`, `build` or `out` that Git
+  ignores, beside or above files the merge changed, still hold what was built before. A
+  test that serves one runs the old program.
+
 ### Stacking a wire on unlanded work
 
 A wire does not have to start from trunk:
@@ -906,6 +928,8 @@ or check can take a slot, even if the configured slot count changes.
   long backfill window.
 - A wire may have one exclusive run in the line at a time. A second is refused, so a
   series of them is a series of turns with everyone else's builds in between.
+- Crosstalk's own background work keeps out of the way: maintenance waits, and an open
+  `xt --interactive` reads nothing while a timing runs.
 - `--max-hold 10m` (or `90s`, `2h`) stops the command, with everything it started,
   if it is still running after that long. `xt build` then exits with 124. The option
   works without `--exclusive` too.
@@ -966,6 +990,9 @@ How an estimate is made:
   --include-ignored`) never share a history, though both are shown cut short.
 - **The last five that passed, in any wire.** The middle of the last five runs of the
   same command that ended with 0. Failed runs are left out.
+- **A range where the times differ.** How long a build takes depends most on how much of
+  it changed, which nobody knows before it runs. With at least six runs on record whose
+  times differ widely, the queue gives where about seven of ten lay: `usually 2 to 7 min`.
 - **How busy the slots are.** Each run is kept with how many builds were running when
   it started. Once 50 runs that had company say how much slower that makes a build in
   this repository, estimates allow for it (at most half again per extra build).
@@ -973,8 +1000,8 @@ How an estimate is made:
   the same program and first two arguments that are not options (so
   `pwsh -NoProfile -File a.ps1` is guessed from `a.ps1`'s runs, never `b.ps1`'s), as
   "takes roughly", not "about".
-- **Checked against what happened.** Each run is kept with what the queue would have
-  said, and `xt build --queue` ends with how close the last day's estimates came.
+- **Checked against what happened.** `xt build --queue` says how many of the last day's
+  builds took a time in the range given, or close to it where there was one figure.
 
 The history keeps the newest 3,000 runs. Queue time ends when the slots are
 acquired. Queue views read the running jobs and waiting tickets together during
@@ -994,7 +1021,9 @@ not mistaken for code regressions.
 An exclusive run ends by saying how much of the whole machine's CPU other processes
 used while it held every slot: `clean: other processes used 1.4% of total CPU (whole
 machine) ...` (below 5%), or `contaminated: other processes used 18% of total CPU
-(whole machine) ...` with the programs that used most. A timing taken while something
+(whole machine) ...` with the programs that used most, each with the program that
+started it (`git.exe started by xt.exe (pid 4242) 12%`). Programs too brief to be seen in
+the samples, taken every second, are given as one figure. A timing taken while something
 else ran (a game, a dev server, a profiler) is not comparable with a clean one. On
 Windows the run's own processes are told apart by the job object `xt` puts them in,
 and a background sampler catches short-lived processes that start and exit mid-hold as
@@ -1329,8 +1358,13 @@ person to look through. It changes nothing, and commands without it print as bef
   Ctrl-L redraws the screen.
 - **The mouse**: click a tab or a line, and scroll with the wheel over the list or over
   the line beside it.
-- **Up to date.** Everything is read again every 15 seconds on a thread of its own, so
-  the views never wait for Git; the top line says how long ago they were read.
+- **Up to date, at little cost.** The views are read on a thread of their own, so they
+  never wait for Git; the top line says how long ago. Tasks, notes, builds and landings
+  are read again every 15 seconds. The wires' uncommitted files, which cost Git a look at
+  every file, are read every 3 minutes, or less often where that takes long, so that at
+  most a twentieth of the time goes to it. `r` reads everything at once. A window that
+  nobody has touched for 10 minutes reads less still, and none reads anything while an
+  exclusive build runs: the top line then says `paused during a timing`.
 - **Opens where you ask.** With a command that lists or shows, it opens there:
   `xt wire list -i`, `xt task list -i`, `xt task show t4 -i`, `xt note show <topic>
   -i`, `xt feedback list -i`, `xt feedback show f12 -i`, `xt build --queue -i`. With a
@@ -1863,7 +1897,7 @@ Use the specialized `plug` tool for landing states and timing details.
 | `feedback_mark` | `xt feedback mark`, offered only where feedback is on | `ids`, `state`, `note`, `version`, `wire` |
 | `plug` | `xt plug` | `wire`, `keep_wire`, `checks`, `retries`, `evidence`, `evidence_note`, `dry_run`, `with`, `run_checks`, `group`, `cancel` |
 | `sync` | `xt sync` | `from`, `wire` |
-| `own` | `xt own` | `paths`, `deep`, `for`, `wire` |
+| `own` | `xt own` | `paths`, `deep`, `for`, `like`, `wire` |
 | `checkpoint` | `xt checkpoint` | `restore`, `wire` |
 | `note_add` | `xt note add` | `topic`, `text`, `wire` |
 | `note_search` | `xt note list`, `show` and `search` | `query`, `topic` |
@@ -2036,7 +2070,8 @@ and letter works with the existing settings; bases are rebuilt when next needed.
 | `xt agents install` / `print` / `instructions` / `guide` | Connects agents, shows the hook settings, prints the `AGENTS.md` section, or prints the details for agents. `--mcp`, `--antigravity`, `--instructions`, `--shared`, `--refresh` (refreshes existing integrations and every existing wire in place) |
 | `xt wire new <name>` | Creates a wire, saying each stage as it goes. `--description "<8 to 32 words>"`, `--from <wire, branch or commit>`, `--carry <path>`, `--own <path>`, `--verify`, `--full`, `--no-build-output`, `--light` (no build output and no seed list) |
 | `xt wire describe "<words>"` | Says what a wire is for. `--wire <name>` |
-| `xt wire seed` | Brings the seed list's files into a wire that lacks some; files it has stay. `--wire <name>`, `--all` (all wires, idle slots, and gate lane) |
+| `xt wire seed` | Brings the seed list's files into a wire that lacks some; files it has stay. `--wire <name>`, `--all` (all wires, idle slots, and gate lane). `--list` prints the list |
+| `xt wire path [<name>]`, `xt wire show [<name>]` | Prints a wire's folder; or the wire in full: folder, branch, purpose, state and what needs doing |
 | `xt wire list` | Lists every worktree of the repository, with what each wire is for |
 | `xt wire drop <name>...` | Removes wires. `--dry-run` shows what would happen; `--force` saves uncommitted work as a checkpoint, then removes it; `--keep <pattern>` moves ignored files out first; `--allow-large-keep`; `--scratch keep\|delete`; `--group` takes the lanes too; `--stop-orphans` stops processes nothing waits for; `--when-free` removes it now if nothing uses it, else once nothing does |
 | `xt wire checks` | Lists, or with `--add <command>` and `--remove <command or all>` sets, the checks this wire's plug runs beside the repository's. `--wire <name>` |
@@ -2050,8 +2085,8 @@ and letter works with the existing settings; bases are rebuilt when next needed.
 | `xt cache` | What the shared Rust compile cache holds, and how often it saved a compile. `--trim` removes what no wire can use (and the least recently used when the volume is short); `--clear` |
 | `xt whoami` | Shows, or with `--model`, `--session`, `--transcript` keeps, who is recorded as writing. `--env` prints `XT_*` lines |
 | `xt sync` | Merges the latest trunk into the wire; in the main folder, brings the folder up to trunk. `--from <wire, branch or commit>` merges that instead |
-| `xt own <path>...` | Makes protected paths editable. `--deep`, `--for <ref>` |
-| `xt build -- <command>` | Options include `--heavy`, `--short`, `--low-contention` and `--replace` for output folders. Runs a command in a build slot with fair turns and short-job backfilling; with warm builds on, `cargo` from a wire runs in the slot's warm folder, and `--take <path>[=<where>]` copies a built file into the wire. Ends with a line saying how the command ended and naming the files copied back into the wire. `--queue` shows the line with time estimates; `--exclusive` takes every slot and reports other processes' load; `--max-hold <time>` stops a command that runs too long, and without it a lease from the command's usual time stops one that hangs (`--max-hold none`: no limit); `--here`, `--warm`, `--warm-up`; `--trim` and `--trim-all` trim the slots' warm folders; `--repo <folder>` from outside the repository |
+| `xt own <path>...` | Makes protected paths editable. `--deep`, `--for <ref>`, `--like <wire or commit>` |
+| `xt build -- <command>` | Options include `--heavy`, `--short`, `--low-contention` and `--replace` for output folders. Runs a command in a build slot with fair turns and short-job backfilling; with warm builds on, `cargo` from a wire runs in the slot's warm folder, and `--take <path>[=<where>]` copies a built file into the wire. Ends with a line saying how the command ended and naming the files copied back into the wire. `--queue` shows the line with time estimates; `--exclusive` takes every slot and reports other processes' load; `--max-hold <time>` stops a command that runs too long, and without it a lease from the command's usual time stops one that hangs (`--max-hold none`: no limit); `--here`, `--warm`, `--warm-up`; `--with <path>` lends the build folder an ignored file or folder for that build; `--trim` and `--trim-all` trim the slots' warm folders; `--repo <folder>` from outside the repository |
 | `xt lock <name> -- <command>` | Runs a command while holding a named lock |
 | `xt job [<id>]` | Shows an operation an MCP call started in the background, with its result, or lists those of the last day. `--wait <time>` waits for it; exits with 1 when it failed or was interrupted |
 | `xt search <words>` | Finds words and declared names in trunk, every wire and the notes. `--what`, `--in`, `--limit` |

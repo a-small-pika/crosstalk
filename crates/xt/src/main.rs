@@ -2,6 +2,7 @@
 #[macro_use]
 mod say;
 
+mod already;
 mod artifact;
 mod base;
 mod budget;
@@ -349,7 +350,8 @@ enum Cmd {
         /// Show running and waiting plugs in order, without landing anything.
         #[arg(long, conflicts_with_all = ["keep_wire","checks","retries","evidence","evidence_note","dry_run","with","run_checks"])]
         queue: bool,
-        /// Withdraw the waiting ticket for this wire and agent session.
+        /// Take back this session's plug of this wire: one that waits leaves
+        /// the line, one that runs stops with its check.
         #[arg(long,conflicts_with_all=["queue","group","dry_run","keep_wire","checks","retries","evidence","evidence_note"])]
         cancel: bool,
         /// Also merge this clean wire and run its checks on the combined tree (repeatable).
@@ -446,6 +448,10 @@ enum Cmd {
         /// Own everything a merge or checkout of this ref would write.
         #[arg(long = "for")]
         for_ref: Option<String>,
+        /// Own everything that an earlier wire (landed or not) or commit
+        /// changed: before running the same generator again.
+        #[arg(long, value_name = "WIRE|COMMIT")]
+        like: Option<String>,
         /// Also make everything below a folder editable.
         #[arg(long)]
         deep: bool,
@@ -483,6 +489,13 @@ enum Cmd {
         /// Refuse to run without this relative input (repeatable).
         #[arg(long,conflicts_with_all=["queue","warm_up","trim","trim_all"])]
         require_input: Vec<PathBuf>,
+        /// Copy this file or folder that Git ignores into the build folder,
+        /// for this build only: from this wire, else from the main folder
+        /// (repeatable). A build slot's folder has the tracked files and the
+        /// seed list's, all of them plain files; ignored ones in the wire
+        /// are not there otherwise.
+        #[arg(long, value_name = "PATH", conflicts_with_all=["here","queue","warm_up","trim","trim_all"])]
+        with: Vec<PathBuf>,
         /// Apply the compile concurrency limit to a script or other heavy job.
         #[arg(long, conflicts_with_all = ["exclusive","warm_up","queue","trim","trim_all"])]
         heavy: bool,
@@ -776,6 +789,11 @@ enum WireCmd {
     },
     /// List every worktree of the repository.
     List,
+    /// Print a wire's folder. Default: this wire's.
+    Path { name: Option<String> },
+    /// Show one wire: its folder, what it is for, its work and what needs
+    /// doing about it. Default: this wire.
+    Show { name: Option<String> },
     /// Remove wires. Refuses while a process is using one. Uncommitted work
     /// blocks this unless --force is given; it is then saved as a checkpoint.
     Drop {
@@ -865,6 +883,9 @@ enum WireCmd {
         /// warm build slot, and idle gate lane.
         #[arg(long)]
         all: bool,
+        /// Only print the seed list and its groups.
+        #[arg(long, conflicts_with_all = ["all", "group", "path"])]
+        list: bool,
     },
     /// Say what a wire is for, in 8 to 32 words. Default: this wire.
     Describe {
@@ -1243,6 +1264,14 @@ fn main() {
             eprintln!("xt: {e:#}");
             std::process::exit(1);
         }
+    }
+}
+
+/// The wire named, or else the one the current folder is in.
+fn named_or_here(repo: &Repo, cwd: &Path, name: Option<String>) -> Result<String> {
+    match name {
+        Some(name) => Ok(name),
+        None => Ok(here(repo, cwd).context("name the wire, or run this inside it")?.1),
     }
 }
 
@@ -2260,7 +2289,37 @@ fn run() -> Result<i32> {
                         print!("{}", wire::describe_ready(&rec));
                     }
                 }
-                WireCmd::Seed { wire: named, all, group, path } => {
+                WireCmd::Path { name } => {
+                    let name = named_or_here(&repo, &cwd, name)?;
+                    let rec = repo.record(&name).with_context(|| format!("there is no wire called `{name}`"))?;
+                    println!("{}", rec.path.display());
+                }
+                WireCmd::Show { name } => {
+                    let name = named_or_here(&repo, &cwd, name)?;
+                    let report = status::gather(&repo, &cwd, false)?;
+                    let w = report
+                        .wires
+                        .iter()
+                        .find(|w| w.name == name)
+                        .with_context(|| format!("there is no wire called `{name}`"))?;
+                    match cli.json {
+                        true => println!("{}", serde_json::to_string_pretty(w)?),
+                        false => print!("{}", status::one(&report, w)),
+                    }
+                }
+                WireCmd::Seed { list: true, .. } => match repo.cfg.seed.is_empty() {
+                    true => println!("The seed list is empty. The owner adds to it with `xt init --add-seed \"<path>\"`."),
+                    false => {
+                        println!("Files Git ignores that every wire gets:");
+                        for path in &repo.cfg.seed {
+                            println!("  {path}");
+                        }
+                        for (group, paths) in &repo.cfg.seed_groups {
+                            println!("Group {group}: {}", paths.join(", "));
+                        }
+                    }
+                },
+                WireCmd::Seed { wire: named, all, group, path, .. } => {
                     if all {
                         let done = wire::seed_all(&repo)?;
                         for failed in &done.failed {
@@ -2558,6 +2617,17 @@ fn run() -> Result<i32> {
             let me = ident::Author::here(Some(&repo), &place);
             let told = cli.model.is_some() || cli.session.is_some() || cli.transcript.is_some();
             if told && repo.initialised {
+                // The model given, but the session taken over from whoever
+                // worked in this wire before: that one's record changes.
+                let was = ident::Author::with(Some(&repo), &place, &ident::Given::default());
+                if cli.model.is_some() && !ident::session_known() && !was.model.starts_with(ident::NOT_GIVEN) && was.model != me.model {
+                    eprintln!(
+                        "crosstalk: session {} was recorded as model {} and is now {}. If that session is not yours (this \
+                         wire was somebody else's before), put it back with `xt whoami --model {}`, then give your own: \
+                         `xt whoami --model {} --session <your conversation's id>`.",
+                        me.session, was.model, me.model, was.model, me.model
+                    );
+                }
                 let kept = me.save_with(&repo, cli.session.is_some())?;
                 if env {
                     eprintln!("crosstalk: kept for {}.", kept.join(", for "));
@@ -2618,6 +2688,7 @@ fn run() -> Result<i32> {
         } => {
             let repo = Repo::open(&cwd)?;
             if queue {
+                metrics::emit(&repo, "look", serde_json::json!({"at": "plug"}));
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&plug::queue(&repo))?);
                 } else {
@@ -2629,8 +2700,8 @@ fn run() -> Result<i32> {
             }
             let (root, name) = here(&repo, &cwd)?;
             if cancel {
-                plug::withdraw(&repo, &name, &ident::Author::here(Some(&repo), &name).session)?;
-                println!("Withdrew waiting plug for {name}.");
+                let running = plug::withdraw(&repo, &name, &ident::Author::here(Some(&repo), &name).session)?;
+                println!("{}", plug::describe_withdrawn(&name, running));
                 return Ok(0);
             }
             if dry_run {
@@ -2822,19 +2893,12 @@ fn run() -> Result<i32> {
             }
             let (root, _) = here(&repo, &cwd)?;
             let s = wire::sync(&repo, &root, from.as_deref())?;
-            if s.up_to_date {
-                println!("Already up to date with {}.", s.source);
-            } else if s.conflicts.is_empty() {
-                println!("Merged {} into this wire.{}", s.source, wire::owned_note(s.owned));
-            } else {
-                println!("Merge started.{} Resolve these files, then commit:", wire::owned_note(s.owned));
-                for f in &s.conflicts {
-                    println!("  {f}");
-                }
+            println!("{}", s.describe());
+            if !s.conflicts.is_empty() {
                 return Ok(2);
             }
         }
-        Cmd::Own { paths, for_ref, deep } => {
+        Cmd::Own { paths, for_ref, like, deep } => {
             let repo = Repo::open(&cwd)?;
             if let Some(m) = wire::being_made_at(&repo, &cwd) {
                 bail!("wire still being made. Run xt wire wait {}", m.name)
@@ -2843,6 +2907,12 @@ fn run() -> Result<i32> {
             if let Some(reference) = for_ref {
                 let (root, _) = wire::locate(&repo, &cwd).context("run `xt own --for` inside a wire")?;
                 let got = wire::own_for(&root, &reference)?;
+                total.files += got.files;
+                total.folders.extend(got.folders);
+            }
+            if let Some(what) = like {
+                let (root, _) = wire::locate(&repo, &cwd).context("run `xt own --like` inside a wire")?;
+                let got = wire::own_like(&repo, &root, &what)?;
                 total.files += got.files;
                 total.folders.extend(got.folders);
             }
@@ -2873,6 +2943,7 @@ fn run() -> Result<i32> {
             gpu,
             quiet_before,
             require_input,
+            with,
             heavy,
             low_contention,
             max_hold,
@@ -2898,6 +2969,7 @@ fn run() -> Result<i32> {
                 })?,
             };
             if queue {
+                metrics::emit(&repo, "look", serde_json::json!({"at": "build"}));
                 match slots::describe(&repo).as_str() {
                     "" => println!("Build slots: all {} free, nobody waiting.", repo.build_slots()),
                     line => print!("{line}"),
@@ -2970,6 +3042,11 @@ fn run() -> Result<i32> {
                 &cwd,
                 &require_input,
             )?;
+            let with = match (with.is_empty(), warm, &wire_here) {
+                (true, _, _) => Vec::new(),
+                (false, true, Some((root, _))) => warm::extras(&repo, root, &cwd, &with)?,
+                _ => bail!("--with copies into a build slot's folder, and this command does not run in one: add --warm, or run it where the files are"),
+            };
             storage::check_output(&repo, &who, &command)?;
             if scratch.is_some() && wire_here.is_none() {
                 bail!("--scratch needs a wire")
@@ -2992,7 +3069,9 @@ fn run() -> Result<i32> {
             let compile = cargo::compiles(&command);
             let _target = if !warm && compile {
                 let (name, path) = cargo::target_lock(&cwd, &command, keep_target_dir);
-                Some((slots::acquire_named(&repo, &name, &who, &command.join(" "))?, path))
+                let turn = slots::acquire_named(&repo, &name, &who, &command.join(" "))?;
+                warm::settle_cmake(&path);
+                Some((turn, path))
             } else {
                 None
             };
@@ -3132,6 +3211,7 @@ fn run() -> Result<i32> {
                         &extra_env,
                         !take.is_empty(),
                         &require_input,
+                        &with,
                     ) {
                         Ok((code, done)) => {
                             eprint!("{}", warm::describe(&done));
@@ -3237,10 +3317,13 @@ fn run() -> Result<i32> {
                 );
                 match measured {
                     Some(c) => {
-                        if c.top.iter().any(|(name,_)|name.eq_ignore_ascii_case("xt.exe")||name=="xt"){
-                            eprintln!("crosstalk: another xt process contributed to external CPU use");
-                        }
                         eprintln!("crosstalk: {}", c.describe());
+                        if !c.clean() && c.names_xt() {
+                            eprintln!(
+                                "crosstalk: part of that is Crosstalk itself, most likely an `xt --interactive` window. From 0.31.0 on \
+                                 it pauses during timings: ask the owner to close and reopen one that is older."
+                            );
+                        }
                     },
                     None => eprintln!("crosstalk: the load from other processes could not be measured"),
                 }

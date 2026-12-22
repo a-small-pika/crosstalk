@@ -224,12 +224,42 @@ pub const BUILD_RUN_VAR: &str = "XT_BUILD_RUN";
 #[derive(Clone, Debug)]
 pub struct ProcCpu {
     pub pid: u32,
+    /// The program, and what started it where that tells more ([`started_by`]).
     pub name: String,
     /// Process creation time in 100 ns ticks (Windows FILETIME), so a reused
     /// pid is never confused with the process before it.
     pub created: u64,
     /// Cumulative kernel + user CPU time in 100 ns ticks.
     pub cpu: u64,
+}
+
+fn is_xt(name: &str) -> bool {
+    name == "xt" || name.eq_ignore_ascii_case("xt.exe")
+}
+
+/// `git.exe` alone says nothing about whose work it is: the program of `pid`
+/// with the one that started it, over shells and copies of itself, as
+/// `git.exe started by xt.exe (pid 4)`. Just the program when that is the
+/// desktop, a service or no longer there. `all` maps each pid to its parent
+/// and its program.
+fn started_by(pid: u32, all: &std::collections::HashMap<u32, (u32, String)>) -> String {
+    let Some((mut parent, name)) = all.get(&pid).cloned() else { return String::new() };
+    for _ in 0..12 {
+        let Some((above, by)) = all.get(&parent) else { break };
+        let stem = by.to_lowercase();
+        if matches!(stem.trim_end_matches(".exe"), "explorer" | "services" | "svchost" | "wininit" | "winlogon" | "system") {
+            break;
+        }
+        // Another `xt` is a shell to whoever looks for an agent, not here.
+        if !by.eq_ignore_ascii_case(&name) && (is_xt(by) || !passes_on(by)) {
+            return format!("{name} started by {by} (pid {parent})");
+        }
+        if *above == parent {
+            break;
+        }
+        parent = *above;
+    }
+    name
 }
 
 /// The machine's CPU time, and this run's, at one moment: two of these say
@@ -260,14 +290,33 @@ pub struct Contamination {
 }
 
 impl Contamination {
+    /// Little enough beside the run to trust its timing.
+    pub fn clean(&self) -> bool {
+        self.share < 0.05
+    }
+
+    /// Another `xt` looking at wires, or a Git it started, is among the
+    /// programs named.
+    pub fn names_xt(&self) -> bool {
+        self.top.iter().any(|(name, _)| {
+            let (program, by) = name.split_once(" started by ").unwrap_or((name, ""));
+            let git = program == "git" || program.eq_ignore_ascii_case("git.exe");
+            is_xt(program) || git && is_xt(by.split(" (").next().unwrap_or(""))
+        })
+    }
+
     pub fn describe(&self) -> String {
         let pct = self.share * 100.0;
-        let top = match self.top.is_empty() {
+        let mut named: Vec<String> = self.top.iter().map(|(p, s)| format!("{p} {:.0}%", s * 100.0)).collect();
+        // Programs that start and end between two samples are never seen,
+        // yet a program that starts many of them can be the whole of it.
+        let unnamed = self.share - self.top.iter().map(|(_, s)| s).sum::<f64>();
+        if pct >= 5.0 && unnamed >= 0.02 {
+            named.push(format!("programs too brief or too small to name {:.0}%", unnamed * 100.0));
+        }
+        let top = match named.is_empty() {
             true => String::new(),
-            false => format!(
-                " ({})",
-                self.top.iter().map(|(p, s)| format!("{p} {:.0}%", s * 100.0)).collect::<Vec<_>>().join(", ")
-            ),
+            false => format!(" ({})", named.join(", ")),
         };
         let escaped = match self.escaped.is_empty() {
             true => String::new(),
@@ -734,6 +783,7 @@ mod imp {
         let mut others = Vec::new();
         let (busy, total) = machine();
         unsafe {
+            let mut all: std::collections::HashMap<u32, (u32, String)> = std::collections::HashMap::new();
             let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
             if snapshot != INVALID_HANDLE_VALUE {
                 let mut entry: PROCESSENTRY32W = std::mem::zeroed();
@@ -741,6 +791,9 @@ mod imp {
                 let mut more = Process32FirstW(snapshot, &mut entry);
                 while more != 0 {
                     let pid = entry.th32ProcessID;
+                    let end = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+                    let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
+                    all.insert(pid, (entry.th32ParentProcessID, name));
                     let process = if pid == 0 { std::ptr::null_mut() } else { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
                     if !process.is_null() {
                         let ours = in_same_job(process);
@@ -749,11 +802,9 @@ mod imp {
                         let (exited, rest) = rest.split_at_mut(1);
                         let (in_kernel, in_user) = rest.split_at_mut(1);
                         if !ours && GetProcessTimes(process, &mut created[0], &mut exited[0], &mut in_kernel[0], &mut in_user[0]) != 0 {
-                            let end = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
-                            let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
                             others.push(super::ProcCpu {
                                 pid,
-                                name,
+                                name: String::new(),
                                 created: ticks(&created[0]),
                                 cpu: ticks(&in_kernel[0]) + ticks(&in_user[0]),
                             });
@@ -763,6 +814,9 @@ mod imp {
                     more = Process32NextW(snapshot, &mut entry);
                 }
                 CloseHandle(snapshot);
+            }
+            for other in &mut others {
+                other.name = super::started_by(other.pid, &all);
             }
             (busy, total, others)
         }
@@ -1431,6 +1485,28 @@ mod tests {
         assert!(within(&wire, &wire));
         assert!(!within(&fold(Path::new(r"X:\repo\w\alphabet")), &wire), "a longer name is another folder");
         assert!(!within(&wire, ""));
+    }
+
+    #[test]
+    fn a_program_is_named_with_what_started_it() {
+        let all: std::collections::HashMap<u32, (u32, String)> = [
+            (1, (0, "explorer.exe")),
+            (2, (1, "cmd.exe")),
+            (3, (2, "xt.exe")),
+            (4, (3, "git.exe")),
+            (5, (4, "git.exe")),
+            (6, (1, "game.exe")),
+            (7, (99, "left.exe")),
+        ]
+        .into_iter()
+        .map(|(pid, (parent, name))| (pid, (parent, name.to_string())))
+        .collect();
+        assert_eq!(started_by(5, &all), "git.exe started by xt.exe (pid 3)");
+        assert_eq!(started_by(3, &all), "xt.exe", "a shell on the desktop is not what matters");
+        assert_eq!(started_by(6, &all), "game.exe");
+        assert_eq!(started_by(7, &all), "left.exe", "what started it has ended");
+        let of = |name: &str| Contamination { share: 0.2, top: vec![(name.to_string(), 0.2)], escaped: Vec::new(), seconds: 1 };
+        assert!(of(&started_by(5, &all)).names_xt() && of("xt.exe").names_xt() && !of("game.exe").names_xt());
     }
 
     #[test]

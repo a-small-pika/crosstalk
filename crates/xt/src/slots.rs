@@ -317,6 +317,48 @@ pub fn verdict(code: i32, seconds: u64, limited: bool) -> String {
 pub struct Usual {
     pub secs: u64,
     pub guess: bool,
+    /// What most runs took, when there are enough to say and they differ:
+    /// one number would promise more than anybody can know.
+    pub range: Option<(u64, u64)>,
+}
+
+impl Usual {
+    /// Its time, as `3 min` or `2 to 7 min`.
+    pub fn span(&self) -> String {
+        match self.range {
+            Some((low, high)) => span_between(low, high),
+            None => span(self.secs),
+        }
+    }
+}
+
+/// `2 to 7 min`, `20 to 60 s`, `40 s to 3 min`.
+fn span_between(low: u64, high: u64) -> String {
+    let (a, b) = (span(low), span(high));
+    if a == b {
+        return a;
+    }
+    match (a.split_once(' '), b.split_once(' ')) {
+        (Some((n, unit)), Some((_, other))) if unit == other => format!("{n} to {b}"),
+        _ => format!("{a} to {b}"),
+    }
+}
+
+/// Runs of one command that a range needs, and at most looks back at.
+const RANGE_RUNS: std::ops::RangeInclusive<usize> = 6..=25;
+
+/// The times between which about seven of ten runs lay. The time of a build
+/// depends most on how much of it had changed, which nobody knows before it
+/// runs. `None` for too few runs, or when they were all much the same.
+fn range(newest_first: impl Iterator<Item = u64>) -> Option<(u64, u64)> {
+    let mut times: Vec<u64> = newest_first.take(*RANGE_RUNS.end()).collect();
+    if times.len() < *RANGE_RUNS.start() {
+        return None;
+    }
+    times.sort_unstable();
+    let at = |percent: usize| times[(times.len() - 1) * percent / 100];
+    let (low, high) = (at(15), at(85).max(at(15) + 1));
+    (high >= low + low / 2 && high >= low + 5).then_some((low, high))
 }
 
 /// Whether a past run is of the same command as `job`.
@@ -384,7 +426,7 @@ fn load_of(busy: &[Job]) -> u32 {
 /// arguments.
 fn usual(past: &[Past], job: &Job, load: u32) -> Option<Usual> {
     if let Some(secs) = job.hint {
-        return Some(Usual { secs, guess: true });
+        return Some(Usual { secs, guess: true, range: None });
     }
     let ok: Vec<&Past> = past.iter().filter(|p| p.code == 0).collect();
     let same: Vec<&Past> = ok.iter().copied().filter(|p| same_command(p, job)).collect();
@@ -405,6 +447,7 @@ fn usual(past: &[Past], job: &Job, load: u32) -> Option<Usual> {
             (like, true)
         }
     };
+    let range = if guess { None } else { range(runs.iter().rev().map(|p| p.seconds)) };
     let last: Vec<&Past> = runs.into_iter().rev().take(5).collect();
     let mut secs = median(last.iter().map(|p| p.seconds).collect())?;
     if let Some(k) = slowdown(past) {
@@ -412,7 +455,8 @@ fn usual(past: &[Past], job: &Job, load: u32) -> Option<Usual> {
         let factor = |l: u64| 1.0 + k * (l.max(1) - 1) as f64;
         secs = (secs as f64 * factor(u64::from(load)) / factor(then)).round() as u64;
     }
-    Some(Usual { secs, guess })
+    let range = range.map(|(low, high)| (low.min(secs), high.max(secs)));
+    Some(Usual { secs, guess, range })
 }
 
 /// What the queue would say a build of `job`'s command takes now: kept
@@ -430,19 +474,25 @@ pub fn load_now(repo: &Repo) -> u32 {
 /// One line on how close the estimates of the last day came, when there
 /// are enough to say.
 fn accuracy(past: &[Past], now: u64) -> Option<String> {
-    let day: Vec<(u64, u64)> = past
-        .iter()
-        .filter(|p| p.code == 0 && p.ended + 86_400 >= now)
-        .filter_map(|p| p.said.map(|s| (s, p.seconds)))
-        .collect();
-    if day.len() < 5 {
+    let mut good = Vec::new();
+    for (i, p) in past.iter().enumerate().filter(|(_, p)| p.code == 0 && p.ended + 86_400 >= now) {
+        let Some(said) = p.said else { continue };
+        // The range as it was given then: from the runs before this one.
+        let mut job = Job::new(&p.who, &p.what);
+        (job.key, job.affinity, job.reused) = (p.key.clone(), p.affinity.clone(), p.reused);
+        good.push(match usual(&past[..i], &job, 1).and_then(|u| u.range) {
+            Some((low, high)) => (low..=high).contains(&p.seconds),
+            None => said.abs_diff(p.seconds) <= (p.seconds / 4).max(10),
+        });
+    }
+    if good.len() < 5 {
         return None;
     }
-    let close = day.iter().filter(|(said, took)| said.abs_diff(*took) <= (took / 4).max(10)).count();
     Some(format!(
-        "Estimates in the last day: {}% of {} finished build(s) within 25% (or 10 s) of the time they took.",
-        close * 100 / day.len(),
-        day.len()
+        "Estimates in the last day: {}% of {} finished build(s) took a time in the range given, or within 25% (or 10 s) of \
+         a single one.",
+        good.iter().filter(|g| **g).count() * 100 / good.len(),
+        good.len()
     ))
 }
 
@@ -857,12 +907,21 @@ fn outlook_of(
     // Upkeep and warm-ups of the wire's slot are not what it waits for.
     let mine = |job: &Job| me.is_some_and(|me| job.who == me);
     let load = load_of(busy);
-    let done = |n: u64| format!("Yours should be done in about {}: come back then.\n", span(n.max(1)));
+    let done = |n: u64, most: Option<u64>| match most.filter(|most| *most >= n + n / 2) {
+        Some(most) => format!(
+            "Yours should be done in about {}, most likely within {}: come back then.\n",
+            span(n.max(1)),
+            span(most)
+        ),
+        None => format!("Yours should be done in about {}: come back then.\n", span(n.max(1))),
+    };
     if let Some(job) = busy.iter().find(|j| mine(j)) {
         let ran = now.saturating_sub(job.since);
-        let left = usual(past, job, load).map(|u| u.secs.saturating_sub(ran)).filter(|n| *n > 0);
+        let est = usual(past, job, load);
+        let left = est.map(|u| u.secs.saturating_sub(ran)).filter(|n| *n > 0);
+        let most = est.and_then(|u| u.range).map(|(_, high)| high.saturating_sub(ran)).filter(|n| *n > 0);
         return match left.or_else(|| typical_left(past, job, ran)) {
-            Some(n) => done(n),
+            Some(n) => done(n, most),
             None => "No telling when yours will be done: its command returns by itself, so there is no need to look.\n".into(),
         };
     }
@@ -872,7 +931,8 @@ fn outlook_of(
         let start = forecast.typical.start(job.exclusive).map(|s| s.0);
         let takes = est.map(|u| u.secs).or_else(|| typical_left(past, job, 0));
         if let (true, Some(start), Some(takes)) = (mine(job), start, takes) {
-            return done(start.saturating_add(takes));
+            let most = est.and_then(|u| u.range).map(|(_, high)| start.saturating_add(high));
+            return done(start.saturating_add(takes), most);
         }
         forecast.next(job, est, past);
     }
@@ -916,6 +976,13 @@ pub(crate) fn snapshot(repo: &Repo) -> (Vec<Job>, Vec<(String, Job)>) {
     (busy, line)
 }
 
+/// Whether a timing (`--exclusive`) runs now: work that can wait should, or
+/// it ends up in the measurement. One that only waits does not count: where
+/// many agents time things, there is nearly always one in the line.
+pub fn timing_under_way(repo: &Repo) -> bool {
+    snapshot(repo).0.iter().any(|j| j.exclusive)
+}
+
 /// The build slots as people read them: what runs, and who waits in which
 /// order. Empty when nothing runs and nobody waits.
 ///
@@ -956,6 +1023,15 @@ pub fn describe(repo: &Repo) -> String {
         let ran = now.saturating_sub(job.since);
         let est = usual(&past, job, load);
         let about = if est.is_some_and(|u| u.guess) { "roughly" } else { "about" };
+        if let Some((usual, (_, high))) = est.and_then(|u| Some((u.span(), u.range?))) {
+            return match (high > ran, job.max_hold) {
+                (true, _) => format!("  [usually {usual}; most likely done within {}]", span(high - ran)),
+                (false, Some(h)) => {
+                    format!("  [over its usual {usual}; up to {} left on {}]", span(h.saturating_sub(ran)), job.hold_word())
+                }
+                (false, None) => format!("  [over its usual {usual}]"),
+            };
+        }
         match (est.map(|u| u.secs), job.max_hold) {
             (Some(u), _) if u > ran => format!("  [{about} {} left; usually {}]", span(u - ran), span(u)),
             (Some(u), Some(h)) => {
@@ -979,8 +1055,9 @@ pub fn describe(repo: &Repo) -> String {
     for (place, ((_, job), (est, when))) in line.iter().zip(estimates).enumerate() {
         let wants = if job.exclusive { format!("  [exclusive: waits for all {count} slots]") } else { String::new() };
         let guess = match est {
-            Some(Usual { secs, guess: false }) => format!("  [{when}, takes about {}]", span(secs)),
-            Some(Usual { secs, guess: true }) => format!("  [{when}, takes roughly {}, going by similar commands]", span(secs)),
+            Some(u) if u.guess => format!("  [{when}, takes roughly {}, going by similar commands]", u.span()),
+            Some(u) if u.range.is_some() => format!("  [{when}, usually takes {}]", u.span()),
+            Some(u) => format!("  [{when}, takes about {}]", u.span()),
             None => format!("  [{when}]"),
         };
         out.push_str(&format!("  waiting {} {:<18} {}  {}{wants}{guess}\n", place + 1, job.who, job.what, details(job)));
@@ -1899,14 +1976,14 @@ mod tests {
 
     #[test]
     fn a_build_that_says_nothing_is_given_a_lease_by_its_history() {
-        let known = |secs| Some(Usual { secs, guess: false });
+        let known = |secs| Some(Usual { secs, guess: false, range: None });
         // Three times its usual time and 10 minutes more, at least 30 minutes.
         assert_eq!(lease_secs(None, known(40 * 60)), Some(130 * 60));
         assert_eq!(lease_secs(None, known(15)), Some(30 * 60));
         // No history of its own, or only a guess from similar commands: the
         // repository's lease, 2 hours unless it says otherwise.
         assert_eq!(lease_secs(None, None), Some(2 * 3600));
-        assert_eq!(lease_secs(None, Some(Usual { secs: 10, guess: true })), Some(2 * 3600));
+        assert_eq!(lease_secs(None, Some(Usual { secs: 10, guess: true, range: None })), Some(2 * 3600));
         assert_eq!(lease_secs(Some(5400), None), Some(5400));
         // History outweighs the repository's lease: a build known to take
         // 2 hours is not stopped at 90 minutes.
@@ -2035,8 +2112,8 @@ mod tests {
         let (quick, slow) = (format!("{stem} -- parse"), format!("{stem} -- --include-ignored"));
         assert_eq!(Job::new("w", &quick).what, Job::new("w", &slow).what, "the same once cut for reading");
         let past = vec![ran(&quick, 2, None), ran(&slow, 400, None), ran(&quick, 3, None), ran(&slow, 420, None)];
-        assert_eq!(usual(&past, &Job::new("w", &quick), 1), Some(Usual { secs: 3, guess: false }));
-        assert_eq!(usual(&past, &Job::new("x", &slow), 1), Some(Usual { secs: 420, guess: false }), "from any wire");
+        assert_eq!(usual(&past, &Job::new("w", &quick), 1), Some(Usual { secs: 3, guess: false, range: None }));
+        assert_eq!(usual(&past, &Job::new("x", &slow), 1), Some(Usual { secs: 420, guess: false, range: None }), "from any wire");
         // A line written before there were keys is matched by what was kept.
         let old = Past { who: "w".into(), what: "make all".into(), seconds: 50, ended: now_unix(), ..Past::default() };
         assert_eq!(usual(&[old], &Job::new("w", "make all"), 1).map(|u| u.secs), Some(50));
@@ -2047,6 +2124,17 @@ mod tests {
         guessed.what = "cargo test --profile fast --release".into();
         assert_eq!(usual(&past, &guessed, 1).map(|u| u.guess), Some(true));
         assert_eq!(usual(&past, &Job::new("w", "python other.py"), 1), None);
+        // Times that differ widely are given as a range, once there are
+        // enough of them; ones that hardly differ stay one number.
+        let runs = |times: &[u64]| -> Vec<Past> {
+            times.iter().map(|s| Past { what: "cargo test".into(), seconds: *s, ..Past::default() }).collect()
+        };
+        let job = Job::new("w", "cargo test");
+        let wide = usual(&runs(&[130, 420, 150, 300, 140, 390, 200]), &job, 1).unwrap();
+        assert_eq!((wide.range, wide.span().as_str()), (Some((130, 390)), "2 to 7 min"));
+        assert_eq!(usual(&runs(&[100, 101, 99, 100, 102, 100, 98]), &job, 1).unwrap().range, None);
+        assert_eq!(usual(&runs(&[130, 420, 150]), &job, 1).unwrap().range, None, "too few to say");
+        assert_eq!((span_between(20, 60), span_between(40, 180)), ("20 to 60 s".into(), "40 s to 3 min".into()));
         // Options do not make commands alike: two scripts run the same way
         // are two commands, and one never run has no guess.
         let script = vec![ran("pwsh -NoProfile -File quick.ps1", 6, None)];

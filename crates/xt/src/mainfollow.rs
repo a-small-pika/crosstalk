@@ -163,6 +163,59 @@ fn holders(main: &Path, paths: &[&Change]) -> Vec<String> {
     out
 }
 
+/// What the main folder's own files mean for a landing of `merged`, before it
+/// is made: said in a dry run, when there is something to say.
+#[derive(Serialize, Debug, Default)]
+pub struct Foreseen {
+    /// Changed there, and otherwise by the landing: the folder stays behind.
+    pub in_the_way: Vec<String>,
+    /// Changed there just as the landing has them.
+    pub same: Vec<String>,
+}
+
+pub fn foresee(repo: &Repo, merged: &str) -> Option<Foreseen> {
+    let branch = crate::plug::trunk_branch_recorded(repo)?;
+    if crate::plug::main_branch_of(repo).as_deref() != Some(branch.as_str()) {
+        return None;
+    }
+    let list = changes(&repo.main, "HEAD", merged).ok()?;
+    let mut out = Foreseen::default();
+    for (change, stands) in list.iter().zip(classify(&repo.main, &list)) {
+        // A file trunk deletes that is gone already is nobody's edit to name.
+        match stands {
+            Stands::Local => out.in_the_way.push(change.path.clone()),
+            Stands::New if !is_null(&change.new) => out.same.push(change.path.clone()),
+            _ => {}
+        }
+    }
+    (!out.in_the_way.is_empty() || !out.same.is_empty()).then_some(out)
+}
+
+impl Foreseen {
+    pub fn describe(&self) -> String {
+        let mut out = String::new();
+        if !self.in_the_way.is_empty() {
+            out.push_str(&format!(
+                "MAIN FOLDER: {} file(s) this changes also have uncommitted edits there: {}. The work still lands on \
+                 trunk, and the edits stay, but the main folder is left behind trunk until its owner commits, moves or \
+                 discards them.",
+                self.in_the_way.len(),
+                crate::checks::name_some(&self.in_the_way, NAMED)
+            ));
+        }
+        if !self.same.is_empty() {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(&format!(
+                "Uncommitted in the main folder with the very content that would land, so taken as they are: {}.",
+                crate::checks::name_some(&self.same, NAMED)
+            ));
+        }
+        out
+    }
+}
+
 /// Fast-forward the main folder, at `head`, to `trunk`. Returns whether its
 /// files now match trunk, and a note that names whatever stopped it.
 pub fn fast_forward(repo: &Repo, head: &str, trunk: &str) -> (bool, String) {

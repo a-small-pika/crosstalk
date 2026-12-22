@@ -53,10 +53,12 @@ pub const TOPICS: [Topic; 8] = [
   repositories most files. Reading and building work normally.
 - Before a command changes such a path in place (a formatter, a generator), run
   `xt own <path>`, with `--deep` for a whole folder. For a generator, own every output
-  folder first. `Permission denied`, `Access is denied` or a refused edit means this.
+  folder first: `xt own --like <wire or commit>` takes all that an earlier run of it
+  changed. `Permission denied`, `Access is denied` or a refused edit means this.
 - A program that follows links may refuse a file because its real place is outside the
   wire, or fail on the link itself (`EPERM` from Node's `fs.cp`). `xt own --deep <folder>`
-  makes the folder real. Never run a command that writes against a linked folder.
+  makes the folder real. Never run a command that writes against a linked folder. In a
+  build slot's folder every file is a plain one, so such a program works there.
 - Before a `git cherry-pick`, `merge`, `rebase` or `checkout` of another commit, run
   `xt own --for <ref>`. `xt sync` and `xt plug` do it themselves.
 - Glob, Grep and `ls` may not look inside linked folders: use `xt search <words>`, or
@@ -68,7 +70,11 @@ pub const TOPICS: [Topic; 8] = [
   only through the owner's seed list. `xt status` says when yours lacks some.
 - `xt wire seed` brings them in as clones, which take no room; `--group <group>` or
   `--path <configured-path>` brings part of them. Files the wire has are left alone.
-- When one is missing from the list, do not copy it in by hand: ask the owner to add it.
+- `xt wire seed --list` prints the list. When something is missing from it, do not copy it
+  in by hand: ask the owner to add it. For one build only, `xt build --with <path>` lends
+  the build folder an ignored path of your wire or the main folder.
+- After `xt sync`, build again what it names as older than the merged sources (`dist` and
+  the like): Git ignores it, so it is still the old one.
 - Files you add or change under the list's paths do not land with a plug. It names them
   and keeps the wire; the owner copies the ones to keep into the main folder.
 "#,
@@ -84,7 +90,8 @@ pub const TOPICS: [Topic; 8] = [
   room. It returns when it is done, so there is nothing to poll.
 - A landing proves what its checks test and nothing more. `xt plug --dry-run` changes
   nothing and names the checks, the changed files none of them covers, checks earlier
-  plugs added for the same folders, and ready wires that change the same files.
+  plugs added for the same folders, ready wires that change the same files, and edits in
+  the main folder that would keep it behind trunk: tell the owner about those.
   `--with <wire>` merges such a wire first and `--run-checks` runs the checks on the result.
 - Add what your change needs: `xt plug --check "<command>"`, or
   `xt wire checks --add "<command>"` for every plug of the wire. Build and test in one
@@ -94,13 +101,15 @@ pub const TOPICS: [Topic; 8] = [
   `xt evidence add --note "<text>"` waits with the wire and goes with its landing.
   `xt evidence add --landing <commit>` adds to a past one.
 - After a conflict: `xt sync`, resolve, commit, plug again. `xt sync --from <wire>` merges
-  another wire's commits instead of trunk.
+  another wire's commits instead of trunk. `ALREADY ON TRUNK` means that the work landed
+  some other way: do not land or review it again.
 - A wire is for one piece of work and is removed after it lands, or once nothing uses it.
   `xt plug --keep-wire` keeps it. Start the next piece in a new wire.
 - Finished, but waiting for the owner: `xt wire ready "<what it waits for>"`, and put the
   next piece in `xt wire new <name> --from <this-wire>`. `xt wire ready --clear` undoes it.
 - `xt plug --group <wire>` lands wires together with one set of checks, once their agents
-  agree; preview it with `--dry-run`. `xt plug --cancel` withdraws your waiting ticket.
+  agree; preview it with `--dry-run`. `xt plug --cancel` takes back your plug, waiting or
+  running. A check silent for 5 minutes, long past its usual time, is stopped by itself.
 - `xt plug --queue` shows who is ahead and when to come back.
 "#,
     },
@@ -128,14 +137,17 @@ pub const TOPICS: [Topic; 8] = [
 - Edits the command makes to your files are copied back. New files and ignored files stay
   in the slot and are named. `--require-input <path>` stops early when an input is missing.
 - Timings: `xt build --exclusive --quiet-before 3s --max-hold 10m -- <script>` holds every
-  slot, so put every run you compare in one script. If the last line says `contaminated`,
-  other programs loaded the machine: run it again.
+  slot, so put every run you compare in one script: they then share whatever else runs.
+  If the last line says `contaminated`, it names the programs and what started them. Have
+  them stopped by whoever they belong to, then run it once more. Repeating it beside the
+  same programs only holds up everybody's builds.
 - `--gpu` makes GPU jobs take turns. `--heavy` marks a script that compiles.
   `--low-contention` runs beside light jobs only. `--short 30s` stops the command at that
   time (10 s if left out, 60 s at most) and may use a slot while a timing waits.
 - A build without `--max-hold` has a lease of three times its usual time, or 2 hours with
   no history. Give `--max-hold <time>` when it needs longer.
 - `xt build --queue` says what runs, who waits and when to come back; `--explain` says why.
+  `usually 2 to 7 min` is where most runs of that command lay.
   A failed build that ran beside others says so: a timeout may not be your code.
 - `xt lock <name> -- <command>` is for what one agent can use at a time: a port, a device.
 - Cargo's cache variables are set for you: do not set `RUSTC_WRAPPER`, and never point

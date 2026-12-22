@@ -138,6 +138,7 @@ const SHORT: &[Listed] = &[
             ("heavy", "It compiles, though it is not Cargo itself"),
             ("gpu", "Take turns with other GPU jobs"),
             ("require_input", "Do not start without these files"),
+            ("with", "Ignored files or folders to lend the build folder for this build only"),
             ("scratch", "Name of a registered folder for large output, given to the command as XT_SCRATCH"),
             WIRE,
             LATER,
@@ -156,7 +157,7 @@ const SHORT: &[Listed] = &[
             ("evidence", "Files to keep with the landing"),
             ("group", "Land these wires with it, once their agents agree"),
             ("keep_wire", "Keep the wire after it lands"),
-            ("cancel", "Withdraw your waiting plug"),
+            ("cancel", "Take back your waiting or running plug"),
             WIRE,
             LATER,
         ],
@@ -338,7 +339,7 @@ fn base_tools() -> Value {
             "description": "For previews set dry_run to true. Read structuredContent.state and isError. Only landed advances trunk. Read phases for timings and saved bytes. Merge a wire onto trunk, run the project's checks on the merged result, and land it only if they pass. Commit first: uncommitted work is not plugged. Returns landed (with the commit, exactly which checks were run on the merged result, which were left out because the merge changes nothing they cover, and whether the main folder followed) or nothing to plug. After a landing the wire is removed, or, while a session or other process uses it, removed as soon as nothing does, unless it gets new work first (and unless the repository keeps landed wires, or keep_wire is true). Start the next piece of work in a new wire with wire_new. A landing proves only what those checks test; with none configured it proves only that the merge was clean. A conflict (with the files; call sync, resolve, commit, plug again) and a failed or timed-out check (with the last lines of the log) come back as error results; trunk is unchanged in both. A result saying the wires' volume filled up is not a failed check: the work is not at fault, so plug again once there is room. Trunk is a fixed branch, whatever the main folder has checked out.",
             "inputSchema": { "type": "object", "properties": signed(json!({
                 "wire": wire.clone(),
-                "cancel":{"type":"boolean","description":"Withdraw a waiting plug belonging to this session"},
+                "cancel":{"type":"boolean","description":"Take back this session's plug of the wire: a waiting one leaves the line, a running one stops with its check"},
                 "group":{"type":"array","items":{"type":"string"},"description":"Include these clean wires and their checks in a single checked landing. Other wires are retained."},
                 "keep_wire": { "type": "boolean", "description": "Keep the wire after it lands, to carry on in it" },
                 "dry_run": { "type": "boolean", "description": "Change nothing: say whether it merges, which checks would run, which changed files no check covers, and which other ready wires change the same files" },
@@ -365,6 +366,7 @@ fn base_tools() -> Value {
                 "paths": { "type": "array", "items": { "type": "string" }, "description": "Files or folders, absolute or relative to the session folder" },
                 "deep": { "type": "boolean", "description": "Also make everything below a folder editable" },
                 "for": { "type": "string", "description": "A commit or branch: make editable everything a merge or checkout of it would write. sync and plug do this themselves" },
+                "like": { "type": "string", "description": "A wire (landed or not) or commit: make editable everything it changed, as before running the same generator again" },
                 "wire": wire.clone()
             } }
         },
@@ -929,9 +931,9 @@ fn call(name: &str, args: &Value, cwd: &Path, data: &mut Value, given: &crate::i
                 {
                     anyhow::bail!("cancel is separate from preview and landing options")
                 }
-                plug::withdraw(&repo, &wire_name, &author.session)?;
-                *data = json!({"state":"withdrawn"});
-                return Ok(format!("Withdrew waiting plug for {wire_name}"));
+                let running = plug::withdraw(&repo, &wire_name, &author.session)?;
+                *data = json!({"state": if running { "stopping" } else { "withdrawn" }});
+                return Ok(plug::describe_withdrawn(&wire_name, running));
             }
             let dry_run = flag(args, "dry_run")?;
             let run_checks = flag(args, "run_checks")?;
@@ -984,22 +986,27 @@ fn call(name: &str, args: &Value, cwd: &Path, data: &mut Value, given: &crate::i
         "sync" => {
             let (root, _) = target(&repo, &cwd, args)?;
             let s = wire::sync(&repo, &root, args["from"].as_str().filter(|f| !f.trim().is_empty()))?;
-            if s.up_to_date {
-                Ok(format!("Already up to date with {}.", s.source))
-            } else if s.conflicts.is_empty() {
-                Ok(format!("Merged {} into this wire.{}", s.source, wire::owned_note(s.owned)))
+            if s.conflicts.is_empty() {
+                Ok(s.describe())
             } else {
-                anyhow::bail!("Merge started, with conflicts.{} Resolve these files, then commit: {}", wire::owned_note(s.owned), s.conflicts.join(", "))
+                anyhow::bail!(s.describe())
             }
         }
         "own" => {
             let deep = args["deep"].as_bool().unwrap_or(false);
             let paths = args["paths"].as_array().map(|a| a.as_slice()).unwrap_or(&[]);
             let reference = args["for"].as_str().filter(|r| !r.trim().is_empty());
-            if paths.is_empty() && reference.is_none() {
-                anyhow::bail!("give `paths`, or `for` with a commit or branch");
+            let like = args["like"].as_str().filter(|r| !r.trim().is_empty());
+            if paths.is_empty() && reference.is_none() && like.is_none() {
+                anyhow::bail!("give `paths`, `for` with a commit or branch, or `like` with a wire or commit");
             }
             let mut total = wire::Owned::default();
+            if let Some(what) = like {
+                let (root, _) = target(&repo, &cwd, args)?;
+                let got = wire::own_like(&repo, &root, what)?;
+                total.files += got.files;
+                total.folders.extend(got.folders);
+            }
             if let Some(reference) = reference {
                 let (root, _) = target(&repo, &cwd, args)?;
                 let got = wire::own_for(&root, reference)?;

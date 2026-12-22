@@ -1465,8 +1465,8 @@ its own branch that shares disk space with the others. Work reaches trunk only t
 | Use what you built | One build with `--take <path>` for every program you use together |
 | Run a built program | `xt build --here -- <command>`, with `--gpu` if it draws |
 | Run something quick and light | Run it directly |
-| Time something | Every run you compare in one script: `xt build --exclusive --quiet-before 3s --max-hold 10m -- <script>`. Again if it ends with `contaminated` |
-| Run a generator or formatter | `xt own --deep <output folder>` first, for each folder it writes |
+| Time something | Every run you compare in one script: `xt build --exclusive --quiet-before 3s --max-hold 10m -- <script>`. If it ends with `contaminated`, deal with the program it names before one more try |
+| Run a generator or formatter | `xt own --deep <output folder>` first, for each folder it writes, or `xt own --like <wire or commit>` for all that an earlier run changed |
 | Write large output | `xt build --scratch NAME -- <command>`, writing to `XT_SCRATCH` |
 | Land | Commit, `xt plug --dry-run`, then `xt plug --check "<build and test in one command>"` |
 | Land related wires | `xt sync --from <wire>` early, `xt plug --group <wire>` once their agents agree |
@@ -1487,8 +1487,9 @@ its own branch that shares disk space with the others. Work reaches trunk only t
   link: `xt own <path>` (`--deep` for a folder). Before a `git cherry-pick`, `merge`,
   `rebase` or `checkout` of another commit: `xt own --for <commit>`.
 - Ignored files that builds need reach wires only through the owner's seed list
-  (`xt wire seed`). Ask the owner to add a missing one; do not copy it in. Seeded files
-  you add or change do not land with a plug.
+  (`xt wire seed`). Ask the owner to add a missing one; do not copy it in. For one build
+  only: `xt build --with <path> -- <command>`. Seeded files you add or change do not land
+  with a plug.
 - Find code, notes and tasks anywhere, linked folders included: `xt search <words>`.
   Leave findings with `xt note add <topic> "<text>"`. Track work with
   `xt task claim <id>` (`--takeover` only for an agreed handoff).

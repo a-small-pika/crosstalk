@@ -375,6 +375,52 @@ fn reset_members(target: &Path, members: &[String]) -> u64 {
     removed
 }
 
+/// The CMake folders that build scripts made in one crate's `out`: the `cmake`
+/// crate uses `out/build`, others `out` itself or a folder for each library.
+fn cmake_folders(out: &Path) -> Vec<PathBuf> {
+    let mut found = vec![out.to_path_buf()];
+    for dir in fs::read_dir(out).into_iter().flatten().flatten() {
+        if dir.file_type().is_ok_and(|t| t.is_dir()) {
+            found.push(dir.path());
+            found.push(dir.path().join("build"));
+        }
+    }
+    found.retain(|dir| dir.join("CMakeCache.txt").is_file());
+    found
+}
+
+/// Build output copied from another folder holds CMake caches that name that
+/// folder, and CMake refuses to run with one ("is different than the directory
+/// where CMakeCache.txt was created"): a crate with C++ in it then fails to
+/// build as soon as its build script has a reason to run again. Remove such
+/// caches, as `cmake --fresh` does; the libraries beside them stay, and are
+/// used for as long as Cargo finds the crate fresh. Returns how many.
+pub fn settle_cmake(target: &Path) -> usize {
+    let mut removed = 0;
+    for profile in crate::landed::profiles(target) {
+        for package in fs::read_dir(profile.join("build")).into_iter().flatten().flatten().map(|e| e.path()) {
+            // `build/<package>-<hash>/out`, or from Cargo 1.100 on
+            // `build/<package>/<hash>/out`.
+            let outs: Vec<PathBuf> = match package.join("out") {
+                out if out.is_dir() => vec![out],
+                _ => fs::read_dir(&package).into_iter().flatten().flatten().map(|e| e.path().join("out")).collect(),
+            };
+            for dir in outs.iter().flat_map(|out| cmake_folders(out)) {
+                let cache = dir.join("CMakeCache.txt");
+                let Ok(bytes) = fs::read(&cache) else { continue };
+                let text = String::from_utf8_lossy(&bytes);
+                let made_in = text.lines().find_map(|l| l.strip_prefix("CMAKE_CACHEFILE_DIR:INTERNAL="));
+                let moved = made_in.is_some_and(|at| !crate::repo::same_path(Path::new(at.trim()), &dir));
+                if moved && fs::remove_file(&cache).is_ok() {
+                    let _ = fs::remove_dir_all(dir.join("CMakeFiles"));
+                    removed += 1;
+                }
+            }
+        }
+    }
+    removed
+}
+
 /// Give a new wire the golden build output for its lockfile, if one exists.
 pub fn restore(repo: &Repo, wire: &Path) -> Result<Option<Restored>> {
     // Nothing saved yet: nothing to ask the compiler about.
@@ -419,6 +465,7 @@ pub fn restore(repo: &Repo, wire: &Path) -> Result<Option<Restored>> {
     let (built_from, saved_unix) = (built_from(&gold), saved_unix(&gold));
     let built_at = fs::read_to_string(gold.join(BUILT_AT));
     drop(held);
+    settle_cmake(&target);
     // Build output moved to another folder can call the workspace's own
     // crates fresh while they still hold the old folder's path, so those are
     // rebuilt. At the very folder it was built in, none of that applies and
@@ -733,4 +780,36 @@ pub fn restored_executables(root: &Path) -> Vec<PathBuf> {
         .filter(|e| e.file_type().is_file() && e.path().extension().is_some_and(|s| s.eq_ignore_ascii_case("exe")))
         .map(|e| e.path().strip_prefix(root).unwrap_or(e.path()).to_path_buf())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A CMake cache works only in the folder it was made in.
+    #[test]
+    fn copied_cmake_caches_go_and_what_was_built_stays() {
+        let root = std::env::temp_dir().join(format!("xt-cmake-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let target = root.join("target");
+        fs::create_dir_all(target.join("debug").join("deps")).unwrap();
+        let folder = |package: &str| target.join("debug").join("build").join(package).join("out").join("build");
+        let make = |package: &str, made_in: &Path| {
+            let dir = folder(package);
+            fs::create_dir_all(dir.join("CMakeFiles")).unwrap();
+            let made_in = made_in.to_string_lossy().replace('\\', "/");
+            let cache = format!("# a cache\nCMAKE_BUILD_TYPE:STRING=Release\nCMAKE_CACHEFILE_DIR:INTERNAL={made_in}\n");
+            fs::write(dir.join("CMakeCache.txt"), cache).unwrap();
+            fs::write(dir.join("jolt.lib"), "built").unwrap();
+        };
+        make("copied-1", &root.join("lane").join("target"));
+        make("own-2", &folder("own-2"));
+        assert_eq!(settle_cmake(&target), 1);
+        let (copied, own) = (folder("copied-1"), folder("own-2"));
+        assert!(!copied.join("CMakeCache.txt").exists() && !copied.join("CMakeFiles").exists());
+        assert!(copied.join("jolt.lib").is_file(), "the library is still good");
+        assert!(own.join("CMakeCache.txt").is_file() && own.join("CMakeFiles").is_dir());
+        assert_eq!(settle_cmake(&target), 0, "nothing left to do");
+        let _ = fs::remove_dir_all(&root);
+    }
 }

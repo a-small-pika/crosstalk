@@ -65,6 +65,14 @@ fn var(name: &str) -> Option<String> {
     clean(std::env::var(name).ok())
 }
 
+/// Whether this command knows its session itself, instead of taking the one
+/// last saved for the wire or the program that ran it.
+pub fn session_known() -> bool {
+    GIVEN.get().is_some_and(|g| clean(g.session.clone()).is_some())
+        || var("XT_SESSION").is_some()
+        || var("CLAUDE_CODE_SESSION_ID").is_some()
+}
+
 /// What `xt whoami` saved for a session.
 fn saved(repo: Option<&Repo>, session: &str) -> Option<Author> {
     let repo = repo?;

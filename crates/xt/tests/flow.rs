@@ -1132,7 +1132,7 @@ fn mcp_offers_every_tool_and_acts_on_a_named_wire_from_the_main_folder() {
             "build_queue",
             "metrics",
             "artifact", "seed_group", "health", "init", "doctor", "artifact_list", "artifact_inspect", "artifact_verify",
-            "wire_wait", "wire_list", "wire_trim", "wire_migrate", "evidence_list", "scratch_list", "scratch_remove",
+            "wire_wait", "wire_list", "wire_path", "wire_show", "wire_trim", "wire_migrate", "evidence_list", "scratch_list", "scratch_remove",
             "cache", "whoami", "check", "build", "lock", "note_list", "note_show", "golden_save", "agents_install",
             "agents_print", "agents_instructions", "agents_guide", "adopt", "du", "hook_worktree_create",
             "hook_worktree_remove", "hook_session_start", "hook_subagent_start", "hook_pre_tool_use",
@@ -6362,4 +6362,197 @@ fn a_landing_saves_only_the_build_output_that_changed() {
     assert_eq!(fs::read_to_string(gold.join("xt-built-from.txt")).unwrap(), third["commit"].as_str().unwrap());
     drop(copying);
     assert_eq!(plug("six\n")["phases"]["saved_unchanged"], 60);
+}
+
+#[test]
+fn a_dry_run_says_what_the_main_folders_own_edits_mean() {
+    let lab = Lab::new("dry-main");
+    lab.ok(&lab.repo, &["init"]);
+    let wire = lab.wire("alpha");
+    fs::write(wire.join("src/lib.txt"), "lib from the wire\n").unwrap();
+    fs::write(wire.join("src/other.txt"), "other from the wire\n").unwrap();
+    lab.commit_all(&wire, "change both");
+    let clean = lab.ok(&wire, &["plug", "--dry-run"]);
+    assert!(!clean.to_lowercase().contains("main folder"), "nothing to say, nothing said: {clean}");
+
+    fs::write(lab.repo.join("src/lib.txt"), "somebody's own edit\n").unwrap();
+    fs::write(lab.repo.join("src/other.txt"), "other from the wire\n").unwrap();
+    fs::write(lab.repo.join("README.md"), "an edit no landing touches\n").unwrap();
+    let out = lab.ok(&wire, &["plug", "--dry-run"]);
+    assert!(out.contains("MAIN FOLDER: 1 file(s)") && out.contains("uncommitted edits there: `src/lib.txt`"), "{out}");
+    assert!(out.contains("taken as they are: `src/other.txt`") && !out.contains("README.md"), "{out}");
+    // And the landing does what was said.
+    let landed = lab.ok(&wire, &["plug", "--keep-wire"]);
+    assert!(landed.contains("Landed") && landed.contains("not updated"), "{landed}");
+}
+
+#[test]
+fn work_that_trunk_already_has_is_named() {
+    let lab = Lab::new("already");
+    lab.ok(&lab.repo, &["init"]);
+    let (old, carrier) = (lab.wire("old"), lab.wire("carrier"));
+    // Left uncommitted in one wire, carried over by hand and landed from another.
+    for wire in [&old, &carrier] {
+        fs::write(wire.join("src/lib.txt"), "finished work\n").unwrap();
+        fs::write(wire.join("src/new.txt"), "a new file\n").unwrap();
+    }
+    fs::write(old.join("src/other.txt"), "still only here\n").unwrap();
+    lab.commit_all(&carrier, "carry it over");
+    lab.ok(&carrier, &["plug", "--keep-wire"]);
+
+    let refused = lab.xt(&old, &["sync"]);
+    let said = text(&refused);
+    assert!(!refused.status.success() && said.contains("the merge was refused"), "{said}");
+    assert!(said.contains("Already on trunk just as they are here: 2 of the 3 file(s)"), "{said}");
+    assert!(said.contains("(Plug wire carrier)") && said.contains("still this wire's: `src/other.txt`"), "{said}");
+
+    // All of it: nothing is left to land.
+    lab.git(&old, &["checkout", "--", "src/other.txt"]);
+    lab.commit_all(&old, "the same work, committed late");
+    let dry = lab.ok(&old, &["plug", "--dry-run"]);
+    assert!(dry.contains("ALREADY ON TRUNK"), "{dry}");
+    let synced = lab.ok(&old, &["sync"]);
+    assert!(synced.contains("Merged trunk") && synced.contains("ALREADY ON TRUNK: all 2 file(s)"), "{synced}");
+    assert!(!lab.ok(&old, &["sync"]).contains("ALREADY"), "said once");
+}
+
+#[test]
+fn sync_names_ignored_output_older_than_what_it_merged() {
+    let lab = Lab::new("stale-dist");
+    fs::write(lab.repo.join(".gitignore"), "dist/\n").unwrap();
+    fs::create_dir_all(lab.repo.join("web/client")).unwrap();
+    fs::write(lab.repo.join("web/client/app.ts"), "one\n").unwrap();
+    lab.commit_all(&lab.repo, "a client");
+    lab.ok(&lab.repo, &["init"]);
+    let (user, author) = (lab.wire("user"), lab.wire("author"));
+    lab.ok(&user, &["own", "web", "docs"]);
+    for dir in ["web/dist", "docs/dist"] {
+        fs::create_dir_all(user.join(dir)).unwrap();
+        fs::write(user.join(dir).join("bundle.js"), "built from one\n").unwrap();
+    }
+    fs::write(author.join("web/client/app.ts"), "two\n").unwrap();
+    lab.commit_all(&author, "a newer client");
+    lab.ok(&author, &["plug", "--keep-wire"]);
+    let out = lab.ok(&user, &["sync"]);
+    assert!(out.contains("still the old ones: `web/dist`"), "{out}");
+    assert!(!out.contains("docs/dist"), "nothing beside that one changed: {out}");
+}
+
+#[test]
+fn own_like_makes_what_a_landing_changed_writable_again() {
+    let lab = Lab::new("own-like");
+    lab.ok(&lab.repo, &["init"]);
+    let first = lab.wire("generator");
+    fs::write(first.join("docs/d0.md"), "generated 1\n").unwrap();
+    fs::write(first.join("docs/guide/g0.md"), "generated 1\n").unwrap();
+    lab.commit_all(&first, "generated pages");
+    lab.ok(&first, &["plug"]);
+    let commit = lab.git(&lab.repo, &["rev-parse", "HEAD"]);
+    for (name, like) in [("by-wire", "generator"), ("by-commit", commit.as_str())] {
+        let wire = lab.wire(name);
+        lab.ok(&wire, &["own", "--like", like]);
+        fs::write(wire.join("docs/d0.md"), "generated 2\n").unwrap();
+        fs::write(wire.join("docs/guide/g0.md"), "generated 2\n").unwrap();
+        assert_eq!(lab.git(&wire, &["diff", "--name-only"]), "docs/d0.md\ndocs/guide/g0.md");
+    }
+    let wrong = lab.xt(&lab.repo.join(".claude/worktrees/by-wire"), &["own", "--like", "nobody"]);
+    assert!(!wrong.status.success() && text(&wrong).contains("no landing on record"), "{}", text(&wrong));
+}
+
+#[test]
+fn a_build_can_be_lent_ignored_files_for_one_run() {
+    let lab = Lab::new("build-with");
+    fs::write(lab.repo.join(".gitignore"), "oracle/\nonly-main.bin\n").unwrap();
+    lab.commit_all(&lab.repo, "ignore the references");
+    lab.ok(&lab.repo, &["init", "--warm-builds", "on"]);
+    fs::write(lab.repo.join("only-main.bin"), "from main\n").unwrap();
+    let wire = lab.wire("alpha");
+    fs::create_dir_all(wire.join("oracle/deep")).unwrap();
+    fs::write(wire.join("oracle/deep/a.txt"), "reference\n").unwrap();
+    let there = if cfg!(windows) {
+        ["cmd", "/c", "if exist oracle\\deep\\a.txt (if exist only-main.bin (exit 0) else (exit 3)) else (exit 2)"]
+    } else {
+        ["sh", "-c", "test -f oracle/deep/a.txt || exit 2; test -f only-main.bin || exit 3"]
+    };
+    let run = |with: &[&str]| {
+        let mut args = vec!["build", "--warm"];
+        args.extend(with.iter().flat_map(|w| ["--with", *w]));
+        args.push("--");
+        args.extend(there);
+        lab.xt(&wire, &args)
+    };
+    let lent = run(&["oracle", "only-main.bin"]);
+    assert!(lent.status.success(), "{}", text(&lent));
+    assert!(text(&lent).contains("for this build only"), "{}", text(&lent));
+    // Gone again: the next build does not find them by luck.
+    assert_eq!(run(&[]).status.code(), Some(2));
+    assert!(wire.join("oracle/deep/a.txt").is_file() && lab.repo.join("only-main.bin").is_file(), "the originals stay");
+    for (wrong, why) in [("src/lib.txt", "Git tracks"), ("nowhere", "neither in this wire"), ("../../..", "--with")] {
+        let refused = run(&[wrong]);
+        assert!(!refused.status.success() && text(&refused).contains(why), "{wrong}: {}", text(&refused));
+    }
+}
+
+#[test]
+fn a_running_plug_stops_when_its_session_cancels_it() {
+    let lab = Lab::new("cancel-running");
+    let r = &lab.repo;
+    let check = if cfg!(windows) { "ping -n 90 127.0.0.1" } else { "sleep 90" };
+    lab.ok(r, &["init", "--check", check]);
+    let a = lab.wire("a");
+    fs::write(a.join("src/lib.txt"), "new\n").unwrap();
+    lab.commit_all(&a, "new change");
+    let before = lab.git(r, &["rev-parse", "HEAD"]);
+    let began = std::time::Instant::now();
+    let child = Command::new(env!("CARGO_BIN_EXE_xt"))
+        .current_dir(&a)
+        .env_remove("CLAUDE_CODE_SESSION_ID")
+        .args(["--session", "mine", "plug", "--keep-wire"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    assert!(wait_for(60, || lab.ok(r, &["plug", "--queue"]).contains("check 1 of 1")));
+    assert!(!lab.xt(&a, &["--session", "other", "plug", "--cancel"]).status.success());
+    let mine = lab.ok(&a, &["--session", "mine", "plug", "--cancel"]);
+    assert!(mine.contains("Asked the running plug of a to stop"), "{mine}");
+    let ended = child.wait_with_output().unwrap();
+    assert!(!ended.status.success() && text(&ended).contains("plug cancelled"), "{}", text(&ended));
+    assert!(began.elapsed().as_secs() < 80, "it did not wait for the check");
+    assert_eq!(lab.git(r, &["rev-parse", "HEAD"]), before, "nothing landed");
+    // Nothing is left that would stop the next plug.
+    assert!(wait_for(20, || lab.ok(r, &["plug", "--queue"]).contains("Plug queue empty")));
+    let left = fs::read_dir(r.join(".git/crosstalk/plug-line")).unwrap().flatten().count();
+    assert_eq!(left, 0, "no ticket or request left behind");
+}
+
+#[test]
+fn a_wire_and_the_seed_list_can_be_looked_up() {
+    let lab = Lab::new("look-up");
+    fs::write(lab.repo.join(".gitignore"), "assets/\n").unwrap();
+    lab.commit_all(&lab.repo, "ignore assets");
+    lab.ok(&lab.repo, &["init", "--seed", "assets", "--seed-group", "audio=assets"]);
+    let wire = lab.wire("alpha");
+    let path = lab.ok(&lab.repo, &["wire", "path", "alpha"]);
+    assert!(Path::new(path.trim()).join("src/lib.txt").is_file(), "{path}");
+    assert_eq!(lab.ok(&wire, &["wire", "path"]), path, "this wire's by default");
+    let shown = lab.ok(&lab.repo, &["wire", "show", "alpha"]);
+    assert!(shown.starts_with("Wire alpha (clean, level with trunk") && shown.contains("wire/alpha"), "{shown}");
+    assert!(!shown.contains("In use"), "a new wire is not in use by nobody: {shown}");
+    assert!(!lab.xt(&lab.repo, &["wire", "show", "nobody"]).status.success());
+    let seeds = lab.ok(&wire, &["wire", "seed", "--list"]);
+    assert!(seeds.contains("  assets\n") && seeds.contains("Group audio: assets"), "{seeds}");
+}
+
+#[test]
+fn giving_a_model_for_an_inherited_session_is_pointed_out() {
+    let lab = Lab::new("whoami-inherited");
+    lab.ok(&lab.repo, &["init"]);
+    let wire = lab.wire("alpha");
+    lab.ok(&wire, &["--model", "first-model", "--session", "first", "whoami"]);
+    let again = lab.xt(&wire, &["--model", "second-model", "whoami"]);
+    let said = text(&again);
+    assert!(said.contains("session first was recorded as model first-model and is now second-model"), "{said}");
+    let own = lab.xt(&wire, &["--model", "third-model", "--session", "third", "whoami"]);
+    assert!(!text(&own).contains("was recorded as"), "{}", text(&own));
 }

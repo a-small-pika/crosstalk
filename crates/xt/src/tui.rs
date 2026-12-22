@@ -3,12 +3,16 @@
 //! with the keys or the mouse: a list on the left, what the selected line
 //! holds on the right, and each one open in full with Enter.
 //!
-//! It only reads. Everything is read on a thread of its own, again every
-//! 15 seconds and on `r`, so the screen never waits for Git.
+//! It only reads, on a thread of its own, so the screen never waits for Git.
+//! A window like this stays open all day beside agents that build and time
+//! things, so it reads as little as it can: the lists every 15 seconds, the
+//! wires' own files every few minutes (`r` asks for all of it at once), less
+//! while nobody touches it, and nothing at all during a timing.
 
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
@@ -29,6 +33,20 @@ use crate::repo::{now_unix, Repo};
 
 /// How often the views are read again by themselves.
 const REFRESH: Duration = Duration::from_secs(15);
+/// The same when no key or mouse has touched them for `UNWATCHED`.
+const REFRESH_UNWATCHED: Duration = Duration::from_secs(120);
+const UNWATCHED: Duration = Duration::from_secs(600);
+/// How long a look at a wire's files stands, at least; see [`fresh_for`].
+const FILES: Duration = Duration::from_secs(180);
+/// How many programs reading may run side by side.
+const READERS: usize = 3;
+
+/// How long the wires' files need not be looked at again, when looking took
+/// `cost`: at most a twentieth of the time goes to it.
+fn fresh_for(cost: Duration, watched: bool) -> Duration {
+    let least = FILES.max(cost * 20);
+    if watched { least } else { least * 5 }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tab {
@@ -123,6 +141,8 @@ pub struct View {
 pub struct Model {
     pub repo: String,
     pub loaded_unix: u64,
+    /// Not read again until the timing that runs has ended.
+    pub paused: bool,
     /// `xt status`, as it prints.
     pub status: String,
     /// One per tab, in the order of `Tab::ALL`; the status tab's is empty.
@@ -163,10 +183,10 @@ fn failed_view(headers: Vec<&'static str>, widths: Vec<Constraint>, e: anyhow::E
     View { headers, widths, error: Some(format!("{e:#}")), ..View::default() }
 }
 
-/// Everything, read now.
-pub fn load(repo: &Repo, cwd: &Path) -> Model {
+/// Everything, read now, except for what `looks` still knows of the wires.
+pub fn load(repo: &Repo, cwd: &Path, looks: &crate::status::Looks) -> Model {
     let now = now_unix();
-    let report = crate::status::gather(repo, cwd, true);
+    let report = crate::status::gather_again(repo, cwd, looks);
     let status = match &report {
         Ok(r) => crate::status::render(r, false),
         Err(e) => format!("Could not read the status: {e:#}"),
@@ -178,6 +198,7 @@ pub fn load(repo: &Repo, cwd: &Path) -> Model {
     Model {
         repo: crate::web::repo_name(&repo.main),
         loaded_unix: now,
+        paused: false,
         status,
         views: vec![
             View::default(),
@@ -247,7 +268,9 @@ fn wires_view(repo: &Repo, report: &crate::status::Report, now: u64) -> View {
             }
             d.push_str(&format!(
                 "Commits trunk lacks: {}\nCommits it lacks from trunk: {}\nUncommitted files: {}\n",
-                w.ahead, w.behind, w.uncommitted
+                w.ahead,
+                w.behind,
+                if w.unchecked { "not looked at".to_string() } else { w.uncommitted.to_string() }
             ));
             if let Some(by) = &w.in_use_by {
                 d.push_str(&format!("In use by: {by}\n"));
@@ -901,12 +924,14 @@ impl App {
                 self.all = !self.all;
                 self.selected[self.tab.index()] = 0;
             }
-            KeyCode::Char('r') => {
-                if let Some(tx) = &self.refresh {
-                    self.loading = tx.send(()).is_ok();
-                }
-            }
+            KeyCode::Char('r') => self.reload(),
             _ => {}
+        }
+    }
+
+    fn reload(&mut self) {
+        if let Some(tx) = &self.refresh {
+            self.loading = tx.send(()).is_ok();
         }
     }
 
@@ -1031,7 +1056,9 @@ impl App {
             spans.push(Span::styled(label, style));
         }
         if self.model.loaded_unix > 0 {
-            spans.push(Span::styled(format!("  {} · read {}", self.model.repo, ago(now_unix(), self.model.loaded_unix)), Tone::Dim.style()));
+            let paused = if self.model.paused { " · paused during a timing" } else { "" };
+            let read = format!("  {} · read {}{paused}", self.model.repo, ago(now_unix(), self.model.loaded_unix));
+            spans.push(Span::styled(read, Tone::Dim.style()));
         }
         f.render_widget(Paragraph::new(Line::from(spans)), area);
     }
@@ -1147,23 +1174,50 @@ fn quiet_stderr() -> Option<(std::fs::File, windows_sys::Win32::Foundation::HAND
 }
 
 /// Reads the views on a thread of its own: at once, every `REFRESH`, and
-/// whenever asked.
-fn reader(cwd: PathBuf) -> (mpsc::Sender<()>, mpsc::Receiver<Model>) {
+/// whenever asked. `touched` is when a key or the mouse last moved something.
+fn reader(cwd: PathBuf, touched: Arc<AtomicU64>) -> (mpsc::Sender<()>, mpsc::Receiver<Model>) {
     let (ask, asked) = mpsc::channel::<()>();
     let (send, models) = mpsc::channel::<Model>();
-    let _ = std::thread::Builder::new().name("xt-views".into()).stack_size(32 << 20).spawn(move || loop {
-        let model = match Repo::open(&cwd) {
-            Ok(repo) => load(&repo, &cwd),
-            Err(e) => Model { status: format!("Could not open the repository: {e:#}"), ..Model::default() },
-        };
-        if send.send(model).is_err() {
-            return;
+    let read = move || {
+        // Without this, every wire's `git status` runs at the same moment.
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(READERS).stack_size(32 << 20).build().ok();
+        let mut looks = crate::status::Looks::default();
+        let mut last = Model::default();
+        let mut wanted = true;
+        loop {
+            let watched = now_unix().saturating_sub(touched.load(Ordering::Relaxed)) < UNWATCHED.as_secs();
+            let model = match Repo::open(&cwd) {
+                Ok(repo) if !wanted && crate::slots::timing_under_way(&repo) => Model { paused: true, ..last.clone() },
+                Ok(repo) => {
+                    let began = Instant::now();
+                    let all = looks.fresh_for.is_zero();
+                    let model = match &pool {
+                        Some(pool) => pool.install(|| load(&repo, &cwd, &looks)),
+                        None => load(&repo, &cwd, &looks),
+                    };
+                    // Judged by the reads that looked at every wire.
+                    let cost = if all { began.elapsed() } else { looks.cost };
+                    (looks.cost, looks.fresh_for) = (cost, fresh_for(cost, watched));
+                    model
+                }
+                Err(e) => Model { status: format!("Could not open the repository: {e:#}"), ..Model::default() },
+            };
+            last = model.clone();
+            if send.send(model).is_err() {
+                return;
+            }
+            wanted = match asked.recv_timeout(if watched { REFRESH } else { REFRESH_UNWATCHED }) {
+                Ok(()) => true,
+                Err(mpsc::RecvTimeoutError::Timeout) => false,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            };
+            while asked.try_recv().is_ok() {}
+            if wanted {
+                looks.fresh_for = Duration::ZERO;
+            }
         }
-        match asked.recv_timeout(REFRESH) {
-            Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => while asked.try_recv().is_ok() {},
-            Err(mpsc::RecvTimeoutError::Disconnected) => return,
-        }
-    });
+    };
+    let _ = std::thread::Builder::new().name("xt-views".into()).stack_size(32 << 20).spawn(read);
     (ask, models)
 }
 
@@ -1183,16 +1237,22 @@ pub fn run(cwd: &Path, start: Start) -> Result<i32> {
     usable()?;
     // Fail here, before the screen changes, if this is no repository.
     Repo::open(cwd)?;
-    let (ask, models) = reader(cwd.to_path_buf());
+    let touched = Arc::new(AtomicU64::new(now_unix()));
+    let (ask, models) = reader(cwd.to_path_buf(), touched.clone());
     let screen = Screen::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
     let mut app = App::new(start, Some(ask));
-    let outcome = event_loop(&mut terminal, &mut app, &models);
+    let outcome = event_loop(&mut terminal, &mut app, &models, &touched);
     drop(screen);
     outcome.map(|_| 0)
 }
 
-fn event_loop<B: Backend>(terminal: &mut Terminal<B>, app: &mut App, models: &mpsc::Receiver<Model>) -> Result<()>
+fn event_loop<B: Backend>(
+    terminal: &mut Terminal<B>,
+    app: &mut App,
+    models: &mpsc::Receiver<Model>,
+    touched: &AtomicU64,
+) -> Result<()>
 where
     B::Error: Send + Sync + 'static,
 {
@@ -1210,6 +1270,11 @@ where
             dirty = false;
         }
         if event::poll(Duration::from_millis(150))? {
+            // Back at a window left alone: it shows what is minutes old.
+            let left = now_unix().saturating_sub(touched.swap(now_unix(), Ordering::Relaxed));
+            if left >= UNWATCHED.as_secs() {
+                app.reload();
+            }
             match event::read()? {
                 Event::Key(k) if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('l') => {
                     terminal.clear()?;
@@ -1227,6 +1292,15 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_open_window_spends_little_on_the_wires_files() {
+        let secs = Duration::from_secs;
+        assert_eq!(fresh_for(secs(0), true), FILES);
+        assert_eq!(fresh_for(secs(6), true), FILES);
+        assert_eq!(fresh_for(secs(30), true), secs(600), "a twentieth of the time at most");
+        assert_eq!(fresh_for(secs(30), false), secs(3000), "less with nobody there");
+    }
 
     #[test]
     fn waiting_timings_do_not_claim_to_hold_slots() {
@@ -1275,7 +1349,7 @@ mod tests {
             summary: "1 entr(ies).".into(),
             error: None,
         };
-        Model { repo: "demo".into(), loaded_unix: now_unix(), status: "Storage: SHARED.\nWires: 2".into(), views }
+        Model { repo: "demo".into(), loaded_unix: now_unix(), paused: false, status: "Storage: SHARED.\nWires: 2".into(), views }
     }
 
     fn screen(app: &mut App, width: u16, height: u16) -> String {

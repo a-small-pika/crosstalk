@@ -162,14 +162,14 @@ xt wire new fix-login --description "Fix the login form so a wrong password show
 | `xt plug` | Lands the current wire: merge, check, move trunk, remove the wire. `--dry-run` says what it would check |
 | `xt plug --queue` | Shows plugs in order, current checks and estimated starts. Add `-i` for live progress |
 | `xt sync` | Merges the latest trunk into the current wire |
-| `xt own <path>` | Makes a protected path in a wire writable |
+| `xt own <path>` | Makes a protected path in a wire writable. `--like <wire or commit>`: all that it changed |
 | `xt status` | Shows where you are, what your wire needs and which wires have work. `--all` shows every wire in full |
 | `xt build -- <command>` | Runs a heavy command in a build slot |
 | `xt build --queue` | Shows running jobs, upcoming turns, estimated waits and when to come back |
 | `xt build --short 30s -- <command>` | Gives a probe a hard timeout. Bare `--short` means 10 seconds, maximum 60 |
 | `xt wire new <name> --no-seed --background` | Keeps saved builds, defers assets and returns immediately. Use `xt wire wait <name>` before editing |
 | `xt wire seed --group editor` | Adds a group defined by the owner with `xt init --seed-group editor=PATH` |
-| `xt plug --group <wire>` | Checks and lands a combined candidate. `--cancel` withdraws your own waiting plug |
+| `xt plug --group <wire>` | Checks and lands a combined candidate. `--cancel` takes back your own plug, waiting or running |
 | `xt build --queue --explain` | Explains admission and backfill. Use `--estimate` for a runtime hint or `--gpu` for a shared GPU |
 | `xt metrics --replay` | Summarizes local waits, wire setup and gate timings with a FIFO simulation |
 | `xt artifact verify <file> <file>` | Verifies related outputs taken from one build against their hashes and Git inputs |
@@ -177,6 +177,7 @@ xt wire new fix-login --description "Fix the login form so a wrong password show
 | `xt build --low-contention -- <command>` | Avoids other heavy jobs while allowing light work |
 | `xt build --take <path> -- cargo build` | Stages requested artifacts together. Use `--replace` for disposable output folders |
 | `xt wire drop <name> --dry-run --verbose` | Shows all links and checks for work to keep |
+| `xt build --with <path> -- <command>` | Lends the build folder an ignored file or folder for one build |
 | `xt build --exclusive -- <command>` | Holds every slot for a benchmark and reports outside CPU use. Add `--quiet-before 3s` to sample first |
 | `xt note add <topic> "<text>"` | Leaves a note for other agents |
 | `xt task list` | Shows the shared tasks |

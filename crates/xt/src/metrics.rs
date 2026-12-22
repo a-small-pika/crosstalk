@@ -71,6 +71,7 @@ pub fn report(repo: &Repo, replay: bool) -> serde_json::Value {
     let mut wait_errors = Vec::new();
     let mut sampled_idle = 0;
     let mut backfills = 0;
+    let mut looks = std::collections::BTreeMap::<String, u64>::new();
     let mut last = std::collections::HashMap::new();
     for e in &events {
         match e["event"].as_str() {
@@ -90,6 +91,7 @@ pub fn report(repo: &Repo, replay: bool) -> serde_json::Value {
                 Some(false) => clean += 1,
                 None => {}
             },
+            Some("look") => *looks.entry(e["at"].as_str().unwrap_or_default().to_string()).or_default() += 1,
             Some("decision") => {
                 if let (Some(estimate), Some(wait)) = (e["eta"].as_u64(), e["wait"].as_u64()) {
                     wait_errors.push(estimate.abs_diff(wait));
@@ -112,6 +114,7 @@ pub fn report(repo: &Repo, replay: bool) -> serde_json::Value {
     let mut r = json!({
         "builds":jobs.len(),"exclusive":jobs.iter().filter(|j|j.exclusive).count(),"wait_seconds":summary(groups),
         "wire_ms":summary(stages),"backfills":backfills,"sampled_idle_slot_ms":sampled_idle,
+        "queue_looks":looks,
         "benchmark_samples":{"clean":clean,"contaminated":dirty},
         "runtime_estimates":{"within_25_percent_or_10s":close,"samples":estimated},
         "wait_prediction":{"samples":wait_errors.len(),"median_absolute_error_seconds":percentile(wait_errors.clone(),50),"p95_absolute_error_seconds":percentile(wait_errors,95)},

@@ -1118,6 +1118,28 @@ pub struct Synced {
     pub owned: usize,
     /// What was merged in: `trunk`, or the wire or branch that was named.
     pub source: String,
+    /// What else whoever works here should know now.
+    pub notes: Vec<String>,
+}
+
+impl Synced {
+    /// In words, for people and for agents.
+    pub fn describe(&self) -> String {
+        let mut out = match (self.up_to_date, self.conflicts.is_empty()) {
+            (true, _) => format!("Already up to date with {}.", self.source),
+            (_, true) => format!("Merged {} into this wire.{}", self.source, owned_note(self.owned)),
+            _ => format!(
+                "Merge started, with conflicts.{} Resolve these files, then commit:\n  {}",
+                owned_note(self.owned),
+                self.conflicts.join("\n  ")
+            ),
+        };
+        for note in &self.notes {
+            out.push('\n');
+            out.push_str(note);
+        }
+        out
+    }
 }
 
 /// What a sync says about the linked folders it made real, if any.
@@ -1156,10 +1178,17 @@ pub fn sync(repo: &Repo, root: &Path, from: Option<&str>) -> Result<Synced> {
     };
     let head = git(root, ["rev-parse", "HEAD"])?;
     if head == trunk || git_ok(root, ["merge-base", "--is-ancestor", &trunk, &head]) {
-        return Ok(Synced { up_to_date: true, conflicts: Vec::new(), owned: 0, source });
+        return Ok(Synced { up_to_date: true, conflicts: Vec::new(), owned: 0, source, notes: Vec::new() });
     }
+    // Before the merge, which makes them look like nobody's work.
+    let already = if from.is_none() { crate::already::on_trunk(repo, root).map(|a| a.describe()) } else { None };
+    let began = std::time::SystemTime::now();
     let owned = own_for(root, &trunk)?.folders.len();
-    let done = || Ok(Synced { up_to_date: false, conflicts: Vec::new(), owned, source: source.clone() });
+    let done = || {
+        let mut notes: Vec<String> = already.iter().cloned().collect();
+        notes.extend(crate::already::describe_stale(&crate::already::stale_output(root, &head, "HEAD", began)));
+        Ok(Synced { up_to_date: false, conflicts: Vec::new(), owned, source: source.clone(), notes })
+    };
     // Nothing of its own: the wire simply moves up to trunk.
     if git_ok(root, ["merge-base", "--is-ancestor", &head, &trunk]) {
         if move_to(repo, root, &trunk).is_ok() {
@@ -1186,9 +1215,12 @@ pub fn sync(repo: &Repo, root: &Path, from: Option<&str>) -> Result<Synced> {
         .map(String::from)
         .collect();
     if conflicts.is_empty() {
-        bail!("the merge was refused: commit or discard your changes first, then run `xt sync` again");
+        bail!(
+            "the merge was refused: commit or discard your changes first, then run `xt sync` again{}",
+            already.map(|a| format!("\n{a}")).unwrap_or_default()
+        );
     }
-    Ok(Synced { up_to_date: false, conflicts, owned, source })
+    Ok(Synced { up_to_date: false, conflicts, owned, source, notes: already.into_iter().collect() })
 }
 
 /// Files that tell agents how to work here. When the main folder has them but
@@ -1628,6 +1660,32 @@ pub fn own_for(root: &Path, reference: &str) -> Result<Owned> {
         total.folders.extend(got.folders);
     }
     Ok(total)
+}
+
+/// Own what an earlier piece of work changed: a wire's, one that landed and
+/// is gone, or a commit's. A generator writes the same files each time, and
+/// this makes all of their folders real before it runs, in one step.
+pub fn own_like(repo: &Repo, root: &Path, what: &str) -> Result<Owned> {
+    let what = what.trim();
+    let trunk = repo.trunk_commit()?;
+    let live = repo.record(what).and_then(|rec| {
+        let tip = crate::git::ref_commit(&repo.main, &format!("refs/heads/{}", rec.branch))?;
+        let base = git(&repo.main, ["merge-base", &trunk, &tip]).ok()?;
+        (base != tip).then_some((base, tip))
+    });
+    let landed = || {
+        let records = crate::checks::records(repo);
+        records.into_iter().rev().find(|r| r.wire == what && r.state == "landed").map(|r| (r.onto, r.commit))
+    };
+    let (from, to) = match live.or_else(landed) {
+        Some(range) => range,
+        None => {
+            let commit = crate::git::resolve(&repo.main, &format!("{what}^{{commit}}"))
+                .with_context(|| format!("`{what}` is no wire, no landing on record and no commit"))?;
+            (format!("{commit}^1"), commit)
+        }
+    };
+    own_diff(root, &[from, to])
 }
 
 fn norm(p: &Path) -> String {

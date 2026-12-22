@@ -340,6 +340,9 @@ pub struct Preview {
     pub conflicts: Vec<String>,
     /// Files the merge would change on trunk.
     pub changed: Vec<String>,
+    /// What uncommitted files in the main folder mean for this landing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub main_folder: Option<crate::mainfollow::Foreseen>,
     /// The checks that would run on the merged result.
     pub would_run: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -501,6 +504,7 @@ pub fn preview(repo: &Repo, root: &Path, name: &str, extra: &[String], with: &[S
         uncommitted,
         conflicts: Vec::new(),
         changed: Vec::new(),
+        main_folder: None,
         would_run: Vec::new(),
         warning: None,
         selected: Vec::new(),
@@ -569,6 +573,7 @@ pub fn preview(repo: &Repo, root: &Path, name: &str, extra: &[String], with: &[S
             return Ok(preview);
         }
         wire::Merged::Clean(tree) => {
+            preview.main_folder = crate::mainfollow::foresee(repo, &tree);
             preview.merged = Some(commit_of(repo, &tree, &[&onto, &head])?);
             changed_by(repo, &from, &tree)
         }
@@ -741,6 +746,12 @@ pub fn describe_preview(p: &Preview) -> String {
             p.commits,
             p.changed.len()
         )),
+    }
+    if p.changed.is_empty() && p.merged.is_some() {
+        out.push_str("  ALREADY ON TRUNK: everything this wire changes is there just as it is here.\n");
+    }
+    if let Some(main) = &p.main_folder {
+        out.push_str(&format!("  {}\n", main.describe()));
     }
     for (other, files) in &p.overlaps {
         out.push_str(&format!(
@@ -1252,6 +1263,11 @@ impl Turn {
         }
     }
 
+    /// Whether the agent that started this plug has asked for it to stop.
+    fn cancelled(&self) -> bool {
+        self.ticket.note.with_extension("cancel").exists()
+    }
+
     fn checks_start(&self, repo: &Repo, run: &[Check]) {
         let past = checks::records(repo);
         let mut total = 0;
@@ -1348,6 +1364,16 @@ impl Turn {
         }
     }
 }
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        // One that came too late to stop anything.
+        let _ = fs::remove_file(self.ticket.note.with_extension("cancel"));
+    }
+}
+
+/// What a plug says when `xt plug --cancel` stopped it.
+const CANCELLED: &str = "plug cancelled with `xt plug --cancel`. Trunk was not changed";
 
 fn forecast_conflict(repo: &Repo, ahead: &[String], head: &str) -> Result<Option<Vec<String>>> {
     let mut onto = repo.trunk_commit()?;
@@ -1624,6 +1650,9 @@ fn in_lane(job: &Job, lane: &Path, commit: Option<&str>, made: Option<&wire::Mat
     let prior = if eligible { checks::records(repo) } else { Vec::new() };
     let tree = if eligible { git(lane, ["rev-parse", "HEAD^{tree}"]).ok() } else { None };
     for (i, check) in run.iter().enumerate() {
+        if job.queue.cancelled() {
+            bail!(CANCELLED);
+        }
         // For whoever waits behind this plug.
         job.queue.say(&format!("check {} of {}: {}", i + 1, run.len(), check.run));
         // Only owner-declared, tree-pure checks qualify. Invalidate on
@@ -1810,6 +1839,14 @@ fn run_check(
     run_check_as(job.repo, job.name, check, lane, env, log, Some(job.queue))
 }
 
+/// Seconds without a line of output before a check can be taken to hang.
+const SILENT: u64 = 300;
+
+/// When a check that usually takes `usual` seconds has run far too long.
+fn stalled_after(usual: u64) -> u64 {
+    (usual * 5).max(usual + 600)
+}
+
 /// Run one check in `lane` for wire `who`, with its output in `log`.
 fn run_check_as(
     repo: &Repo,
@@ -1843,6 +1880,7 @@ fn run_check_as(
     let mut heartbeat = Instant::now();
     let mut last_bytes = 0;
     let mut activity = Instant::now();
+    let give_up = said.map(stalled_after);
     let passed = loop {
         if heartbeat.elapsed().as_secs() >= 30 {
             heartbeat = Instant::now();
@@ -1868,6 +1906,24 @@ fn run_check_as(
         }
         if let Some(status) = child.try_wait()? {
             break status.success();
+        }
+        if queue.is_some_and(Turn::cancelled) {
+            slots::kill_tree(child.id());
+            let _ = child.wait();
+            bail!(CANCELLED);
+        }
+        let (ran, silent) = (began.elapsed().as_secs(), activity.elapsed().as_secs());
+        if give_up.is_some_and(|after| ran >= after) && silent >= SILENT {
+            slots::kill_tree(child.id());
+            let _ = child.wait();
+            note = format!(
+                "\nStopped: no output for {} after {} of a check that usually takes {}, so it was taken to hang. That may \
+                 not be the work's fault: read the log's end, and plug again if nothing there is.",
+                slots::span(silent),
+                slots::span(ran),
+                slots::span(said.unwrap_or_default())
+            );
+            break false;
         }
         if began.elapsed() > limit {
             slots::kill_tree(child.id());
@@ -1992,27 +2048,47 @@ fn session_key(session: &str) -> String {
     }
 }
 
-pub fn withdraw(repo: &Repo, name: &str, session: &str) -> Result<()> {
+/// Take back the plug that this session started for wire `name`: a waiting
+/// one leaves the line, and a running one stops with its check. Returns
+/// whether it was running.
+pub fn withdraw(repo: &Repo, name: &str, session: &str) -> Result<bool> {
     let owner = session_key(session);
     if owner.is_empty() {
         bail!("identify the session that started the plug with --session")
     }
     let _guard = slots::acquire_quiet(repo, ".plug-join")?;
     let mut matches =
-        line(repo).into_iter().filter(|(_, row)| row.wire == name && row.owner == owner && row.started.is_none());
-    let Some((key, _)) = matches.next() else {
-        bail!("no waiting plug for this wire and session. Active checks cannot be withdrawn")
+        line(repo).into_iter().filter(|(_, row)| row.wire == name && row.owner == owner);
+    let Some((key, row)) = matches.next() else {
+        bail!("no plug of wire {name} by this session is waiting or running (`xt plug --queue` shows them)")
     };
     if matches.next().is_some() {
-        bail!("multiple waiting plugs for the same session")
+        bail!("multiple plugs of this wire by the same session")
     }
     crate::repo::atomic_write(repo.state.join("plug-line").join(format!("{key}.cancel")), "withdraw")?;
-    Ok(())
+    Ok(row.started.is_some())
+}
+
+/// What `xt plug --cancel` says it did.
+pub fn describe_withdrawn(name: &str, running: bool) -> String {
+    match running {
+        false => format!("Withdrew waiting plug for {name}."),
+        true => format!(
+            "Asked the running plug of {name} to stop: it ends its check and says so. If its checks have passed already, it \
+             still lands; `xt status` shows which."
+        ),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_check_is_given_up_only_long_after_its_usual_time() {
+        assert_eq!(stalled_after(20), 620);
+        assert_eq!(stalled_after(300), 1500);
+    }
 
     #[test]
     fn a_refused_plug_names_the_files_not_committed() {

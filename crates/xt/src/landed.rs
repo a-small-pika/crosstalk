@@ -29,11 +29,15 @@ impl After {
     pub fn describe(&self) -> String {
         match self {
             After::Removed { note } => {
-                format!("This wire was removed{note}. Start the next piece of work in a new wire: `xt wire new <name>`.")
+                format!(
+                    "This wire was removed{note} (`--keep-wire` keeps one). Start the next piece of work in a new wire: \
+                     `xt wire new <name>`."
+                )
             }
             After::Queued { why, trimmed } => format!(
-                "It is in use ({why}), so it will be removed as soon as nothing uses it, unless it gets new work first{}. \
-                 Start the next piece of work in a new wire: `xt wire new <name>`.",
+                "It is in use ({why}), so it will be removed as soon as nothing uses it, unless it gets new work first{}: \
+                 run nothing more from it. Start the next piece of work in a new wire: `xt wire new <name>`. To run what \
+                 has landed, `--keep-wire` keeps a wire after its plug.",
                 match trimmed {
                     0 => String::new(),
                     n => format!("; its build output was trimmed by {}", human(*n)),
