@@ -103,6 +103,10 @@ impl<'a> Budget<'a> {
             let current = volume::space(repo).unwrap_or_else(|| space.clone());
             crate::storage::enforce(repo, &current, wanted)?;
         }
+        // Room inside the volume is no use when its file cannot grow.
+        if let Some(why) = volume::space(repo).and_then(|s| s.host_refusal(wanted)) {
+            anyhow::bail!("{why} No command was started.");
+        }
         let before = free(repo).unwrap_or(available);
         if short(before, own, other) || (cold && !book.active.is_empty()) || before < space.act {
             eprintln!(

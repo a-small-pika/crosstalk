@@ -186,7 +186,7 @@ pub fn run(repo: &Repo, landed: bool) -> Result<Report> {
                 continue;
             };
             if crate::purge::eligible(repo, &rec, &trunk, &records, &tasks).is_ok()
-                && wire::drop_wire_in_turn(repo, &rec.name, false).is_ok()
+                && wire::drop_wire_in_turn(repo, &rec.name, &wire::DropOptions::automatic(false)).is_ok()
             {
                 report.wires.push(rec.name);
             }

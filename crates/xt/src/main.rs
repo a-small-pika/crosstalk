@@ -1,3 +1,7 @@
+// First: its macros are what every other module says things with.
+#[macro_use]
+mod say;
+
 mod artifact;
 mod base;
 mod budget;
@@ -15,6 +19,7 @@ mod hook;
 mod housekeep;
 mod ident;
 mod index;
+mod jobs;
 mod landed;
 mod links;
 mod mainfollow;
@@ -539,6 +544,23 @@ enum Cmd {
         name: String,
         #[arg(trailing_var_arg = true, required = true)]
         command: Vec<String>,
+    },
+    /// Show an operation that an MCP call started in the background, or list
+    /// those of the last day: still running, finished with its result, or
+    /// interrupted. Works when the connection that asked for it is lost.
+    Job {
+        /// The job's id, such as j3.
+        #[arg(required_if_eq("run", "true"))]
+        id: Option<String>,
+        /// Wait up to this long for it to finish, such as 10m.
+        #[arg(long, requires = "id")]
+        wait: Option<String>,
+        /// Do the job's work (how the MCP server starts one).
+        #[arg(long, hide = true)]
+        run: bool,
+        /// Start the process that does it.
+        #[arg(long, hide = true, conflicts_with = "run", requires = "id")]
+        launch: bool,
     },
     /// Shared notes that live outside every wire.
     Note {
@@ -1097,12 +1119,19 @@ enum ScratchCmd {
         #[arg(long)]
         wire: Option<String>,
     },
-    /// Stop counting a folder as the wire's. Nothing is deleted.
+    /// Stop counting a folder as a wire's, one that has gone included.
+    /// Nothing is deleted unless --delete is given.
     Remove {
         path: PathBuf,
-        /// The wire, by name. Default: this wire.
+        /// The wire, by name. Default: the wire that has the folder.
         #[arg(long)]
         wire: Option<String>,
+        /// Also delete the folder. A link is never followed.
+        #[arg(long)]
+        delete: bool,
+        /// Say what would be deleted, and change nothing.
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -1180,12 +1209,13 @@ fn main() {
         std::process::exit(rustcache::wrap(&argv));
     }
     // A closed pipe (`xt du | head`) is not an error worth a crash report.
+    // The report itself must not fail: a panic here ends the process at once.
     std::panic::set_hook(Box::new(|info| {
         let text = info.to_string();
         if text.contains("failed printing to stdout") {
             std::process::exit(0);
         }
-        eprintln!("xt: internal error: {text}");
+        say::last(format_args!("xt: internal error: {text}"));
     }));
     let started = std::time::Instant::now();
     // On a thread of its own with room to spare: Windows gives the main
@@ -2322,13 +2352,6 @@ fn run() -> Result<i32> {
                         }
                         return Ok(code);
                     }
-                    if when_free {
-                        let _ = std::env::set_current_dir(&repo.main);
-                        for name in &names {
-                            print!("{}", landed::remove_when_free(&repo, name)?);
-                        }
-                        return Ok(0);
-                    }
                     let names = match group {
                         false => names,
                         true => {
@@ -2358,6 +2381,34 @@ fn run() -> Result<i32> {
                         list_links: dry_run,
                         verbose,
                     };
+                    if when_free && !dry_run {
+                        let _ = std::env::set_current_dir(&repo.main);
+                        let mut rows = Vec::new();
+                        let mut refused = None;
+                        for name in &names {
+                            // Each on its own: one that is refused stops none of the others.
+                            let (state, text) = match landed::remove_when_free(&repo, name, &options) {
+                                Ok(asked) => (asked.state, asked.text),
+                                Err(e) => {
+                                    let text = format!("{e:#}");
+                                    refused = Some(e);
+                                    ("refused", format!("Not removed: {name}: {text}\n"))
+                                }
+                            };
+                            if !cli.json && (state != "refused" || names.len() > 1) {
+                                print!("{text}");
+                            }
+                            rows.push(serde_json::json!({ "wire": name, "state": state, "message": text.trim_end() }));
+                        }
+                        if cli.json {
+                            println!("{}", serde_json::to_string_pretty(&rows)?);
+                        }
+                        return match refused {
+                            Some(e) if names.len() == 1 && !cli.json => Err(e),
+                            Some(_) => Ok(1),
+                            None => Ok(0),
+                        };
+                    }
                     if dry_run {
                         let mut plans = Vec::new();
                         for name in &names {
@@ -2707,11 +2758,9 @@ fn run() -> Result<i32> {
                         rec.scratch.len()
                     );
                 }
-                ScratchCmd::Remove { path, wire: named } => {
-                    let name = wire_named(named)?;
+                ScratchCmd::Remove { path, wire: named, delete, dry_run } => {
                     let path = if path.is_absolute() { path } else { cwd.join(path) };
-                    wire::set_scratch(&repo, &name, None, Some(&path))?;
-                    println!("{} is no longer counted as wire {name}'s. Nothing was deleted.", path.display());
+                    print!("{}", storage::release_scratch(&repo, &path, named.as_deref(), delete, dry_run)?);
                 }
                 ScratchCmd::List { wire: named } => {
                     let only = match named {
@@ -3133,7 +3182,7 @@ fn run() -> Result<i32> {
             if !take.is_empty() {
                 let _publishing = slots::acquire_quiet(&repo, &format!("publish-{}", repo::dir_name(&who)))?;
                 match code {
-                    0 => match artifact::publish(&ran_in, &plan, outputs.as_ref()) {
+                    0 => match artifact::publish(&repo, &ran_in, &plan, outputs.as_ref()) {
                         Ok(done) => {
                             if let Some(c) = capture {
                                 if let Err(e) = c.record(
@@ -3306,6 +3355,41 @@ fn run() -> Result<i32> {
             if open {
                 web::open(&page)?;
             }
+        }
+        Cmd::Job { id, wait, run, launch } => {
+            let repo = Repo::open(&cwd)?;
+            let Some(id) = id else {
+                let (text, data) = jobs::list(&repo);
+                match cli.json {
+                    true => println!("{}", serde_json::to_string_pretty(&data["jobs"])?),
+                    false => println!("{text}"),
+                }
+                return Ok(0);
+            };
+            if run {
+                return jobs::run(&repo, &id);
+            }
+            if launch {
+                return jobs::launch(&repo, &id);
+            }
+            let wait = wait.as_deref().map(slots::parse_duration).transpose()?.unwrap_or_default();
+            let (job, state) = jobs::poll(&repo, &id, wait)?;
+            let (text, mut data) = jobs::describe(&repo, &job, state);
+            let result = match state {
+                jobs::State::Finished => Some(jobs::result(&repo, &job)?),
+                _ => None,
+            };
+            if cli.json {
+                data["result"] = serde_json::json!(result);
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            } else {
+                println!("{text}");
+                if let Some(said) = result.as_ref().and_then(|r| r["content"][0]["text"].as_str()) {
+                    println!("{said}");
+                }
+            }
+            let failed = state == jobs::State::Lost || result.is_some_and(|r| r["isError"] == true);
+            return Ok(i32::from(failed));
         }
         Cmd::Note { cmd } => {
             let repo = Repo::open(&cwd)?;

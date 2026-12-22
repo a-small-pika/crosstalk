@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::git::{git, git_ok};
-use crate::repo::{dir_name, human, Repo};
+use crate::repo::{dir_name, human, RemoveOptions, Repo};
 use crate::wire;
 
 /// What a plug did with its wire once it had landed.
@@ -76,7 +76,7 @@ pub fn after_landing(repo: &Repo, root: &Path, name: &str, commit: &str, keep: b
     let users = wire::Users::look(repo);
     if let Some(used) = users.of_quickly(root) {
         let why = short_why(&used);
-        if queue(repo, name, &head).is_err() {
+        if queue(repo, name, &head, None).is_err() {
             return After::Kept { why: format!("it is in use ({why}) and could not be marked for removal") };
         }
         let trimmed = trim(root).bytes;
@@ -94,7 +94,7 @@ pub fn after_landing(repo: &Repo, root: &Path, name: &str, commit: &str, keep: b
         Err(e) => {
             let text = format!("{e:#}");
             // Something took hold of it after the look: wait for it.
-            if text.contains("in use") && queue(repo, name, &head).is_ok() {
+            if text.contains("in use") && queue(repo, name, &head, None).is_ok() {
                 let trimmed = trim(root).bytes;
                 watch(repo, name);
                 return After::Queued { why: "something took hold of it".into(), trimmed };
@@ -116,8 +116,13 @@ fn short_why(used: &wire::InUse) -> String {
     format!("by {}", names.join(", "))
 }
 
-fn queue(repo: &Repo, name: &str, head: &str) -> Result<()> {
+/// Mark a wire for removal. A landing gives no `options`, and leaves those a
+/// caller of `--when-free` gave before it.
+fn queue(repo: &Repo, name: &str, head: &str, options: Option<RemoveOptions>) -> Result<()> {
     let mut rec = repo.record(name).ok_or_else(|| anyhow::anyhow!("not registered"))?;
+    if options.is_some() || rec.remove_when_free.is_none() {
+        rec.remove_options = options;
+    }
     rec.remove_when_free = Some(head.to_string());
     repo.save_record(&rec)
 }
@@ -125,6 +130,7 @@ fn queue(repo: &Repo, name: &str, head: &str) -> Result<()> {
 fn unqueue(repo: &Repo, name: &str) {
     if let Some(mut rec) = repo.record(name) {
         rec.remove_when_free = None;
+        rec.remove_options = None;
         let _ = repo.save_record(&rec);
     }
 }
@@ -158,13 +164,23 @@ pub fn remove_if_free(repo: &Repo, users: &wire::Users, name: &str) -> Freed {
         repo.remove_record(name);
         return Freed::Done("its folder is gone".into());
     }
+    let asked = rec.remove_options.clone().unwrap_or_default();
+    // Scratch folders are never deleted without being asked.
+    let options = wire::DropOptions {
+        force: asked.force,
+        keep: asked.keep,
+        stop_orphans: asked.stop_orphans,
+        allow_large_keep: asked.allow_large_keep,
+        scratch: Some(asked.delete_scratch),
+        ..wire::DropOptions::default()
+    };
     // Never ask Git for HEAD after it has unregistered the wire. Git
     // could walk up to the main checkout and silently report its HEAD.
     if rec.removing.as_ref() == Some(&landed) && !rec.path.join(".git").exists() {
         if users.of_quickly(&rec.path).is_some() {
             return Freed::InUse;
         }
-        return match wire::drop_wire_in_turn(repo, name, false) {
+        return match wire::drop_wire_in_turn(repo, name, &options) {
             Ok(d) => Freed::Removed(wire::describe_drop(&d)),
             Err(e)
                 if e.chain().any(|c| {
@@ -187,14 +203,15 @@ pub fn remove_if_free(repo: &Repo, users: &wire::Users, name: &str) -> Freed {
         unqueue(repo, name);
         return Freed::Done("it has new commits, so it stays".into());
     }
-    if users.of_quickly(&rec.path).is_some() {
+    // Processes a finished agent left are stopped by the removal itself.
+    if !options.stop_orphans && users.of_quickly(&rec.path).is_some() {
         return Freed::InUse;
     }
-    if !wire::status(&rec.path, &[]).map(|s| s.is_empty()).unwrap_or(false) {
+    if !options.force && !wire::status(&rec.path, &[]).map(|s| s.is_empty()).unwrap_or(false) {
         unqueue(repo, name);
         return Freed::Done("it has uncommitted work, so it stays".into());
     }
-    match wire::drop_wire_in_turn(repo, name, false) {
+    match wire::drop_wire_in_turn(repo, name, &options) {
         Ok(d) => Freed::Removed(wire::describe_drop(&d)),
         Err(e) => {
             let text = format!("{e:#}");
@@ -219,29 +236,56 @@ pub fn sweep(repo: &Repo) -> Vec<String> {
     marked.into_iter().filter(|name| matches!(remove_if_free(repo, &users, name), Freed::Removed(_))).collect()
 }
 
+/// What `xt wire drop <name> --when-free` did.
+pub struct Asked {
+    /// `removed`, `queued` (it is in use, and goes when it is free) or `kept`.
+    pub state: &'static str,
+    pub text: String,
+}
+
 /// `xt wire drop <name> --when-free`: remove the wire now if nothing uses
-/// it; else mark it, and leave a process waiting until nothing does.
-pub fn remove_when_free(repo: &Repo, name: &str) -> Result<String> {
+/// it; else mark it, and leave a process waiting until nothing does. What
+/// the removal needs to be told is asked for now: later nobody is there.
+pub fn remove_when_free(repo: &Repo, name: &str, options: &wire::DropOptions) -> Result<Asked> {
     let rec = repo.record(name).ok_or_else(|| anyhow::anyhow!("there is no wire named {name}"))?;
+    // Checks the recorded path, and refuses files that survived an earlier
+    // removal, even when the wire is busy.
+    if let Some(why) = wire::drop_plan(repo, name, options)?.undecided() {
+        anyhow::bail!("{why} Nothing was removed or queued.");
+    }
     let head = match &rec.removing {
-        Some(head) if !rec.path.join(".git").try_exists()? => {
-            // Check the recorded path and refuse surviving files even if busy.
-            wire::drop_plan(repo, name, &wire::DropOptions::default())?;
-            head.clone()
-        }
+        Some(head) if !rec.path.join(".git").try_exists()? => head.clone(),
         _ => git(&rec.path, ["rev-parse", "HEAD"])?,
     };
-    queue(repo, name, &head)?;
+    let asked = RemoveOptions {
+        force: options.force,
+        keep: options.keep.clone(),
+        stop_orphans: options.stop_orphans,
+        allow_large_keep: options.allow_large_keep,
+        delete_scratch: options.scratch == Some(true),
+    };
+    queue(repo, name, &head, Some(asked))?;
     Ok(match remove_if_free(repo, &wire::Users::look(repo), name) {
-        Freed::Removed(text) => text,
-        Freed::Done(why) => format!("Wire {name} was not removed: {why}.\n"),
+        Freed::Removed(text) => Asked { state: "removed", text },
+        Freed::Done(why) => Asked { state: "kept", text: format!("Wire {name} was not removed: {why}.\n") },
         Freed::InUse => {
             watch(repo, name);
-            format!(
-                "Wire {name} is in use, so it goes as soon as nothing uses it: a process in the background waits for \
-                 that, for up to a day, and `xt status` shows it as queued. New commits or uncommitted work in it \
-                 keep it.\n"
-            )
+            let scratch = match (options.scratch, rec.scratch.iter().any(|p| p.exists())) {
+                (Some(true), true) => " Its scratch folders are deleted with it.",
+                (Some(false), true) => " Its scratch folders stay where they are.",
+                _ => "",
+            };
+            let work = match options.force {
+                true => "New commits in it keep it; uncommitted work is saved as a checkpoint first.",
+                false => "New commits or uncommitted work in it keep it.",
+            };
+            Asked {
+                state: "queued",
+                text: format!(
+                    "Wire {name} is in use, so it goes as soon as nothing uses it: a process in the background waits for \
+                     that, for up to a day, and `xt status` shows it as queued. {work}{scratch}\n"
+                ),
+            }
         }
     })
 }

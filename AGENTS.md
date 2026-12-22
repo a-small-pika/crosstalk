@@ -241,8 +241,19 @@ Built:
   restored executables. Verification covers Git inputs, file hashes and the
   shared run identifier. It cannot attest ignored inputs or external tools.
 
-- **MCP and diagnostics (0.28)**. `mcp::Session` snapshots identity for
-  background jobs. `mcp/bridge.rs` derives additional tools from Clap,
+- **MCP that survives (0.29.1)**. `say.rs` replaces `eprintln!` in the whole crate: a
+  message that cannot be written never stops the work, and in the MCP server and in a
+  job it goes to a log instead. Never print with `std::eprintln!`. `mcp::execute` turns
+  a panic into an error result. `jobs.rs` runs a `background: true` call as its own
+  `xt job <id> --run` process with its record, log and lock in `state/jobs/`; the lock
+  tells a running job from one whose process was stopped. A host may hold its servers
+  in a Windows job that nothing may leave (Codex does). Never work around that: say so
+  (`procs::held_by_host`).
+- **Removal, disk and `--take` (0.29.1)**. `WireRecord::remove_options` keeps the
+  choices of `--when-free`. `Space::host_refusal` stops work that would make the
+  volume's file grow on a full disk. `artifact.rs` stages outside the destination and
+  deletes only folders marked `installed`.
+- **MCP and diagnostics (0.28)**. `mcp/bridge.rs` derives additional tools from Clap,
   checks owner-only actions and invokes the same CLI for queued builds,
   locks and exact noninteractive options. Keep check commands self-contained.
   Plug phase records split save and advance. An explicit todo releases a

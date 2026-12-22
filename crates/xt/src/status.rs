@@ -415,6 +415,10 @@ fn grouped(wires: &[WireStatus]) -> Vec<(usize, &WireStatus)> {
 
 pub fn render(report: &Report, all: bool) -> String {
     let mut out = String::new();
+    // Before anything else: it stops builds and new wires, and puts work at risk.
+    if let Some(why) = report.volume.as_ref().and_then(|s| s.host_refusal(1 << 30)) {
+        out.push_str(&format!("DISK ALMOST FULL. {why} Builds and new wires are refused until then. Commit or checkpoint your work.\n\n"));
+    }
     out.push_str(match report.tier {
         Tier::Shared => "Storage: SHARED. Wires share blocks with their base.\n",
         Tier::Plain => "Storage: PLAIN. Every wire is a full copy; `xt doctor` explains why.\n",

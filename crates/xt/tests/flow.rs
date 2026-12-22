@@ -5905,3 +5905,281 @@ fn storage_protects_fresh_wires_and_exclusive_timings() {
             && instructions.contains("gc --dry-run")
     );
 }
+
+/// An MCP server that a test talks to message by message, so that it can
+/// close a stream or stop the server in between.
+struct Server {
+    child: std::process::Child,
+    input: Option<std::process::ChildStdin>,
+    output: std::io::BufReader<std::process::ChildStdout>,
+    next: u64,
+}
+
+impl Server {
+    fn start(cwd: &Path) -> Server {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_xt"))
+            .current_dir(cwd)
+            .arg("mcp")
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // The host is not reading what the server says beside its replies.
+        drop(child.stderr.take());
+        let output = std::io::BufReader::new(child.stdout.take().unwrap());
+        Server { input: child.stdin.take(), child, output, next: 0 }
+    }
+
+    fn raw(&mut self, line: &[u8]) {
+        use std::io::Write;
+        let input = self.input.as_mut().unwrap();
+        input.write_all(line).unwrap();
+        input.write_all(b"\n").unwrap();
+    }
+
+    fn reply(&mut self) -> serde_json::Value {
+        use std::io::BufRead;
+        let mut line = String::new();
+        self.output.read_line(&mut line).unwrap();
+        assert!(!line.is_empty(), "the server closed the connection: {:?}", self.child.try_wait());
+        serde_json::from_str(&line).unwrap()
+    }
+
+    fn call(&mut self, name: &str, args: serde_json::Value) -> serde_json::Value {
+        self.next += 1;
+        let message = serde_json::json!({"jsonrpc":"2.0","id":self.next,"method":"tools/call","params":{"name":name,"arguments":args}});
+        self.raw(message.to_string().as_bytes());
+        self.reply()["result"].clone()
+    }
+
+    fn close(mut self) {
+        drop(self.input.take());
+        assert!(self.child.wait().unwrap().success());
+    }
+
+    /// As some hosts end a server: with every process below it.
+    #[cfg(windows)]
+    fn kill(mut self) {
+        let killed = Command::new("taskkill").args(["/F", "/T", "/PID", &self.child.id().to_string()]).output().unwrap();
+        assert!(killed.status.success(), "{}", text(&killed));
+        self.child.wait().unwrap();
+    }
+}
+
+fn server_logs(repo: &Path) -> Vec<String> {
+    let mut paths: Vec<PathBuf> =
+        fs::read_dir(repo.join(".git/crosstalk/mcp")).unwrap().flatten().map(|e| e.path()).collect();
+    paths.sort();
+    paths.iter().map(|p| fs::read_to_string(p).unwrap()).collect()
+}
+
+#[test]
+fn mcp_survives_a_closed_error_stream_and_a_broken_message() {
+    use serde_json::json;
+    let lab = Lab::new("mcp-survives");
+    let r = &lab.repo;
+    lab.ok(r, &["init", "--check", "git --version"]);
+    let a = lab.wire("steady");
+    fs::write(a.join("src/new"), "new").unwrap();
+    lab.commit_all(&a, "addition");
+
+    let mut server = Server::start(r);
+    // A plug says each of its stages, and there is nobody to hear them.
+    let landed = server.call("plug", json!({"wire":"steady","keep_wire":true}));
+    assert_eq!(landed["structuredContent"]["state"], "landed", "{landed}");
+    server.raw(b"{\"jsonrpc\":\"2.0\",\"id\":70,\"method\":\"tools/call\",\"params\":{\"name\":\"\xff\"}}");
+    let broken = server.reply();
+    assert!(broken["id"] == 70 && broken["error"]["code"] == -32700, "{broken}");
+    server.raw(b"\xff\xfe not a message");
+    let health = server.call("health", json!({}));
+    let log = health["structuredContent"]["server"]["log"].as_str().unwrap().to_string();
+    server.close();
+
+    let said = fs::read_to_string(log).unwrap();
+    for part in ["started: xt ", "call: plug", "plug steady: ", "done: plug ok", "not JSON", "ended: the client closed"] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+
+    // The command itself, with its error stream closed.
+    fs::write(a.join("src/newer"), "newer").unwrap();
+    lab.commit_all(&a, "more");
+    let mut plug = Command::new(env!("CARGO_BIN_EXE_xt"))
+        .current_dir(&a)
+        .args(["plug", "--keep-wire"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(plug.stderr.take());
+    assert_eq!(plug.wait().unwrap().code(), Some(0));
+    assert!(r.join("src/newer").exists() || lab.git(r, &["ls-tree", "main", "src/newer"]).contains("newer"));
+}
+
+#[cfg(windows)]
+#[test]
+fn a_background_plug_outlives_its_server_and_any_connection_reads_its_result() {
+    use serde_json::json;
+    let lab = Lab::new("job-outlives");
+    let r = &lab.repo;
+    lab.ok(r, &["init", "--check", "ping -n 6 127.0.0.1"]);
+    let a = lab.wire("lasting");
+    fs::write(a.join("src/new"), "new").unwrap();
+    lab.commit_all(&a, "addition");
+
+    let mut server = Server::start(r);
+    let started = server.call("plug", json!({"wire":"lasting","keep_wire":true,"background":true}));
+    let started = &started["structuredContent"];
+    assert!(started["state"] == "running" && started["job_id"] == "j1" && started["wire"] == "lasting", "{started}");
+    // Cargo holds what it runs in a job of its own, so the answer depends on what runs this test.
+    assert!(server.call("health", json!({}))["structuredContent"]["server"]["jobs_outlive_connection"].is_boolean());
+    // Until its checks run, so that stopping the server would have cost the plug.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let now = server.call("job", json!({"job_id":"j1","wait_ms":200}));
+        let now = &now["structuredContent"];
+        assert_eq!(now["state"], "running", "{now}");
+        if now["stage"].as_str().unwrap().contains("check") {
+            assert!(now["elapsed_s"].is_u64() && now["path"].as_str().unwrap().contains("lasting"), "{now}");
+            assert_eq!(now["queue_position"], 1, "{now}");
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{now}");
+    }
+    server.kill();
+    assert!(!server_logs(r)[0].contains("ended"), "a server that was stopped says no reason");
+
+    let mut again = Server::start(r);
+    let jobs = again.call("job", json!({}));
+    assert_eq!(jobs["structuredContent"]["jobs"][0]["job_id"], "j1", "{jobs}");
+    let done = again.call("job", json!({"job_id":"j1","wait_ms":60000}));
+    assert_eq!(done["structuredContent"]["state"], "landed", "{done}");
+    let gone = again.call("job", json!({"job_id":"../wires/lasting"}));
+    assert_eq!(gone["isError"], true, "{gone}");
+    again.close();
+    assert!(lab.git(r, &["ls-tree", "main", "src/new"]).contains("new"));
+    let shown = lab.ok(r, &["job", "j1"]);
+    assert!(shown.contains("j1 plug of wire lasting: finished"), "{shown}");
+    assert!(lab.ok(r, &["job"]).contains("j1 plug"));
+}
+
+#[cfg(windows)]
+#[test]
+fn a_job_whose_process_was_stopped_says_so() {
+    use serde_json::json;
+    let lab = Lab::new("job-lost");
+    let r = &lab.repo;
+    lab.ok(r, &["init"]);
+    let mut server = Server::start(r);
+    server.call("lock", json!({"name":"slow","command":["ping","-n","60","127.0.0.1"],"background":true}));
+    let record = r.join(".git/crosstalk/jobs/j1.json");
+    let mut pid = None;
+    for _ in 0..200 {
+        let job: serde_json::Value = serde_json::from_slice(&fs::read(&record).unwrap_or_default()).unwrap_or_default();
+        pid = job["pid"].as_u64();
+        if pid.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let killed = Command::new("taskkill").args(["/F", "/PID", &pid.unwrap().to_string()]).output().unwrap();
+    assert!(killed.status.success(), "{}", text(&killed));
+    let lost = server.call("job", json!({"job_id":"j1","wait_ms":20000}));
+    assert!(lost["isError"] == true && lost["structuredContent"]["state"] == "interrupted", "{lost}");
+    assert!(lost["structuredContent"]["recovery"].is_string(), "{lost}");
+    server.close();
+    assert_eq!(lab.xt(r, &["job", "j1"]).status.code(), Some(1));
+}
+
+#[cfg(windows)]
+#[test]
+fn a_removal_that_waits_keeps_the_choices_it_was_given() {
+    use serde_json::json;
+    let lab = Lab::new("whenfree-choices");
+    let r = &lab.repo;
+    lab.ok(r, &["init"]);
+    let with_scratch = |name: &str| {
+        let wire = lab.wire(name);
+        let runs = lab.root.join(format!("{name}-runs"));
+        fs::create_dir_all(&runs).unwrap();
+        fs::write(runs.join("shot.png"), "pixels").unwrap();
+        lab.ok(r, &["scratch", "add", runs.to_str().unwrap(), "--wire", name]);
+        (wire, runs)
+    };
+    let (wire, runs) = with_scratch("alpha");
+    let mut holder =
+        Command::new("ping").args(["-n", "120", "127.0.0.1"]).current_dir(&wire).stdout(Stdio::null()).spawn().unwrap();
+    // Nobody can be asked later, so it asks now.
+    let refused = lab.xt(r, &["wire", "drop", "alpha", "--when-free"]);
+    assert!(!refused.status.success() && text(&refused).contains("--scratch delete"), "{}", text(&refused));
+    let record = r.join(".git/crosstalk/wires/alpha.json");
+    assert!(!fs::read_to_string(&record).unwrap().contains("remove_when_free"));
+    let reply = {
+        let mut server = Server::start(r);
+        let reply = server.call("wire_drop", json!({"name":"alpha","when_free":true,"scratch":"delete"}));
+        server.close();
+        reply
+    };
+    assert_eq!(reply["structuredContent"]["state"], "queued", "{reply}");
+    assert!(reply["content"][0]["text"].as_str().unwrap().contains("scratch folders are deleted"), "{reply}");
+    assert!(wire.exists() && runs.exists());
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+    for _ in 0..240 {
+        if !record.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    assert!(!record.exists() && !wire.exists() && !runs.exists(), "the wire and its scratch are gone");
+
+    // Kept with a wire that has gone, then deleted by name.
+    let (wire, runs) = with_scratch("beta");
+    let said = lab.ok(r, &["--json", "wire", "drop", "beta", "--when-free", "--scratch", "keep"]);
+    let said: serde_json::Value = serde_json::from_str(&said).unwrap();
+    assert_eq!(said[0]["state"], "removed", "{said}");
+    assert!(!wire.exists() && runs.join("shot.png").exists());
+    let path = runs.to_str().unwrap();
+    assert!(lab.ok(r, &["scratch", "list"]).contains("beta (retained)"));
+    let plan = lab.ok(r, &["scratch", "remove", path, "--delete", "--dry-run"]);
+    assert!(plan.contains("Would delete") && runs.exists(), "{plan}");
+    let other = lab.root.join("unrelated");
+    fs::create_dir_all(&other).unwrap();
+    let stranger = lab.xt(r, &["scratch", "remove", other.to_str().unwrap(), "--delete"]);
+    assert!(!stranger.status.success() && other.exists(), "{}", text(&stranger));
+    let done = lab.ok(r, &["scratch", "remove", path, "--delete"]);
+    assert!(done.contains("Deleted") && !runs.exists(), "{done}");
+    assert!(!lab.ok(r, &["scratch", "list"]).contains("beta"));
+}
+
+#[cfg(windows)]
+#[test]
+fn a_take_over_a_running_program_leaves_nothing_beside_it() {
+    let lab = Lab::new("take-running");
+    let r = &lab.repo;
+    fs::write(r.join(".gitignore"), "out/\nbuilt/\n").unwrap();
+    lab.commit_all(r, "ignore outputs");
+    lab.ok(r, &["init"]);
+    let a = lab.wire("shipping");
+    let ping = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/ping.exe");
+    fs::create_dir_all(a.join("out")).unwrap();
+    fs::create_dir_all(a.join("built")).unwrap();
+    fs::copy(&ping, a.join("out/demo.exe")).unwrap();
+    let mut running =
+        Command::new(a.join("out/demo.exe")).args(["-n", "120", "127.0.0.1"]).stdout(Stdio::null()).spawn().unwrap();
+    let take = |word: &str| {
+        let write = format!("echo {word}>built\\demo.exe");
+        lab.ok(&a, &["build", "--here", "--take", "built/demo.exe=out/demo.exe", "--", "cmd", "/C", &write]);
+        let names: Vec<_> = fs::read_dir(a.join("out")).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(names, ["demo.exe"], "only the program is in the folder that is shipped");
+        assert!(fs::read_to_string(a.join("out/demo.exe")).unwrap().starts_with(word));
+    };
+    take("first");
+    let staging = lab.root.join("repo.xt/take");
+    assert_eq!(fs::read_dir(&staging).unwrap().count(), 1, "the program that runs keeps its file, out of the way");
+    running.kill().unwrap();
+    running.wait().unwrap();
+    take("second");
+    assert_eq!(fs::read_dir(&staging).unwrap().count(), 0, "and a later build clears it");
+}

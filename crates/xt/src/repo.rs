@@ -203,6 +203,10 @@ pub struct WireRecord {
     /// moved on since.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remove_when_free: Option<String>,
+    /// How the caller of `xt wire drop --when-free` asked for it to be
+    /// removed. Absent for a wire marked by its landing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remove_options: Option<RemoveOptions>,
     /// Set when a removal began deleting the wire's files: the commit the
     /// wire was at. A removal that stopped part way is finished by the next
     /// one, which does not count the files already deleted as changes.
@@ -233,6 +237,18 @@ pub struct WireRecord {
     /// What the seed list brought into it, and when (`seed.rs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seeded: Option<crate::seed::Mark>,
+}
+
+/// The choices a deferred removal was asked for with, kept until it happens.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct RemoveOptions {
+    pub force: bool,
+    pub keep: Vec<String>,
+    pub stop_orphans: bool,
+    pub allow_large_keep: bool,
+    /// Delete the scratch folders with the wire, or leave them where they are.
+    pub delete_scratch: bool,
 }
 
 /// The mark on a wire whose work is finished and waits for somebody: the

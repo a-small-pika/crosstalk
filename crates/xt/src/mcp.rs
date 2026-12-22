@@ -6,6 +6,7 @@ mod bridge;
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 
 use crate::hook;
@@ -38,10 +39,10 @@ fn tools(feedback: bool) -> Value {
         "inputSchema":{"type":"object","properties":{"wire":{"type":"string"},"head":{"type":"string","description":"Original full Git commit ID"}}}}));
     bridge::extend(list, feedback);
     for tool in list.iter_mut() {
-        tool["inputSchema"]["properties"]["background"] = json!({"type":"boolean","description":"Return a job_id immediately. Poll job on this connection for the full result."});
+        tool["inputSchema"]["properties"]["background"] = json!({"type":"boolean","description":"Return a job_id at once. The work runs as its own process and keeps its result for any later connection. The reply says whether it goes on if this connection is lost. Poll job for the full result."});
     }
-    list.push(json!({"name":"job","description":"Poll a background operation on this connection for its original result, including errors.",
-        "inputSchema":{"type":"object","properties":{"job_id":{"type":"string"},"wait_ms":{"type":"integer","minimum":0,"maximum":60000}},"required":["job_id"]}}));
+    list.push(json!({"name":"job","description":"Read a background operation: its stage, path, elapsed and usual time while it runs, then its original result, including errors. Works on any connection to this repository, so also after a lost one. Omit job_id to list the jobs of the last day.",
+        "inputSchema":{"type":"object","properties":{"job_id":{"type":"string"},"wait_ms":{"type":"integer","minimum":0,"maximum":60000,"description":"Wait this long for it to finish before answering"}}}}));
     all
 }
 
@@ -228,7 +229,7 @@ fn base_tools() -> Value {
                 "scratch": { "type": "string", "enum": ["keep", "delete"], "description": "What to do with the wire's scratch folders (scratch_add): needed when it has any. delete never follows a link" },
                 "group": { "type": "boolean", "description": "Also remove every wire started from this one, and from those: a lane group, lanes first" },
                 "verbose": { "type": "boolean", "description": "Expand routine links in a drop preview." },
-                "when_free": { "type": "boolean", "description": "Remove it as soon as nothing uses it: now if nothing does, else a process in the background waits for that, up to a day. New commits or uncommitted work in it keep it. For a wire your own session still has open" }
+                "when_free": { "type": "boolean", "description": "Remove it as soon as nothing uses it: now if nothing does, else a process in the background waits for that, up to a day. New commits or uncommitted work in it keep it. The other options here apply to that removal too. Returns state removed, queued or kept. For a wire your own session still has open" }
             } }
         },
         {
@@ -323,7 +324,7 @@ of the wire with `wire_checks`), and the `evidence` files of what you verified b
 outside the wire that holds its output. `search` looks through trunk, every wire and the \
 shared notes and tasks. `note_add` and the `task_*` tools record findings and progress for other agents. \
 `checkpoint` saves uncommitted work. These tools act on the wire the server was started in; pass `wire` to name \
-another. Use background=true on long calls such as wire_new and plug, then poll job with job_id for the final result. \
+another. Use background=true on long calls such as wire_new and plug, then poll job with job_id and wait_ms for the final result. After a lost connection, job without job_id, or `xt job` in a shell, tells whether it runs, finished or was interrupted. \
 Use build and lock with command arrays or xt_cli with exact noninteractive arguments. Owner actions require XT_OWNER=1 on the server. \
 Use build scratch NAME and write to XT_SCRATCH. Never use unmanaged offloads. Inspect gc with dry_run and optional reclaim. Purge is human-only. Use xt_cli with purge --dry-run for review. Use seed_group to preview additive configuration. Explicit todo releases your task claim. Keep checks self-contained to avoid stale output. \
 Read phases on a landing or failure. In a shell use `xt build -- <command>` and `xt lock <name> -- <command>`. The last build line says how \
@@ -425,7 +426,7 @@ fn flag(args: &Value, key: &str) -> Result<bool> {
     }
 }
 
-const RECOVERY: &str = "After transport loss reconnect to the same repository. Do not retry a write blindly. Check the queue and original head against trunk. If queued, wait. If included, inspect the landing and evidence. Otherwise verify the wire still has the expected head and preview again before deciding to retry. A missing ticket alone proves nothing.";
+pub(crate) const RECOVERY: &str = "After transport loss reconnect to the same repository. Do not retry a write blindly. Call job without job_id, or `xt job` in a shell, first: it tells whether a background job still runs, finished (with its result) or was interrupted. Else check the queue and original head against trunk. If queued, wait. If included, inspect the landing and evidence. Otherwise verify the wire still has the expected head and preview again before deciding to retry. A missing ticket alone proves nothing.";
 
 fn health(repo: &Repo, args: &Value, data: &mut Value) -> Result<String> {
     let wire = args["wire"].as_str();
@@ -454,7 +455,7 @@ fn health(repo: &Repo, args: &Value, data: &mut Value) -> Result<String> {
         .map(|r| json!({"state":r.state,"commit":r.commit,"when_unix":r.when_unix}));
     *data = json!({"state":"ok","version":env!("CARGO_PKG_VERSION"),"repository":repo.main,
         "trunk":trunk,"head":head,"trunk_contains_head":contains,"wire":wire,"wire_present":present,
-        "queue":queue,"last_plug":last,"recovery":RECOVERY});
+        "queue":queue,"last_plug":last,"server":{"pid":std::process::id(),"log":log_file(),"jobs_outlive_connection":!held()},"recovery":RECOVERY});
     Ok(serde_json::to_string_pretty(data)?)
 }
 
@@ -926,8 +927,21 @@ fn call(name: &str, args: &Value, cwd: &Path, data: &mut Value, given: &crate::i
             };
             if args["when_free"].as_bool().unwrap_or(false) && !dry_run {
                 let mut text = String::new();
+                let mut rows = Vec::new();
                 for name in &names {
-                    text.push_str(&crate::landed::remove_when_free(&repo, name)?);
+                    let (state, said) = match crate::landed::remove_when_free(&repo, name, &options) {
+                        Ok(asked) => (asked.state, asked.text),
+                        Err(e) => ("refused", format!("Not removed: {name}: {e:#}\n")),
+                    };
+                    text.push_str(&said);
+                    rows.push(json!({ "wire": name, "state": state }));
+                }
+                // The one state worth acting on first, when there are several.
+                let has = |state: &str| rows.iter().any(|r| r["state"] == state);
+                let state = ["refused", "kept", "queued", "removed"].into_iter().find(|s| has(s)).unwrap_or("removed");
+                *data = json!({ "state": state, "dry_run": false, "wires": rows });
+                if state == "refused" {
+                    anyhow::bail!(text.trim_end().to_string());
                 }
                 return Ok(text);
             }
@@ -1146,125 +1160,180 @@ fn failure(e: anyhow::Error, mut data: Value) -> Value {
     response(format!("{e:#}"), data, true)
 }
 
-fn execute(name: &str, args: &Value, cwd: &Path, given: &crate::ident::Given) -> Value {
+/// Call a tool and put what came of it into a result. A tool that panics
+/// ends its own call, not the server.
+pub(crate) fn execute(name: &str, args: &Value, cwd: &Path, given: &crate::ident::Given) -> Value {
     let mut data = Value::Null;
-    match call(name, args, cwd, &mut data, given) {
-        Err(e) => failure(e, data),
-        Ok(text) => {
+    let outcome = catch_unwind(AssertUnwindSafe(|| call(name, args, cwd, &mut data, given)));
+    settle(name, data, outcome)
+}
+
+fn settle(name: &str, mut data: Value, outcome: std::thread::Result<Result<String>>) -> Value {
+    match outcome {
+        Ok(Err(e)) => failure(e, data),
+        Ok(Ok(text)) => {
             if data.is_null() {
                 data = json!({"state":"ok"});
             }
             response(text, data, false)
         }
-    }
-}
-
-struct Job {
-    name: String,
-    worker: Option<std::thread::JoinHandle<Value>>,
-    result: Option<Value>,
-}
-
-impl Job {
-    fn poll(&mut self, id: &str, ms: u64) -> Value {
-        if let Some(worker) = &self.worker {
-            let start = std::time::Instant::now();
-            while !worker.is_finished() && start.elapsed().as_millis() < ms.into() {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            if !worker.is_finished() {
-                return running(id, &self.name);
-            }
-            self.result =
-                Some(self.worker.take().unwrap().join().unwrap_or_else(|_| {
-                    failure(anyhow::anyhow!("background worker stopped unexpectedly"), Value::Null)
-                }));
-        }
-        self.result.clone().unwrap()
-    }
-}
-
-fn running(id: &str, name: &str) -> Value {
-    response(
-        format!("Started {name}. Poll job with job_id {id} on this connection."),
-        json!({"state":"running","job_id":id,"tool":name}),
-        false,
-    )
-}
-
-#[derive(Default)]
-struct Session {
-    given: crate::ident::Given,
-    next: u64,
-    jobs: std::collections::VecDeque<(String, Job)>,
-}
-
-impl Drop for Session {
-    fn drop(&mut self) {
-        // A clean EOF must not interrupt a merge or leave a half-created wire.
-        for (_, job) in &mut self.jobs {
-            if let Some(worker) = job.worker.take() {
-                let _ = worker.join();
-            }
+        Err(panic) => {
+            let why = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&str>().copied())
+                .unwrap_or("no reason given");
+            let text = format!(
+                "`{name}` stopped on an internal error in Crosstalk: {why}. The server is still running. The call may have \
+                 stopped part way: check `status` and `health` before you repeat a write."
+            );
+            response(text, json!({ "state": "error", "internal": true, "tool": name, "before": data }), true)
         }
     }
 }
 
-impl Session {
-    fn dispatch(&mut self, name: &str, args: Value, cwd: &Path) -> Result<Value> {
-        if name == "job" {
-            let id = args["job_id"].as_str().context("job_id is required")?;
-            let wait = match args.get("wait_ms") {
-                None => 0,
-                Some(n) => n.as_u64().filter(|n| *n <= 60000).context("wait_ms must be 0..60000")?,
-            };
-            let (_, job) =
-                self.jobs.iter_mut().find(|(k, _)| k == id).context("unknown or expired job on this connection. Check health and reconcile the write before retrying")?;
-            return Ok(job.poll(id, wait));
-        }
-        let background = flag(&args, "background")?;
-        let known = &mut self.given;
-        for (key, slot) in
-            [("model", &mut known.model), ("session", &mut known.session), ("transcript", &mut known.transcript)]
-        {
-            if let Some(v) = args[key].as_str().filter(|s| !s.trim().is_empty()) {
-                *slot = Some(v.to_owned());
-            }
-        }
-        known.fallback_model = CLIENT.get().cloned();
-        if !background {
-            return Ok(execute(name, &args, cwd, known));
-        }
-        let finished = |j: &Job| j.worker.as_ref().is_none_or(|w| w.is_finished());
-        if self.jobs.iter().filter(|(_, j)| !finished(j)).count() >= 8 {
-            anyhow::bail!("eight jobs are already running on this connection")
-        }
-        if self.jobs.len() >= 64 {
-            if let Some(i) = self.jobs.iter().position(|(_, j)| finished(j)) {
-                self.jobs.remove(i);
-            }
-        }
-        let (tool, folder, given) = (name.to_owned(), cwd.to_owned(), known.clone());
-        let worker =
-            std::thread::Builder::new().stack_size(16 << 20).spawn(move || execute(&tool, &args, &folder, &given))?;
-        self.next += 1;
-        let id = format!("j{}", self.next);
-        self.jobs.push_back((id.clone(), Job { name: name.into(), worker: Some(worker), result: None }));
-        Ok(running(&id, name))
+/// The reply about a job: its result once it has one, else how it stands.
+fn job_reply(repo: &Repo, job: &crate::jobs::Job, state: crate::jobs::State) -> Result<Value> {
+    if state == crate::jobs::State::Finished {
+        return crate::jobs::result(repo, job);
     }
+    let (mut text, data) = crate::jobs::describe(repo, job, state);
+    if state == crate::jobs::State::Running {
+        text.push_str(&format!(
+            "\nPoll job with job_id {} and wait_ms up to 60000. {} Any later connection, or `xt job {}`, can read it.",
+            job.id,
+            match job.held {
+                true => "The program that runs this server ends the job if this connection is lost; it is then `interrupted`.",
+                false => "It runs on if this connection is lost.",
+            },
+            job.id
+        ));
+    }
+    Ok(response(text, data, state == crate::jobs::State::Lost))
+}
+
+fn dispatch(known: &mut crate::ident::Given, name: &str, mut args: Value, cwd: &Path) -> Result<Value> {
+    if name == "job" {
+        let wait = match args.get("wait_ms") {
+            None => 0,
+            Some(n) => n.as_u64().filter(|n| *n <= 60000).context("wait_ms must be 0..60000")?,
+        };
+        let repo = Repo::open(cwd)?;
+        let Some(id) = args.get("job_id") else {
+            let (text, data) = crate::jobs::list(&repo);
+            return Ok(response(text, data, false));
+        };
+        let id = id.as_str().context("job_id must be a string")?;
+        let (job, state) = crate::jobs::poll(&repo, id, std::time::Duration::from_millis(wait))?;
+        return job_reply(&repo, &job, state);
+    }
+    let background = flag(&args, "background")?;
+    for (key, slot) in
+        [("model", &mut known.model), ("session", &mut known.session), ("transcript", &mut known.transcript)]
+    {
+        if let Some(v) = args[key].as_str().filter(|s| !s.trim().is_empty()) {
+            *slot = Some(v.to_owned());
+        }
+    }
+    known.fallback_model = CLIENT.get().cloned();
+    // Jobs are kept in the repository's state: before `init` there is none,
+    // and the call is simply made.
+    if let (true, Ok(repo)) = (background, Repo::open(cwd)) {
+        if let Some(args) = args.as_object_mut() {
+            args.remove("background");
+        }
+        let job = crate::jobs::start(&repo, name, &args, cwd, known)?;
+        return job_reply(&repo, &job, crate::jobs::State::Running);
+    }
+    Ok(execute(name, &args, cwd, known))
+}
+
+/// The server's log: when it started, each call, and why it ended. A log
+/// without an end is a server that was stopped from outside.
+static LOG_FILE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+fn log_file() -> Option<&'static PathBuf> {
+    LOG_FILE.get()
+}
+
+/// Open the log once the repository has a place for it.
+fn open_log(cwd: &Path) {
+    if LOG_FILE.get().is_some() {
+        return;
+    }
+    let Ok(repo) = Repo::open(cwd) else { return };
+    let dir = repo.state.join("mcp");
+    let mut old: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "log"))
+        .collect();
+    old.sort();
+    // Named by when they started, so the oldest come first.
+    for path in &old[..old.len().saturating_sub(49)] {
+        let _ = std::fs::remove_file(path);
+    }
+    let path = dir.join(format!("{}-{}.log", crate::repo::now_unix(), std::process::id()));
+    if crate::say::to_file(&path).is_ok() {
+        let _ = LOG_FILE.set(path);
+        eprintln!("started: xt {} in {}", env!("CARGO_PKG_VERSION"), cwd.display());
+    }
+}
+
+/// A message, or the id of one that cannot be read, so that its sender gets
+/// an answer instead of waiting for one.
+fn read_message(line: &[u8]) -> std::result::Result<Value, Option<Value>> {
+    serde_json::from_slice(line).map_err(|_| {
+        let id = serde_json::from_str::<Value>(&String::from_utf8_lossy(line)).ok()?.get("id")?.clone();
+        (id.is_string() || id.is_number()).then_some(id)
+    })
+}
+
+/// Whether this server's host ends a background job together with the server.
+static HELD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+pub(crate) fn held() -> bool {
+    HELD.get().copied().unwrap_or(false)
 }
 
 pub fn serve(repo: Option<&Path>) -> Result<()> {
+    let _ = HELD.set(crate::procs::held_by_host());
     // Checks started by `plug` must not outlive a server that is killed.
     let _tie = crate::procs::Tie::new();
     std::env::set_var("XT_MCP_CHILD", "1");
     let cwd = session_folder(repo)?;
-    let stdin = std::io::stdin();
-    let mut out = std::io::stdout();
-    let mut session = Session::default();
-    for line in stdin.lock().lines() {
-        let line = line?;
-        let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
+    open_log(&cwd);
+    let ended = talk(&cwd, &mut std::io::stdin().lock(), &mut std::io::stdout());
+    match &ended {
+        Ok(()) => crate::say::last(format_args!("ended: the client closed the connection")),
+        Err(e) => crate::say::last(format_args!("ended: {e:#}")),
+    }
+    ended
+}
+
+fn talk(cwd: &Path, input: &mut impl BufRead, out: &mut impl Write) -> Result<()> {
+    let mut known = crate::ident::Given::default();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if input.read_until(b'\n', &mut line).context("could not read from the client")? == 0 {
+            return Ok(());
+        }
+        let msg = match read_message(&line) {
+            Ok(msg) => msg,
+            Err(id) => {
+                if !line.trim_ascii().is_empty() {
+                    eprintln!("skipped a message of {} bytes that is not JSON in UTF-8", line.len());
+                }
+                if let Some(id) = id {
+                    let error = json!({ "code": -32700, "message": "the message is not valid UTF-8; nothing was done" });
+                    send(out, &json!({ "jsonrpc": "2.0", "id": id, "error": error }))?;
+                }
+                continue;
+            }
+        };
         let id = msg.get("id").cloned();
         let method = msg["method"].as_str().unwrap_or("");
         let reply: Option<std::result::Result<Value, (i64, String)>> = match method {
@@ -1272,6 +1341,7 @@ pub fn serve(repo: Option<&Path>) -> Result<()> {
                 let client = &msg["params"]["clientInfo"];
                 if let Some(name) = client["name"].as_str() {
                     let version = client["version"].as_str().map(|v| format!(" {v}")).unwrap_or_default();
+                    eprintln!("client: {name}{version}");
                     let _ = CLIENT.set(format!("via {name}{version}"));
                 }
                 json!({
@@ -1284,25 +1354,61 @@ pub fn serve(repo: Option<&Path>) -> Result<()> {
             "ping" => Some(Ok(json!({}))),
             "tools/list" => {
                 // Read at each listing, so that turning feedback on needs no restart.
-                let feedback = Repo::open(&cwd).map(|r| r.cfg.feedback).unwrap_or(false);
+                let feedback = Repo::open(cwd).map(|r| r.cfg.feedback).unwrap_or(false);
                 Some(Ok(json!({ "tools": tools(feedback) })))
             }
             "tools/call" => {
                 let name = msg["params"]["name"].as_str().unwrap_or("");
                 let args = msg["params"].get("arguments").cloned().unwrap_or(json!({}));
-                Some(Ok(session.dispatch(name, args, &cwd).unwrap_or_else(|e| failure(e, Value::Null))))
+                open_log(cwd);
+                let began = std::time::Instant::now();
+                eprintln!("call: {name}");
+                // A call that panics outside its tool must not end the server either.
+                let result = catch_unwind(AssertUnwindSafe(|| dispatch(&mut known, name, args, cwd)))
+                    .unwrap_or_else(|panic| Ok(settle(name, Value::Null, Err(panic))))
+                    .unwrap_or_else(|e| failure(e, Value::Null));
+                let how = if result["isError"] == json!(true) { "error" } else { "ok" };
+                eprintln!("done: {name} {how} in {} ms", began.elapsed().as_millis());
+                Some(Ok(result))
             }
             _ if id.is_some() => Some(Err((-32601, format!("method not found: {method}")))),
             _ => None, // a notification: no reply
         };
         if let (Some(id), Some(reply)) = (id, reply) {
-            let body = match reply {
-                Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-                Err((code, message)) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } }),
-            };
-            writeln!(out, "{body}")?;
-            out.flush()?;
+            send(
+                out,
+                &match reply {
+                    Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                    Err((code, message)) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } }),
+                },
+            )?;
         }
     }
-    Ok(())
+}
+
+fn send(out: &mut impl Write, body: &Value) -> Result<()> {
+    writeln!(out, "{body}").and_then(|()| out.flush()).context("could not write to the client")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tool_that_panics_is_an_error_result() {
+        let outcome = catch_unwind(|| -> Result<String> { panic!("no such index {}", 7) });
+        let reply = settle("plug", json!({"state":"incomplete"}), outcome);
+        assert_eq!(reply["isError"], true);
+        assert_eq!(reply["structuredContent"]["internal"], true);
+        assert_eq!(reply["structuredContent"]["before"]["state"], "incomplete");
+        assert!(reply["content"][0]["text"].as_str().unwrap().contains("no such index 7"), "{reply}");
+    }
+
+    #[test]
+    fn a_message_that_cannot_be_read_is_answered_when_it_has_an_id() {
+        assert!(read_message(br#"{"id":1,"method":"ping"}"#).is_ok());
+        assert_eq!(read_message(b"{\"id\":7,\"method\":\"ping\",\"x\":\"\xff\"}"), Err(Some(json!(7))));
+        assert_eq!(read_message(b"{\"method\":\"ping\",\"x\":\"\xff\"}"), Err(None));
+        assert_eq!(read_message(b"not json"), Err(None));
+    }
 }

@@ -311,11 +311,36 @@ impl Space {
     pub fn needs_room(&self) -> bool {
         self.free < self.act || self.host_low
     }
+
+    /// Why nothing that writes `wanted` bytes more may start: the volume has
+    /// room inside, but its file would have to grow on a disk that is full.
+    /// A write that finds no room there fails, whatever the volume says it
+    /// has free. The owner turns this off with `--min-free-gb 0`.
+    pub fn host_refusal(&self, wanted: u64) -> Option<String> {
+        use crate::repo::human;
+        let (file, bytes, free) = (self.file.as_ref()?, self.file_bytes?, self.host_free?);
+        let growth = self.total.saturating_sub(bytes).min(wanted);
+        if self.minimum == 0 || growth == 0 || free >= growth + HOST_FLOOR {
+            return None;
+        }
+        Some(format!(
+            "The disk that holds the wires' volume is almost full: {} free, and {} on it may have to grow by {}. Writes in \
+             wires can then fail, although {} shows {} free. Free room on that disk, or ask the owner to run `xt volume \
+             compact`, then try again.",
+            human(free),
+            file.display(),
+            human(growth),
+            self.root.display(),
+            human(self.free),
+        ))
+    }
 }
 
 const GB: u64 = 1 << 30;
 /// The disk holding the volume's file is short below this.
 pub const HOST_MINIMUM: u64 = 20 * GB;
+/// What that disk must have left after the file has grown for new work.
+const HOST_FLOOR: u64 = GB;
 /// The block size of a volume file that grows as used. Room freed inside the
 /// volume goes back to the host only a whole block at a time, and ReFS frees
 /// room in pieces of about a megabyte: with Windows' default of 32 MB almost
@@ -598,6 +623,31 @@ mod tests {
         let full = script.find("Optimize-VHD -Path 'C:\\Crosstalk\\volume.vhdx' -Mode Full").unwrap();
         assert!(retrim < detach && detach < full, "{script}");
         assert!(!script.contains("-Mode Quick"));
+    }
+
+    #[test]
+    fn a_full_host_disk_refuses_only_work_that_makes_the_file_grow() {
+        let space = |file: u64, host: u64| Space {
+            root: PathBuf::from("X:\\"),
+            free: 114 * GB,
+            total: 250 * GB,
+            minimum: 37 * GB,
+            low: false,
+            act: 18 * GB,
+            file: Some(PathBuf::from("volume.vhdx")),
+            file_bytes: Some(file),
+            host_free: Some(host),
+            host_low: host < HOST_MINIMUM,
+        };
+        // Room inside the volume does not help a file that cannot grow.
+        let why = space(245 * GB, GB / 2).host_refusal(2 * GB).unwrap();
+        assert!(why.contains("0.5 GB free") || why.contains("512"), "{why}");
+        assert!(space(245 * GB, 5 * GB / 2).host_refusal(2 * GB).is_some());
+        assert!(space(245 * GB, 3 * GB).host_refusal(2 * GB).is_none());
+        assert!(space(245 * GB, 60 * GB).host_refusal(100 * GB).is_none(), "it grows by 5 GB at most");
+        assert!(space(250 * GB, GB / 2).host_refusal(2 * GB).is_none(), "it has all the room it will take");
+        assert!(Space { minimum: 0, ..space(245 * GB, 0) }.host_refusal(2 * GB).is_none(), "turned off by the owner");
+        assert!(Space { host_free: None, ..space(245 * GB, 0) }.host_refusal(2 * GB).is_none());
     }
 
     #[test]

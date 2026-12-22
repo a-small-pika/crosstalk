@@ -5,7 +5,7 @@ use crate::{AgentsCmd, Cli, Cmd, VolumeCmd, WireCmd};
 use anyhow::bail;
 use clap::{ArgAction, CommandFactory, Parser};
 use std::io::Read;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 struct Tool {
     path: Vec<String>,
@@ -51,7 +51,7 @@ fn visit(cmd: &clap::Command, path: Vec<String>, native: &[String], tools: &mut 
         return;
     }
     let name = path.join("_").replace('-', "_");
-    if native.contains(&name) || name == "feedback_add" {
+    if native.contains(&name) || matches!(name.as_str(), "feedback_add" | "job") {
         return;
     }
     let mut props = signed(json!({
@@ -168,6 +168,8 @@ fn authorize(cmd: &Cmd, cwd: &Path) -> Result<()> {
         | Cmd::CloneTree { .. }
         | Cmd::Measure { .. }
         | Cmd::Wire { cmd: WireCmd::Drop { waiting: true, .. } }
+        | Cmd::Job { run: true, .. }
+        | Cmd::Job { launch: true, .. }
         | Cmd::Update { check_background: true, .. } => bail!("nested servers and internal commands are unavailable"),
         Cmd::Build { repo: Some(_), .. } => bail!("use wire to select a folder within the server repository"),
         Cmd::Feedback { .. } if !Repo::open(cwd)?.cfg.feedback => bail!("feedback is disabled"),
@@ -197,8 +199,29 @@ fn authorize(cmd: &Cmd, cwd: &Path) -> Result<()> {
     }
 }
 
+/// What the command says of its own progress, passed on as this process's:
+/// to a job's log, where a poll finds the stage it is at.
+#[derive(Default)]
+struct Progress(Vec<u8>);
+
+impl Progress {
+    fn see(&mut self, bytes: &[u8]) {
+        for part in bytes.split_inclusive(|b| *b == b'\n') {
+            if self.0.len() < 4096 {
+                self.0.extend(part);
+            }
+            if part.ends_with(b"\n") {
+                if self.0.starts_with(b"crosstalk: ") {
+                    eprintln!("{}", String::from_utf8_lossy(&self.0).trim_end());
+                }
+                self.0.clear();
+            }
+        }
+    }
+}
+
 // Drain both pipes to EOF, retaining bounded tails even for noisy builds.
-fn tail(mut pipe: impl Read) -> std::io::Result<(String, bool)> {
+fn tail(mut pipe: impl Read, mut progress: Option<Progress>) -> std::io::Result<(String, bool)> {
     const LIMIT: usize = 512 * 1024;
     let mut bytes = std::collections::VecDeque::with_capacity(LIMIT);
     let mut buf = [0; 16384];
@@ -207,6 +230,9 @@ fn tail(mut pipe: impl Read) -> std::io::Result<(String, bool)> {
         let n = pipe.read(&mut buf)?;
         if n == 0 {
             break;
+        }
+        if let Some(progress) = &mut progress {
+            progress.see(&buf[..n]);
         }
         if bytes.len() + n > LIMIT {
             bytes.drain(..bytes.len() + n - LIMIT);
@@ -251,7 +277,7 @@ pub(super) fn run(
             av.insert(0, format!("{flag}={v}"));
         }
     }
-    let mut child = Command::new(std::env::current_exe()?)
+    let mut child = crate::procs::command(std::env::current_exe()?)
         .current_dir(folder)
         .args(av)
         .stdin(if hook { Stdio::piped() } else { Stdio::null() })
@@ -260,11 +286,11 @@ pub(super) fn run(
         .spawn()?;
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
-    let err = std::thread::spawn(move || tail(stderr));
+    let err = std::thread::spawn(move || tail(stderr, Some(Progress::default())));
     if let Some(mut stdin) = child.stdin.take() {
         let _ = writeln!(stdin, "{}", args["input"]);
     }
-    let output = tail(stdout);
+    let output = tail(stdout, None);
     let status = child.wait()?;
     let (out, a) = output?;
     let (err, b) = err.join().map_err(|_| anyhow::anyhow!("stderr reader failed"))??;

@@ -226,7 +226,7 @@ pub fn run(repo: &Repo, dry: bool, json: bool) -> Result<()> {
         if view.tips.get(name) != Some(&(r.created_unix, head)) {
             bail!("wire changed during purge")
         }
-        wire::drop_wire_in_turn(repo, name, false)?;
+        wire::drop_wire_in_turn(repo, name, &wire::DropOptions::automatic(false))?;
         println!("Removed landed wire {name}");
     }
     let users = wire::Users::look(repo);

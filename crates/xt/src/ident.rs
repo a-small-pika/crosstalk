@@ -38,7 +38,7 @@ pub struct Author {
 }
 
 /// What this command was told on its command line or by its caller.
-#[derive(Default, Clone, Debug)]
+#[derive(Serialize, Deserialize, Default, Clone, Debug)]
 pub struct Given {
     pub model: Option<String>,
     pub session: Option<String>,
@@ -175,6 +175,20 @@ fn subagent_transcript(parent_transcript: &str, agent_id: &str) -> Option<String
         }
     }
     None
+}
+
+impl Given {
+    /// As known here, for a process that will not be below the agent's: part
+    /// of it is found through the programs above this one.
+    pub fn settled(&self, repo: &Repo, wire: &str) -> Given {
+        let author = Author::with(Some(repo), wire, self);
+        Given {
+            model: Some(author.model).filter(|m| !m.starts_with(NOT_GIVEN)),
+            session: clean(Some(author.session)),
+            transcript: clean(Some(author.transcript)),
+            fallback_model: self.fallback_model.clone(),
+        }
+    }
 }
 
 impl Author {

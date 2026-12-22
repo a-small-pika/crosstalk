@@ -1,6 +1,9 @@
 //! Validate all destinations before queueing. Stage on each destination's
-//! own volume so replacement and rollback both use renames.
+//! own volume so replacement and rollback both use renames, but outside the
+//! destination: a program that is still running keeps its old file, and a
+//! folder that is packaged or scanned must not hold it.
 use crate::procs::fold;
+use crate::repo::Repo;
 use anyhow::{bail, Context, Result};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -129,13 +132,58 @@ impl Drop for Stage<'_> {
                 self.item.dest.display(),
                 self.dir.join("old").display()
             );
-        } else if let Err(e) = fs::remove_dir_all(&self.dir) {
-            eprintln!("crosstalk: could not remove staging folder {}: {e}", self.dir.display());
+        } else if fs::remove_dir_all(&self.dir).is_err() {
+            // The replaced program still runs. Nothing needs the copy, so a
+            // later build deletes it.
+            let _ = fs::write(self.dir.join(DONE), "");
         }
     }
 }
 
-pub fn publish(root: &Path, plan: &[Take], outputs: Option<&crate::warm::Outputs>) -> Result<Vec<String>> {
+/// Marks a staging folder whose outputs are in place: what is left in it is
+/// only an old file that was in use. Without it, it may hold the one copy of
+/// a file that an interrupted run had moved aside.
+const DONE: &str = "installed";
+
+/// Crosstalk's own folders that can hold a stage: beside the wires, or in
+/// the repository's state for a destination in the main folder.
+fn stage_roots(repo: &Repo) -> [PathBuf; 2] {
+    [repo.cfg.xt_dir.join("take"), repo.state.join("take")]
+}
+
+/// Where to stage what goes to `parent`: a folder of Crosstalk's own on the
+/// same volume, else `parent` itself, since a rename cannot leave a volume.
+fn stage_root(repo: &Repo, parent: &Path) -> PathBuf {
+    let volume = |p: &Path| crate::fsclone::volume_info(p).ok().map(|v| fold(&v.root));
+    let wanted = volume(parent);
+    stage_roots(repo)
+        .into_iter()
+        .find(|dir| wanted.is_some() && fs::create_dir_all(dir).is_ok() && volume(dir) == wanted)
+        .unwrap_or_else(|| parent.to_path_buf())
+}
+
+/// Delete what earlier runs left because a program was still running.
+fn sweep(repo: &Repo) {
+    for dir in stage_roots(repo).iter().filter_map(|d| fs::read_dir(d).ok()).flatten().flatten() {
+        let dir = dir.path();
+        if !crate::links::is_link(&dir) && dir.join(DONE).is_file() {
+            // The mark goes last, so that a file still in use is tried again.
+            let old = dir.join("old");
+            let gone = if old.is_dir() { fs::remove_dir_all(&old) } else { fs::remove_file(&old) };
+            if gone.is_ok() || !old.exists() {
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+    }
+}
+
+pub fn publish(
+    repo: &Repo,
+    root: &Path,
+    plan: &[Take],
+    outputs: Option<&crate::warm::Outputs>,
+) -> Result<Vec<String>> {
+    sweep(repo);
     let mut stages = Vec::new();
     let mut taken = Vec::new();
     for (i, item) in plan.iter().enumerate() {
@@ -166,7 +214,8 @@ pub fn publish(root: &Path, plan: &[Take], outputs: Option<&crate::warm::Outputs
         }
         let parent = dest.parent().context("missing --take parent")?;
         fs::create_dir_all(parent)?;
-        let dir = parent.join(format!(".xt-take-{}-{i}", std::process::id()));
+        let name = format!(".xt-take-{}-{}-{i}", crate::repo::now_unix(), std::process::id());
+        let dir = stage_root(repo, parent).join(name);
         fs::create_dir(&dir).with_context(|| format!("staging in {}", dir.display()))?;
         let stage = Stage { item, dir, installed: false, saved: false };
         let new = stage.dir.join("new");

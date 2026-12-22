@@ -1174,7 +1174,7 @@ pub fn context_for(cwd: &Path, model_known: bool) -> Option<String> {
         }
     }
     if !compact {
-        text.push_str(" MCP supports build, lock, plug_queue, additive seed_group previews and xt_cli. Use background=true and poll job for long calls. Keep plug checks self-contained to avoid stale output. Read phases for timings. After transport loss reconnect and use health with wire and preview.head before retrying a plug. Build queues group cleanup after --take. Explicit todo releases your task claim.");
+        text.push_str(" MCP supports build, lock, plug_queue, additive seed_group previews and xt_cli. Use background=true and poll job for long calls. Keep plug checks self-contained to avoid stale output. Read phases for timings. After transport loss run `xt job`, or reconnect and call job without job_id or health with wire and preview.head, before retrying a plug. Build queues group cleanup after --take. Explicit todo releases your task claim.");
     }
     if !compact {
         text.push_str(" Use xt build --scratch NAME for generated output and write to XT_SCRATCH. Inspect xt gc --dry-run --reclaim before requesting cache cleanup. Never create unmanaged offloads or execute human-only purge.");
@@ -1515,9 +1515,10 @@ its own branch that shares disk space with the others. Work reaches trunk only t
 - Keep plug checks self-contained. Build and test in one command to avoid stale output.
 - MCP has `build` and `lock` with command arrays, `plug_queue`, `seed_group` previews and
   `xt_cli` for exact CLI options. For long calls such as `wire_new`, set `background: true`
-  and poll `job` with the returned `job_id`. Read `phases` for plug timings.
-  After a disconnect, reconnect and use `health` with `wire` and the original clean
-  `preview.head`. Check the queue and trunk before retrying any write.
+  and poll `job` with the returned `job_id` and `wait_ms`. Read `phases` for plug timings.
+  If the connection is lost, `xt job` or `job` on a new one says whether it still runs,
+  finished or was interrupted. For any other lost write, use `health` with `wire` and the
+  original clean `preview.head`, and check the queue and trunk before retrying.
   A successful `--take` makes outputs available while cleanup finishes.
 - MCP previews require `dry_run: true`. Check `isError` and `structuredContent.state`.
   If wire setup reports `incomplete`, inspect the returned folder before retrying.
@@ -1864,7 +1865,9 @@ that shares disk space with the others. Finished work reaches trunk only through
   removal is refused unless you add `--allow-large-keep`, so narrow the pattern first.
 - A wire with scratch folders (`xt scratch add`) is removed only with
   `--scratch keep` or `--scratch delete`: decide which. Delete never follows a link,
-  and refuses a drive's root and anything holding the repository.
+  and refuses a drive's root and anything holding the repository. `--when-free` keeps
+  these choices for the removal that waits. Output kept from a wire that has gone is
+  deleted with `xt scratch remove <folder> --delete` (`--dry-run` first).
 - When the dry run names processes that were started by something that has ended and
   only work in the wire or only read (`tail -f`, `grep`, a `sleep` loop),
   `xt wire drop <name> --stop-orphans` stops those first. It leaves alone a process of
@@ -1898,16 +1901,20 @@ that shares disk space with the others. Finished work reaches trunk only through
   against stale gate output. Build and test together. Read `phases` and `plug_queue`.
 - For MCP `build` or `lock` pass `command` as an argument array. Set `exclusive: true`
   for timings. Use `xt_cli` with `args` for exact noninteractive options. For slow
-  operations set `background: true` and poll `job` with `job_id` on the same connection.
+  operations set `background: true` and poll `job` with `job_id`: it gives the stage,
+  the path, the time so far and the usual time, then the result.
   Preview additive changes with `seed_group`. An owner server can apply them with
   `dry_run: false`. Hydrate with `wire_seed`. Setting `todo` releases your task claim
   even with partial progress. Rebuild related executables together and check for
   running processes before replacing an executable on Windows. Multiple slots
   held by one cleanup appear together. A successful `--take` precedes cleanup.
-- If MCP closes, reconnect to the same repository. Use `health` with `wire` and
+- If MCP closes, reconnect to the same repository, or use the `xt` commands. `xt job`,
+  or `job` without `job_id`, lists the background jobs of the last day: running, finished
+  with the result, or `interrupted`. Some programs end a job together with its server;
+  the reply that starts it says which. For another write, use `health` with `wire` and
   the original clean preview's `head`. Check `trunk_contains_head` and the queue.
   A missing ticket alone cannot tell you whether a plug landed. Check evidence
-  and current wire state before retrying. Job IDs expire on disconnect.
+  and current wire state before retrying. `health` names the server's log.
 "#
 }
 

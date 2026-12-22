@@ -621,6 +621,9 @@ pub fn create(repo: &Repo, name: &str, from: Option<&str>, verify: bool, full: b
         let volume = crate::volume::space(repo).context("cannot measure storage limit")?;
         crate::storage::enforce(repo, &volume, 256 << 20)?;
     }
+    if let Some(why) = crate::volume::space(repo).and_then(|s| s.host_refusal(1 << 30)) {
+        bail!("{why} No wire was made.");
+    }
     crate::rustcache::ensure(repo);
     // A description that is given must be one; none at all is recorded as such.
     let description = purpose.description.as_deref().map(crate::repo::check_description).transpose()?;
@@ -701,6 +704,7 @@ pub fn create(repo: &Repo, name: &str, from: Option<&str>, verify: bool, full: b
             }
         }),
         remove_when_free: None,
+        remove_options: None,
         removing: None,
         described: description.is_some(),
         description: description.unwrap_or_else(|| {
@@ -1711,6 +1715,7 @@ pub fn adopt(repo: &Repo, path: &Path) -> Result<WireRecord> {
         linked: Vec::new(),
         from: None,
         remove_when_free: None,
+        remove_options: None,
         removing: None,
         description: String::new(),
         described: false,
@@ -1884,6 +1889,7 @@ pub fn migrate(repo: &Repo, name: &str, keep: &[String], dry_run: bool) -> Resul
         linked: made.linked,
         from: None,
         remove_when_free: None,
+        remove_options: None,
         removing: None,
         description: rec.description.clone(),
         described: rec.described,
@@ -2736,7 +2742,45 @@ pub struct DropOptions {
     pub verbose: bool,
 }
 
+impl DropOptions {
+    /// For a removal by Crosstalk itself (after a landing, by `gc`): scratch
+    /// folders outside the wire are never deleted without being asked.
+    pub fn automatic(force: bool) -> Self {
+        DropOptions { force, scratch: Some(false), ..DropOptions::default() }
+    }
+}
+
 impl DropPlan {
+    /// What the caller must still decide before the wire can be removed, now
+    /// or later: a removal that waits has nobody to ask.
+    pub fn undecided(&self) -> Option<String> {
+        if self.keep_too_large {
+            return Some(format!(
+                "{}'s keep list would move {} file(s), {}, more than the limit of {} (`xt init --keep-limit-gb`). Narrow the \
+                 keep list (`xt init --keep`), or add `--allow-large-keep` to move them anyway.",
+                self.path.display(),
+                self.kept_files,
+                crate::repo::human(self.kept_bytes),
+                crate::repo::human(self.keep_limit)
+            ));
+        }
+        if !self.scratch_undecided {
+            return None;
+        }
+        let named: Vec<String> = self
+            .scratch
+            .iter()
+            .filter(|s| s.exists)
+            .map(|s| format!("{} ({})", s.path.display(), crate::repo::human(s.bytes)))
+            .collect();
+        Some(format!(
+            "{} has scratch folders outside it: {}. Say what to do with them: `--scratch keep` leaves them, \
+             `--scratch delete` deletes them.",
+            self.path.display(),
+            named.join(", ")
+        ))
+    }
+
     /// Whether a removal would be refused.
     pub fn blocked(&self, force: bool) -> bool {
         self.in_use
@@ -2787,6 +2831,27 @@ pub fn scratch_refusal(repo: &Repo, path: &Path) -> Option<String> {
         return Some("it is a Git repository or worktree".into());
     }
     None
+}
+
+/// Delete a scratch folder, never following a link.
+pub fn delete_scratch(repo: &Repo, path: &Path) -> Result<()> {
+    if let Some(why) = scratch_refusal(repo, path) {
+        bail!("left the scratch folder {} alone: {why}", path.display());
+    }
+    if links::is_link(path) {
+        let _ = links::remove(path);
+    } else {
+        delete_tree(path, false);
+    }
+    if fs::symlink_metadata(path).is_ok() {
+        let (files, bytes) = fsclone::measure(path);
+        bail!(
+            "could not delete all of the scratch folder {}: {files} file(s), {} are left, and something may have them open",
+            path.display(),
+            crate::repo::human(bytes)
+        );
+    }
+    Ok(())
 }
 
 /// True when the wire's ignored file is the same as the main folder's, as
@@ -3322,15 +3387,13 @@ pub fn describe_drop(d: &Dropped) -> String {
 /// work blocks removal unless `force` is set, and is then saved as a
 /// checkpoint first. Committed work that has not landed keeps its branch.
 pub fn drop_wire(repo: &Repo, name_or_path: &str, force: bool) -> Result<Dropped> {
-    // Removed by Crosstalk itself (after a landing, by `gc`): scratch folders
-    // outside the wire are never deleted without being asked.
-    drop_wire_with(repo, name_or_path, &DropOptions { force, scratch: Some(false), ..DropOptions::default() })
+    drop_wire_with(repo, name_or_path, &DropOptions::automatic(force))
 }
 
 /// As [`drop_wire`], for a caller that already holds the wire's removal turn
 /// (`landed::remove_if_free`).
-pub fn drop_wire_in_turn(repo: &Repo, name_or_path: &str, force: bool) -> Result<Dropped> {
-    drop_wire_unturned(repo, name_or_path, &DropOptions { force, scratch: Some(false), ..DropOptions::default() })
+pub fn drop_wire_in_turn(repo: &Repo, name_or_path: &str, options: &DropOptions) -> Result<Dropped> {
+    drop_wire_unturned(repo, name_or_path, options)
 }
 
 /// A wire and every wire started from it, and from those, for removing a
@@ -3369,29 +3432,8 @@ fn drop_wire_unturned(repo: &Repo, name_or_path: &str, options: &DropOptions) ->
     let force = options.force;
     let (w, rec) = drop_target(repo, name_or_path)?;
     let mut plan = plan_for(repo, &w, &rec, options)?;
-    if plan.keep_too_large {
-        bail!(
-            "{}'s keep list would move {} file(s), {}, more than the limit of {} (`xt init --keep-limit-gb`). Narrow the \
-             keep list (`xt init --keep`), or add `--allow-large-keep` to move them anyway. Nothing was removed.",
-            w.path.display(),
-            plan.kept_files,
-            crate::repo::human(plan.kept_bytes),
-            crate::repo::human(plan.keep_limit)
-        );
-    }
-    if plan.scratch_undecided {
-        let named: Vec<String> = plan
-            .scratch
-            .iter()
-            .filter(|s| s.exists)
-            .map(|s| format!("{} ({})", s.path.display(), crate::repo::human(s.bytes)))
-            .collect();
-        bail!(
-            "{} has scratch folders outside it: {}. Say what to do with them: `--scratch keep` leaves them, \
-             `--scratch delete` deletes them. Nothing was removed.",
-            w.path.display(),
-            named.join(", ")
-        );
+    if let Some(why) = plan.undecided() {
+        bail!("{why} Nothing was removed.");
     }
     if plan.uncommitted > 0 && !force {
         bail!(
@@ -3495,17 +3537,9 @@ fn drop_wire_unturned(repo: &Repo, name_or_path: &str, options: &DropOptions) ->
     let mut scratch_deleted = Vec::new();
     if options.scratch == Some(true) {
         for s in plan.scratch.iter().filter(|s| s.exists) {
-            if let Some(why) = scratch_refusal(repo, &s.path) {
-                eprintln!("crosstalk: left the scratch folder {} alone: {why}", s.path.display());
-                continue;
-            }
-            if links::is_link(&s.path) {
-                let _ = links::remove(&s.path);
-            } else {
-                delete_tree(&s.path, false);
-            }
-            if fs::symlink_metadata(&s.path).is_err() {
-                scratch_deleted.push(s.path.clone());
+            match delete_scratch(repo, &s.path) {
+                Ok(()) => scratch_deleted.push(s.path.clone()),
+                Err(e) => eprintln!("crosstalk: {e:#}. `xt scratch remove <path> --delete` tries again"),
             }
         }
     }

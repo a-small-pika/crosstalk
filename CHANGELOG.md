@@ -3,6 +3,44 @@
 Crosstalk is a preview. Versions before 1.0 may change commands and the layout of
 `.git\crosstalk` between minor versions; the notes below say when one does.
 
+## 0.29.1
+
+### Fixed
+
+- The MCP server no longer ends when its client stops reading standard error.
+  A progress message then crashed the server and the plug it was running
+  (exit 0xC0000409). `xt` commands with a closed error stream carry on too.
+- A message that is not valid UTF-8 gets an error reply, and a tool that
+  fails inside Crosstalk gives an error result. Neither ends the server.
+- `xt wire drop --when-free` keeps `--scratch`, `--keep`, `--allow-large-keep`,
+  `--stop-orphans` and `--force` for the removal that waits, and `--group` works
+  with it. It ignored them before. A wire with scratch folders now needs
+  `--scratch keep` or `--scratch delete` here too. MCP returns the state
+  `removed`, `queued` or `kept`.
+- `xt build --take` stages in Crosstalk's own folder. Replacing a program that
+  is running no longer leaves an `.xt-take-*` folder beside it, where packaging
+  could pick it up.
+- Builds, plug checks and new wires are refused before they start when the disk
+  that holds the volume's file is too full for the file to grow. `xt status`
+  says so on its first line. Only the free space inside the volume was
+  counted before.
+
+### Added
+
+- A `background: true` MCP call runs as a process of its own, and any later
+  connection reads its result with `job`. Results are kept for seven days. The job
+  goes on when the connection or the server is lost, unless the program that runs
+  the server ends everything it started, as Codex does on Windows. It is then
+  reported as `interrupted` with the stage it was in. The reply that starts a job
+  and `health` say which applies.
+- `job` reports the stage, path, elapsed time and usual time of a running job.
+  Without `job_id` it lists the jobs of the last day. `xt job [<id>] [--wait <time>]`
+  does the same in a shell.
+- The MCP server keeps a log of its calls and of why it ended in
+  `.git/crosstalk/mcp/`. `health` names it.
+- `xt scratch remove <folder> --delete` deletes a scratch folder, also one kept
+  from a wire that has gone. `--dry-run` shows its size first.
+
 ## 0.29.0
 
 - Use `xt gc --dry-run` to inspect maintenance and `xt gc --dry-run --reclaim`

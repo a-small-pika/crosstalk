@@ -602,6 +602,13 @@ pub fn spawn_detached(cmd: &mut std::process::Command) -> std::io::Result<()> {
 /// purpose (a compiler cache, a build daemon) are not stopped.
 pub struct Tie(#[allow(dead_code)] imp::Job);
 
+/// Whether the program that started this one ends everything below it with it,
+/// `spawn_detached` or not. Ask before a `Tie` is made: it answers for the
+/// innermost job. Some agents hold their MCP servers like this.
+pub fn held_by_host() -> bool {
+    imp::Job::holds_this_process()
+}
+
 impl Tie {
     pub fn new() -> Tie {
         Tie(imp::Job::around_this_process())
@@ -699,7 +706,7 @@ mod imp {
         AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JobObjectBasicAccountingInformation,
         JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
         JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
     };
     use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::System::Threading::{
@@ -1224,6 +1231,25 @@ mod imp {
             }
         }
 
+        /// Whether this process is in a job that ends everything in it when it
+        /// is closed, and lets nothing leave.
+        pub fn holds_this_process() -> bool {
+            unsafe {
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                let found = QueryInformationJobObject(
+                    std::ptr::null_mut(),
+                    JobObjectExtendedLimitInformation,
+                    &mut info as *mut _ as *mut c_void,
+                    std::mem::size_of_val(&info) as u32,
+                    std::ptr::null_mut(),
+                ) != 0;
+                let flags = info.BasicLimitInformation.LimitFlags;
+                found
+                    && flags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE != 0
+                    && flags & (JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK) == 0
+            }
+        }
+
         pub fn around_this_process() -> Job {
             unsafe {
                 let job = Job(CreateJobObjectW(std::ptr::null(), std::ptr::null()));
@@ -1334,6 +1360,10 @@ mod imp {
     pub struct Job;
 
     impl Job {
+        pub fn holds_this_process() -> bool {
+            false
+        }
+
         pub fn around_this_process() -> Job {
             Job
         }

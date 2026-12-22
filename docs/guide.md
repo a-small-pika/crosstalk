@@ -1153,11 +1153,13 @@ path, which keeps its `target` from build to build, whichever wire asked:
   Git metadata or a parent directory. Use `--take target/debug/tool.exe=bin/`
   to copy a file into a folder. Existing files are replaced. Replacing a
   generated directory requires `--replace` and replaces its **entire contents**.
-  Repeat `--take` to publish a set. All outputs are verified and staged beside
-  their destinations before any replacement. On an installation error, Crosstalk
+  Repeat `--take` to publish a set. All outputs are verified and staged in
+  Crosstalk's own folder on the destination's volume before any replacement. On an installation error, Crosstalk
   rolls back in reverse order and reports retained backups if recovery fails.
-  Each rename is separate. Readers can see an intermediate state and a process
-  crash can leave staging folders named `.xt-take-*`.
+  Each rename is separate, so readers can see an intermediate state. A program
+  that is running while its file is replaced keeps the old file in that folder
+  (`take\.xt-take-*`), and a later `--take` deletes it. Only a destination on a
+  volume where Crosstalk has no folder is staged beside itself.
 - Slot selection considers successful builds with the same Cargo arguments
   (including profile, target and feature choices), working subdirectory,
   toolchain settings, manifests, lockfile and committed vendor tree. When
@@ -1419,7 +1421,8 @@ inside the child script. For another destination register the exact folder
 using `xt scratch add <folder>`. Inspect `xt scratch list` and review
 `xt wire drop <name> --dry-run` before choosing `--scratch keep` or
 `--scratch delete`. Automatic removal retains the output. A subsequent
-main-folder listing includes retained paths even after the wire is gone.
+main-folder listing includes retained paths even after the wire is gone, and
+`xt scratch remove <folder> --delete` deletes one that is no longer needed.
 `xt du` and GC previews flag unmanaged scratch and legacy redirects for
 review. They never automatically delete external folders.
 
@@ -1482,6 +1485,13 @@ peaks, unrelated writes and output on other drives can still cause failures.
 When redirected build stderr reports a disk-full error, the final verdict
 repeats it and gives the free space on the working volume.
 
+**When the disk under the volume is full.** The file of a volume that grows as used
+needs room on its host disk, whatever the volume shows as free inside. A build, a plug's
+checks and a new wire are refused before they start when that disk could not hold the
+growth they may cause (at most what the file can still grow) and 1 GB beside it.
+`xt status` then says so on its first line. Free room on the host disk, or run
+`xt volume compact`. `xt init --min-free-gb 0` turns this off with the other warnings.
+
 **When the volume is short.** Build data that makes builds fast is kept while there is
 room for it. Below the wires' volume's warning level (`xt init --min-free-gb`; by
 default 15% of a volume of its own), `xt status` and `xt doctor` warn, and `xt gc` and
@@ -1540,7 +1550,9 @@ none of the others:
   as soon as nothing does: at once if nothing uses it now, else a process in the
   background waits for that, for up to a day, and `xt status` shows the wire as
   queued. New commits or uncommitted work in it keep it. A refusal for a wire in use
-  names it.
+  names it. `--scratch`, `--keep`, `--allow-large-keep`, `--stop-orphans` and `--force`
+  are kept with the wire and apply when it goes. What the removal must be told, such as
+  what to do with scratch folders, is asked for at once.
 - A process working inside a linked folder counts too. One started from PowerShell or
   cmd is matched to its wire exactly. One started from Git Bash reports the shared
   folder instead of the wire, so it is matched through the process that started it;
@@ -1573,6 +1585,8 @@ none of the others:
   `--scratch keep` or `--scratch delete`, and the dry run lists them with their size.
   Delete removes a link as a link, and refuses a drive's root, the repository, the
   wires' or Crosstalk's folder, anything holding them, and any folder with a `.git`.
+  `xt scratch remove <folder> --delete` deletes one folder under the same rules, also
+  when its wire has gone; `--dry-run` shows its size first.
   A removal Crosstalk starts itself (after a landing, by `xt gc`) keeps them.
 - `--group` removes the named wire and every wire started from it, and from those:
   the lanes first, then the wire they were merged into.
@@ -1742,25 +1756,43 @@ Use the following arguments with the named tools.
 |---|---|---|
 | `wire_new` | `{"name":"loader","description":"Verify the new asset loader with packaged game tests","background":true}` | Poll `job` before editing. Use `verify: true` for an additional Git check. |
 | `health` | `{"wire":"loader","head":"<full commit ID>"}` | Returns server version, repository, trunk ancestry, active plug tickets and the latest attempt for that wire. |
-| `job` | `{"job_id":"j1","wait_ms":1000}` | Returns `running` or the original result with its error flag. |
+| `job` | `{"job_id":"j1","wait_ms":60000}` | Returns the original result with its error flag, or `running` with `stage`, `path`, `elapsed_s` and `usual_s`. Without `job_id`, lists the jobs of the last day. |
 | `build` | `{"wire":"loader","command":["cargo","test"],"exclusive":true,"background":true}` | Uses the same queue, all-slot barrier and load monitor as the CLI. |
 | `lock` | `{"name":"device","command":["python","test.py"]}` | Holds the named lock while running the program. |
 | `plug_queue` | `{}` | Lists ordered tickets, including the progress of a long save. |
 | `seed_group` | `{"group":"game","paths":["assets/maps","assets/music"]}` | Returns `before`, `after` and `added_to_seed_list`. The default is a preview. Set `dry_run: false` on an owner server to append and deduplicate. Use `wire_seed` to hydrate existing wires. |
 
-Add `background: true` to a slow operation to get a connection-local
-`job_id` immediately. Other requests can proceed on the same connection.
+Add `background: true` to a slow operation to get a `job_id` at once. The
+work runs as a process of its own and keeps its result in the repository.
+Read it with `job` on any connection to the repository, or with
+`xt job <id>` in a shell (`--wait 10m` waits for it).
 A poll waits zero milliseconds by default and up to 60000 on request.
-Eight jobs can run at once per connection. The server retains up to 64 jobs
-and evicts the oldest completed job first. A clean disconnect waits for
-outstanding jobs. Results expire at disconnect. For the CLI's detached
-`wire new --background` workflow use `wire_wait` instead.
+Eight jobs can run at once per server. Results are kept for seven days, the
+last 200 at most. For the CLI's detached `wire new --background` workflow
+use `wire_wait` instead.
+
+Whether a job goes on when the connection or the server is lost depends on the
+program that runs the server. It goes on when that program only closes or
+stops the server, with or without the processes below it. Codex 0.166 on
+Windows holds each server in a job object that ends everything the server
+started and lets nothing leave, so there the job ends too. The reply that starts a job says
+which it is, and so does `jobs_outlive_connection` in `health`. A job that
+was ended, or stopped by a reboot, is reported as `interrupted` with the
+stage it was in. Trunk moves only when a plug lands, so an interrupted plug
+that has not landed can be repeated.
+
+The server does not end on a message it cannot read, on a tool's internal
+error, or when its client stops reading its standard error. It keeps a log
+in `.git/crosstalk/mcp/`, which `health` names: when it started, each call,
+the progress of the work and why it ended. A log without an end belongs to a
+server that was stopped from outside.
 
 If a transport closes, the write may already have completed. Reconnect or
-restart the server from the same checkout. Use MCP `ping` to check transport
-and `health` to confirm the repository and version. Job IDs are local to the
-original connection. For an interrupted plug, pass `wire` and the full
-`head` from the original clean preview to `health`.
+restart the server from the same checkout. Call `job` without `job_id` to
+find a background job and its result. Use MCP `ping` to check transport
+and `health` to confirm the repository and version. For an interrupted plug
+that was not a job, pass `wire` and the full `head` from the original clean
+preview to `health`.
 
 1. Wait if the matching ticket is in `queue`. A missing ticket by itself
    does not establish whether the plug landed.
@@ -1973,7 +2005,7 @@ and letter works with the existing settings; bases are rebuilt when next needed.
 | `xt wire list` | Lists every worktree of the repository, with what each wire is for |
 | `xt wire drop <name>...` | Removes wires. `--dry-run` shows what would happen; `--force` saves uncommitted work as a checkpoint, then removes it; `--keep <pattern>` moves ignored files out first; `--allow-large-keep`; `--scratch keep\|delete`; `--group` takes the lanes too; `--stop-orphans` stops processes nothing waits for; `--when-free` removes it now if nothing uses it, else once nothing does |
 | `xt wire checks` | Lists, or with `--add <command>` and `--remove <command or all>` sets, the checks this wire's plug runs beside the repository's. `--wire <name>` |
-| `xt scratch add` / `list` / `remove` | Records folders outside a wire that hold its output. `--wire <name>` |
+| `xt scratch add` / `list` / `remove` | Records folders outside a wire that hold its output. `--wire <name>`; `remove --delete` also deletes the folder, `--dry-run` shows its size |
 | `xt wire trim [<name>...]` | Removes build output that is cheap to make again |
 | `xt wire migrate <name>` | Moves an adopted worktree onto the wires' volume. `--keep <pattern>`, `--dry-run` |
 | `xt wire ready ["<what it waits for>"]` | Marks a wire as finished and waiting for a review or go-ahead; `xt status` shows it. `--clear`, `--wire <name>` |
@@ -1986,6 +2018,7 @@ and letter works with the existing settings; bases are rebuilt when next needed.
 | `xt own <path>...` | Makes protected paths editable. `--deep`, `--for <ref>` |
 | `xt build -- <command>` | Options include `--heavy`, `--short`, `--low-contention` and `--replace` for output folders. Runs a command in a build slot with fair turns and short-job backfilling; with warm builds on, `cargo` from a wire runs in the slot's warm folder, and `--take <path>[=<where>]` copies a built file into the wire. Ends with a line saying how the command ended and naming the files copied back into the wire. `--queue` shows the line with time estimates; `--exclusive` takes every slot and reports other processes' load; `--max-hold <time>` stops a command that runs too long, and without it a lease from the command's usual time stops one that hangs (`--max-hold none`: no limit); `--here`, `--warm`, `--warm-up`; `--trim` and `--trim-all` trim the slots' warm folders; `--repo <folder>` from outside the repository |
 | `xt lock <name> -- <command>` | Runs a command while holding a named lock |
+| `xt job [<id>]` | Shows an operation an MCP call started in the background, with its result, or lists those of the last day. `--wait <time>` waits for it; exits with 1 when it failed or was interrupted |
 | `xt search <words>` | Finds words and declared names in trunk, every wire and the notes. `--what`, `--in`, `--limit` |
 | `xt index` | Brings the search index up to date and shows what it holds. `--rebuild`, `--skipped` |
 | `xt note add` / `list` / `show` / `search` | Shared notes |
@@ -2019,6 +2052,8 @@ and letter works with the existing settings; bases are rebuilt when next needed.
 | Wires | the folder given as `--wires-root` |
 | Bases, saved build output, scratch worktrees | the folder given as `--xt-dir` |
 | Check logs | `<repository>/.git/crosstalk/logs/` |
+| Background jobs of MCP calls, with their results | `<repository>/.git/crosstalk/jobs/` |
+| Logs of the last 50 MCP servers | `<repository>/.git/crosstalk/mcp/` |
 | Record of the last 200 plugs | `<repository>/.git/crosstalk/landings.jsonl` |
 | Record of the last 100 trunk-check runs | `<repository>/.git/crosstalk/trunk-checks.jsonl` |
 | Evidence kept with landings | `<repository>/.git/crosstalk/evidence/<commit>/` |
@@ -2028,6 +2063,7 @@ and letter works with the existing settings; bases are rebuilt when next needed.
 | What `xt du` last measured, for `xt status` | `<repository>/.git/crosstalk/du.json` |
 | Who each session is (`xt whoami`) | `<repository>/.git/crosstalk/sessions/`, the last one per wire in `sessions/by-wire/` and per program in `sessions/by-agent/` |
 | Where removed wires' unlanded work ended, for their tasks | `<repository>/.git/crosstalk/dropped/` |
+| Outputs being put in place by `--take` | `take\` in the folder given as `--xt-dir`, or `<repository>/.git/crosstalk/take/` for the main folder |
 | Files kept from removed wires | `kept\` in the folder given as `--xt-dir` |
 | The trunk checks' worktree | `check\trunk` in the folder given as `--xt-dir` |
 | The shared Rust compile cache | `cache\rust` in the folder given as `--xt-dir`; safe to delete |

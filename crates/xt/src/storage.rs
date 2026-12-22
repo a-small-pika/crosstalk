@@ -450,23 +450,80 @@ pub fn remember_scratch(repo: &Repo, rec: &crate::repo::WireRecord) -> Result<()
     Ok(())
 }
 
+/// The scratch folders on record of wires that have gone, by record file.
+fn retained_files(repo: &Repo) -> Vec<(PathBuf, String, Vec<PathBuf>)> {
+    fs::read_dir(repo.state.join("retained-scratch"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let (name, paths) = serde_json::from_slice(&fs::read(e.path()).ok()?).ok()?;
+            Some((e.path(), name, paths))
+        })
+        .collect()
+}
+
 pub fn retained(repo: &Repo) -> Vec<(String, PathBuf)> {
-    let mut result = Vec::new();
-    if let Ok(files) = fs::read_dir(repo.state.join("retained-scratch")) {
-        for e in files.flatten() {
-            if let Some((name, paths)) =
-                fs::read(e.path()).ok().and_then(|b| serde_json::from_slice::<(String, Vec<PathBuf>)>(&b).ok())
-            {
-                result.extend(
-                    paths
-                        .into_iter()
-                        .filter(|p| p.is_dir() && !p.ancestors().any(links::is_link))
-                        .map(|p| (name.clone(), p)),
-                );
-            }
+    retained_files(repo)
+        .into_iter()
+        .flat_map(|(_, name, paths)| paths.into_iter().map(move |p| (name.clone(), p)))
+        .filter(|(_, p)| p.is_dir() && !p.ancestors().any(links::is_link))
+        .collect()
+}
+
+/// Stop counting `path` as scratch of the wire that has it, or of one that
+/// has gone, and delete it when asked to.
+pub fn release_scratch(repo: &Repo, path: &Path, wire: Option<&str>, delete: bool, dry_run: bool) -> Result<String> {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let same = |p: &PathBuf| crate::repo::same_path(p, &path);
+    let wanted = |name: &str| wire.is_none_or(|w| w == name);
+    let holders: Vec<String> =
+        repo.records().into_iter().filter(|r| r.scratch.iter().any(same)).map(|r| r.name).collect();
+    let live = holders.iter().find(|n| wanted(n)).cloned();
+    let gone = retained_files(repo).into_iter().find(|(_, name, paths)| wanted(name) && paths.iter().any(same));
+    let (name, was) = match (&live, &gone) {
+        (Some(name), _) => (name.clone(), ""),
+        (None, Some((_, name, _))) => (name.clone(), ", which has gone"),
+        (None, None) => bail!(
+            "{} is not a recorded scratch folder{}. `xt scratch list` names them. Nothing was changed.",
+            path.display(),
+            wire.map(|w| format!(" of wire {w}")).unwrap_or_default()
+        ),
+    };
+    if delete {
+        if let Some(other) = holders.iter().find(|n| **n != name) {
+            bail!("{} is also the scratch folder of wire {other}. Nothing was deleted.", path.display());
+        }
+        if let Some(why) = crate::wire::scratch_refusal(repo, &path) {
+            bail!("{} was left alone: {why}. Nothing was deleted.", path.display());
+        }
+        if path.ancestors().skip(1).any(links::is_link) {
+            bail!("{} is behind a link. Nothing was deleted.", path.display());
         }
     }
-    result
+    let (files, bytes) = fsclone::measure(&path);
+    let size = format!("{files} file(s), {}", human(bytes));
+    if dry_run {
+        let what = if delete { "Would delete" } else { "Would stop counting" };
+        return Ok(format!("{what} {} of wire {name}{was}: {size}. Nothing was changed.\n", path.display()));
+    }
+    if delete && fs::symlink_metadata(&path).is_ok() {
+        crate::wire::delete_scratch(repo, &path)?;
+    }
+    if live.is_some() {
+        crate::wire::set_scratch(repo, &name, None, Some(&path))?;
+    }
+    if let Some((file, name, mut paths)) = gone {
+        paths.retain(|p| !same(p));
+        match paths.is_empty() {
+            true => fs::remove_file(&file)?,
+            false => crate::repo::atomic_write(&file, serde_json::to_vec(&(name, paths))?)?,
+        }
+    }
+    Ok(match delete {
+        true => format!("Deleted {} of wire {name}{was}: {size}.\n", path.display()),
+        false => format!("{} is no longer counted as wire {name}'s. Nothing was deleted.\n", path.display()),
+    })
 }
 
 pub const SCRATCH_HELP:&str="Use xt build --scratch NAME and write to XT_SCRATCH. Register other output using xt scratch add before building. Do not create unmanaged offload directories.";
