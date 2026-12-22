@@ -448,6 +448,12 @@ while polling. Estimates use the median of up to 15 successful plugs, excluding
 time in the plug queue. Older records supply check durations. Overdue work
 can leave the next start unknown.
 
+There is no need to watch the queue: `xt plug` waits its turn and returns when it is
+done. The last line of the queue view gives one figure, when to come back. Asked from a
+wire that has a plug in the line, it is when that plug should be done; otherwise it is
+when a plug started now would have its turn. An empty queue says that there is nothing
+to wait for. `xt build --queue` ends the same way.
+
 When earlier tickets change, a waiting plug tries their merges in the object
 store and warns about likely conflicts. If the wire changed while it waited,
 review the change and plug again. Every plug checks its merge against the trunk
@@ -553,7 +559,8 @@ build and find a stale executable in the gate folder. Chain its own build
 and test in one check, or use a test command that builds its own inputs.
 A plug preview shows the planned order. A landing or failed check returns
 `phases` with `queue_ms`, `preparation_ms`, `slot_wait_ms`, `checks_ms`,
-`save_ms`, `advance_ms`, `saved_files` and `saved_bytes`. The existing
+`save_ms`, `advance_ms`, `saved_files`, `saved_bytes` and `saved_unchanged` (the files
+that were already saved as they are). `xt metrics` gives the median `save_ms`. The existing
 `landing_ms` includes saving and advancing. Final evidence and worktree
 updates can add to total elapsed time. During copying, `xt plug --queue`
 shows progress at most once every two seconds.
@@ -949,7 +956,8 @@ Every build is timed and kept (`builds.jsonl` in Crosstalk's state). The queue â
 the wait line while `xt build` waits, printed at most once a minute with one entry per
 job rather than one per slot â€” then says how long each running build usually takes (or
 its `--max-hold` or lease, as an upper bound) and how long it has left, and when each waiter should
-start. An agent can decide from it whether to wait or do something else first.
+start. An agent can decide from it whether to wait or do something else first, and the
+last line says when to come back.
 
 How an estimate is made:
 
@@ -1046,6 +1054,13 @@ that hold:
   content is still the same gets its old time back, and a file whose content differs
   gets a new time even if it is a clone with an old one. A check therefore rebuilds
   what the plug changed, and never runs on output built from other code.
+- **Only what changed is saved.** A save compares the build folder with the last one by
+  size and time, and clones only the files that differ. With 57,600 files on a disk
+  that cannot share blocks, a save took 37 s when it copied everything, and takes 1.4 s
+  when nothing changed. A save that was interrupted is recognized by the mark it leaves
+  (`xt-updating.txt`), never used, and made whole by the next. While a new wire is being
+  filled from the saved output, a landing waits up to 10 seconds for it and otherwise
+  leaves the saving to the next landing.
 - **Two kinds of saved output.** What a plug saves and what `xt golden save` saves in
   a wire are kept apart. The scratch worktree uses its own; a new wire uses whichever
   is newer. A save by hand no longer costs the next plug its warm start.
@@ -1325,7 +1340,16 @@ It needs a terminal: with its output in a pipe or a file, it says so and does no
 
 ### Seeing what is going on
 
-- `xt status`: where you are (the main folder or a wire), and for each wire its
+- `xt status`: what an agent needs at the start and between steps. In a wire: that
+  wire's state, what it is for, what needs action (ready, seeded files changed or
+  missing, the same files changed in another ready wire), and in one line which other
+  wires have commits to land. In the main folder: a line for each wire with work, and one
+  line for all that have landed. Those are not looked at for uncommitted files, which
+  takes about a second each in a large repository, and the line says so;
+  `xt gc --landed` looks for itself before it removes one. Then the last plug, the last
+  trunk check, disk warnings, and queues and locks while there are any. A wire made with
+  `--light` or `--no-seed` is not told that it lacks seeded files.
+- `xt status --all`: every wire in full, with its
   uncommitted files (or `GIT REFUSES IT`, and why), commits ahead of or behind trunk, age, whether it has landed
   (`landed, removable`, or `landed, goes when nothing uses it`), and whether a process
   is using it (`IN USE`, or `OPEN IN A WINDOW` when only a file browser or editor
@@ -1337,11 +1361,11 @@ It needs a terminal: with its output in a pipe or a file, it says so and does no
   has ended, and the agent session it belongs to (its `XT_SESSION`, which Claude
   Code's hook sets and every process the session starts inherits). The command that
   asks is not counted: its own shell, and the other side of a pipe it is in
-  (`xt status | head`), are left out while they only stand in the wire. The check changes nothing. A wire marked with
+  (`xt status --all | head`), are left out while they only stand in the wire. The check changes nothing. A wire marked with
   `xt wire ready` shows `READY`, with when it was marked and what it waits for. Wires started from another wire are shown under it, so a lane group reads
   as one, and the groups are named. Each wire shows what it owns as `xt du` last
   measured it, and its scratch folders with their size. Worktrees Crosstalk does not
-  manage are counted; `--all` lists them. It ends with the last plug and the last
+  manage are listed. It ends with the last plug and the last
   trunk check, a warning when the wires' disk is low (naming the largest wires and
   folders, as last measured), and a reminder when no task is open.
 - `xt du`: what each wire owns alone (what removing it frees) beside its file sizes,
@@ -1594,8 +1618,8 @@ none of the others:
   a lane that was merged into an integration wire loses nothing with its branch.
   Otherwise it is kept and the command says how many commits are not on trunk;
   `xt gc` deletes it later, once trunk has them.
-- `xt status --verbose` expands the seed list. Full status flags changed
-  seeded inputs. Quick status skips this check and omits removal advice.
+- `xt status --verbose` gives the full view with the whole seed list. It and `--all`
+  flag changed seeded inputs. `--quick` skips this check and omits removal advice.
   Drop previews summarize routine links into a wire's own base and always
   name unusual links. `--dry-run --verbose` lists them all.
 - If Git removed the worktree metadata before Windows released the folder,
@@ -1712,9 +1736,11 @@ The owner's commands (`xt init`, `xt agents install`, `xt volume` other than `st
 in front of the command (`$env:XT_OWNER=1; xt gc` in PowerShell). `XT_ALLOW_MAIN=1` lets
 a session in a wire edit the main folder.
 
-The section `xt agents install --instructions` adds to `AGENTS.md` is short: the rules
-every agent needs every time. `xt agents guide` prints the rest, for agents to read
-when they need it.
+The section `xt agents install --instructions` adds to `AGENTS.md` is short: a table with
+the command for each kind of work (reading, compiled code, timings, landing, waiting) and
+the rules every agent needs every time. `xt agents guide` lists the topics of the rest, and
+`xt agents guide <topic>` prints one: `wires`, `files`, `plug`, `builds`, `search`,
+`removal`, `mcp` or `feedback`. `xt agents guide all` prints everything.
 
 ### MCP server
 
@@ -1724,14 +1750,23 @@ repository when the server is started outside it; started inside, it uses the fo
 it was started in. The Antigravity plugin passes `--repo`, because Antigravity does not
 say which folder it starts servers in.
 
-The server offers named tools for public automation operations. Human-only purge is excluded. Use `xt_cli` with `["purge","--dry-run"]` to preview it. Use `gc` with `dry_run: true` and optionally `reclaim: true` to preview cleanup. The `build` tool accepts `scratch` as a name. For example,
-`wire_wait`, `task_import`, `note_show`, `scratch_remove`, `agents_guide` and
-`volume_status` follow their CLI names. Discover the arguments with
-`tools/list`. The table below covers the original tools with specialized
-results. The additional tools derive their arguments from the CLI. Use
-underscores for field names, strings for option values (including durations
-and counts), booleans for switches and string arrays for repeated options.
-Pass `json: true` to request machine-readable output where supported.
+`tools/list` names the tools agents use most, with short descriptions, because a client
+keeps that list in front of its model for the whole session: `status`, `wire_new`,
+`wire_drop`, `wire_seed`, `own`, `build`, `plug`, `plug_queue`, `job`, `sync`,
+`evidence_add`, `artifact`, `search`, `task_list`, `task_update`, `health` and `xt_cli`,
+plus `feedback` and `feedback_list` where feedback is on. That is about 13,000
+characters, where a tool for every command came to 104,000. Nothing else is lost: the
+server still takes every tool and argument by name, `xt_cli` runs any command, and
+`xt mcp --all-tools` lists everything, for a client that only calls what is listed.
+In a `.mcp.json`, that is `"args": ["mcp", "--all-tools"]`.
+
+Human-only purge is excluded. Use `xt_cli` with `["purge","--dry-run"]` to preview it.
+The unlisted tools follow their CLI names, for example `wire_wait`, `task_import`,
+`note_show`, `scratch_remove`, `agents_guide` and `volume_status`, and take the same
+arguments. Use underscores for field names, strings for option values (including
+durations and counts), booleans for switches and string arrays for repeated options.
+Pass `json: true` to request machine-readable output where supported. The table below
+covers the tools with specialized results.
 
 Use `xt_cli` to supply any noninteractive CLI options exactly. Provide
 `args` without the program name, for example `["wire","seed","--all"]` or
@@ -1818,7 +1853,7 @@ Use the specialized `plug` tool for landing states and timing details.
 
 | Tool | Same as | Arguments |
 |---|---|---|
-| `status` | `xt status` plus the session's rules | `all`, `quick`, `verbose` |
+| `status` | `xt status` plus the session's rules, once per connection | `all`, `quick`, `verbose`, `model`, `session`, `transcript` |
 | `wire_new` | `xt wire new` | `name`, `description`, `from`, `full`, `verify`, `light`, `no_seed`, `seed_groups`, `no_build_output`, `carry`, `own` |
 | `wire_describe` | `xt wire describe` | `description`, `wire` |
 | `wire_ready` | `xt wire ready` | `note`, `clear`, `wire` |
@@ -2028,7 +2063,8 @@ and letter works with the existing settings; bases are rebuilt when next needed.
 | `xt checkpoint` | Saves uncommitted work. `--restore`, `--all` |
 | `xt golden save` | Saves build output for new wires, beside what plugs save. `--from <folder>` |
 | `xt adopt [folder]` | Registers a worktree made by something else |
-| `xt status` | Where you are, the state of each wire, and what the last plug ran. `--all` lists unmanaged worktrees |
+| `xt status` | Where you are, what your wire needs and which wires have work. `--all` shows every wire in full, seeds, storage, what the last plug ran and unmanaged worktrees. `--quick`, `--verbose` |
+| `xt agents guide [<topic>]` | The details for agents by topic; without one, the list of topics |
 | `xt du` | What each wire owns alone, and the rest of Crosstalk's room |
 | `xt doctor` | Explains the storage mode, the checks, the saved build output, and anything limiting them |
 | `xt purge [--dry-run]` | Human-only cold reset of managed caches and confirmed idle landings. |
@@ -2036,7 +2072,7 @@ and letter works with the existing settings; bases are rebuilt when next needed.
 | `xt unlock <folder>` | Lifts the write protection of the bases under a folder so it can be deleted by hand. `--force` |
 | `xt update` | Checks GitHub releases/tags (`--check`) or upgrades `xt` and existing wires in place (`--tag <vX.Y.Z>`, `--from <file>`, `--no-sync`) |
 | `xt volume create` / `status` / `grow` / `compact` / `remove` | Makes, inspects, enlarges, compacts or deletes the shared volume |
-| `xt mcp` | Runs the MCP server. `--repo <folder>` |
+| `xt mcp` | Runs the MCP server. `--repo <folder>`, `--all-tools` to list a tool for every command |
 
 ## Where things live
 
@@ -2093,8 +2129,8 @@ whatever a wire has not yet committed or checkpointed.
 - The volume file grows faster than its contents and shrinks only with
   `xt volume compact`, which needs administrator rights and every wire idle, so it
   is not done by itself.
-- `xt status` takes about a second per few wires in a large repository, most of it
-  in `git status`.
+- `xt status` takes one to two seconds in a repository of 65,000 files, most of it in
+  `git status`. `xt status --all` looks at every wire and takes several.
 - Plugs land one at a time; compatible plugs are not batched.
 - Block sharing is tested on Windows ReFS only. Linux and macOS are untested, as are
   Codex, Gemini CLI and opencode.

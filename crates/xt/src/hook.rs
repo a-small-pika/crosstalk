@@ -1026,9 +1026,6 @@ pub fn context_for(cwd: &Path, model_known: bool) -> Option<String> {
                 rec.name, rec.branch
             ),
         };
-        if !compact {
-            text.push_str(" Use `xt plug --queue` for landing order and `xt build --queue` for estimates. Use --short TIME for enforced probes (10s default, max 60s), --estimate for a hint, --gpu for shared GPU tests, --quiet-before with --exclusive, --require-input to preflight assets, --heavy for compiler scripts or --low-contention for sensitive tests. Check --take destinations first. Use --replace only for disposable output folders. Use --no-seed or --seed-group on wire new, xt wire wait after --background, xt wire seed --group or --path to hydrate. Check xt build --queue --explain and xt metrics. Use xt plug --group only for agreed combined checks, --cancel for your waiting ticket, xt evidence add --name for an alias, xt artifact verify for related outputs. Expand seed and drop previews with --verbose. If disk space is short, use `xt wire trim` in a finished wire or ask the owner for shared cleanup.");
-        }
         if !rec.checks.is_empty() {
             text.push_str(&format!(" This wire's plug also runs: {}.", rec.checks.join("; ")));
         }
@@ -1173,12 +1170,6 @@ pub fn context_for(cwd: &Path, model_known: bool) -> Option<String> {
             ));
         }
     }
-    if !compact {
-        text.push_str(" MCP supports build, lock, plug_queue, additive seed_group previews and xt_cli. Use background=true and poll job for long calls. Keep plug checks self-contained to avoid stale output. Read phases for timings. After transport loss run `xt job`, or reconnect and call job without job_id or health with wire and preview.head, before retrying a plug. Build queues group cleanup after --take. Explicit todo releases your task claim.");
-    }
-    if !compact {
-        text.push_str(" Use xt build --scratch NAME for generated output and write to XT_SCRATCH. Inspect xt gc --dry-run --reclaim before requesting cache cleanup. Never create unmanaged offloads or execute human-only purge.");
-    }
     // Asked for only while it is not known: what xt writes is signed with it.
     let here = wire::locate(&repo, cwd)
         .and_then(|(root, _)| repo.records().into_iter().find(|r| r.path == root))
@@ -1193,8 +1184,9 @@ pub fn context_for(cwd: &Path, model_known: bool) -> Option<String> {
     if !compact {
         text.push_str(
             " Find code, declared names and notes anywhere, linked folders and other wires included, with \
-             `xt search <words>`; a `Not searched` line means some large files were left out. `xt agents guide` has \
-             the details.",
+             `xt search <words>`; a `Not searched` line means some large files were left out. `xt agents instructions` has \
+             the recipe for each kind of work (`xt wire new --light` for docs, timings, large output, landing), and \
+             `xt agents guide <topic>` the details. `xt build` and `xt plug` return when done: do not poll the queue.",
         );
     }
     if repo.cfg.feedback {
@@ -1453,7 +1445,7 @@ pub fn agents_md_for(repo: Option<&Repo>) -> String {
 
 /// Instructions for agents that read AGENTS.md or CLAUDE.md: loaded into
 /// every session, so only what every session needs. The details are in
-/// [`agents_guide`], printed on demand; the hooks enforce the rules they can
+/// [`crate::guide`], printed on demand; the hooks enforce the rules they can
 /// and explain them when they refuse. Keep this in step with the commands: a
 /// test checks that each one named here exists.
 pub fn agents_md() -> &'static str {
@@ -1463,458 +1455,53 @@ This repository uses Crosstalk (`xt`). Each agent works in its own wire: a Git w
 its own branch that shares disk space with the others. Work reaches trunk only through
 `xt plug`.
 
+| You want to | Do this |
+|---|---|
+| Read, review or write docs | `xt wire new <name> --light`: quickest, without build output or seeded files |
+| Change scripts or content | `xt wire new <name> --light --from <wire> --carry <program>`, then `xt wire seed --path <configured-path>` for what you need |
+| Change compiled code | `xt wire new <name> --no-seed`: keeps build output, leaves out assets |
+| Build or run a test suite | `xt build -- <command>`, with nothing piped after it: its last line says how it ended |
+| Run a script that compiles | `xt build --warm -- <script>`: all its steps in one turn and one warm folder |
+| Use what you built | One build with `--take <path>` for every program you use together |
+| Run a built program | `xt build --here -- <command>`, with `--gpu` if it draws |
+| Run something quick and light | Run it directly |
+| Time something | Every run you compare in one script: `xt build --exclusive --quiet-before 3s --max-hold 10m -- <script>`. Again if it ends with `contaminated` |
+| Run a generator or formatter | `xt own --deep <output folder>` first, for each folder it writes |
+| Write large output | `xt build --scratch NAME -- <command>`, writing to `XT_SCRATCH` |
+| Land | Commit, `xt plug --dry-run`, then `xt plug --check "<build and test in one command>"` |
+| Land related wires | `xt sync --from <wire>` early, `xt plug --group <wire>` once their agents agree |
+| Wait | `xt build` and `xt plug` return when done: do not poll the queue. MCP: `background: true`, then `job` with `wait_ms: 60000` |
+| Go on after a lost connection | `xt job`, `xt plug --queue`, then `xt status`, before you repeat a write |
+
 - Start work in a wire, never in the main folder: in Claude Code, the EnterWorktree tool
-  or `claude -w`; elsewhere `xt wire new <name> --description "<8 to 32 words: what it is
-  for and what done looks like>"`. In a wire made for you, say what it is for with
-  `xt wire describe "<description>"`. Build on another wire with `--from <wire>`. Run
-  every shell and long command from your wire's folder.
+  or `claude -w`; elsewhere `xt wire new`. Say what it is for and what done looks like, in
+  8 to 32 words: `--description "<text>"`, or `xt wire describe "<text>"` in a wire made
+  for you. Run every shell and long command from your wire's folder.
 - Commit in the wire as usual. `xt checkpoint` saves uncommitted work; `git stash` is
   shared by every worktree, so do not use it.
-- Land with `xt plug`: it merges onto trunk, runs the checks and lands only if they pass.
-  A landing proves only what its checks test: `xt plug --dry-run` names the checks and
-  the changed files none covers; test what you changed, add checks with `--check`, and
-  keep what you verified by hand: `xt evidence add <file>` or `--note "<text>"` in the
-  wire goes with its landing, whoever plugs it. After a conflict: `xt sync`, resolve,
+- A landing proves only what its checks test. `xt plug --dry-run` names them and the
+  changed files none covers. Keep what you verified by hand with
+  `xt evidence add <file>` or `--note "<text>"`. After a conflict: `xt sync`, resolve,
   commit, plug again.
-- Share the machine: heavy builds and test suites as `xt build -- <command>` (quick
-  commands directly), with nothing piped after it: its last line says how it ended.
-  Use `xt build --exclusive -- <command>` for timings. Short builds can run while it
-  waits for every slot. `xt build --short 30s -- <command>` enforces the time limit
-  (10s if omitted, maximum 60s). Use `--estimate` for hints, `--gpu` to serialize
-  GPU work or `--quiet-before 3s` with `--exclusive`. Use
-  `--heavy` for compiler scripts or `--low-contention` for sensitive tests. Repeat
-  `--take` for a set of outputs. Use `--replace` only for disposable folders.
-  Check required assets with `--require-input <path>`. Verify related outputs
-  together with `xt artifact verify <file> <file>`. `xt build --queue --explain`
-  and `xt metrics` explain waits. Use `xt wire new <name> --no-seed` to keep
-  saved builds without copying assets, or `--seed-group <group>`. After
-  `--background`, run `xt wire wait <name>` before editing. Hydrate missing
-  inputs with `xt wire seed --group <group>` or `--path <configured-path>`.
-  Use `xt plug --group <wire>` only for agreed combined landings. Withdraw
-  your waiting ticket with `xt plug --cancel`. Name evidence with `--name`.
-  See `xt plug --queue` for progress, `xt status --verbose` for seeds and
-  `xt wire drop <name> --dry-run --verbose` for all links. For shared tools use `xt lock <name> -- <command>`.
-  If the disk budget is short, trim your finished wire with `xt wire trim`.
-- If a write is refused inside a wire, or a program refuses a file it reaches through a
-  link, run `xt own <path>` (`--deep` for a folder). Before a `git cherry-pick`, `merge`,
-  `rebase` or `checkout` of another commit, run `xt own --for <commit>`.
-- Files Git ignores that builds need (licensed assets, generated bundles) reach wires
-  only through the owner's seed list, which `xt status` names; `xt wire seed` brings it
-  into a wire that lacks it. If one is missing, ask the owner to add it rather than
-  copying it in by hand. Seeded files you add or change do not land with a plug.
-- Find code, declared names and notes anywhere, linked folders and other wires included,
-  with `xt search <words>`. Leave findings with `xt note add <topic> "<text>"` (an entry
-  naming files is marked `Possibly stale` once trunk changes them); track work with
-  `xt task claim <id>`. Use `xt task claim <id> --takeover` only for an agreed handoff.
-  Return partial work with `xt task update <id> --status todo --progress 30` to release your claim.
-- For large generated output use `xt build --scratch NAME -- <command>` and write
-  to `XT_SCRATCH`. Register other external output with `xt scratch add <folder>`.
-  Never create unmanaged offloads. Preserve evidence before removing a wire.
-  Check `xt du` and `xt gc --dry-run --reclaim` when space is short. Ask the
-  owner to reclaim caches. Cold reset with `xt purge` is human-only.
-- Keep plug checks self-contained. Build and test in one command to avoid stale output.
-- MCP has `build` and `lock` with command arrays, `plug_queue`, `seed_group` previews and
-  `xt_cli` for exact CLI options. For long calls such as `wire_new`, set `background: true`
-  and poll `job` with the returned `job_id` and `wait_ms`. Read `phases` for plug timings.
-  If the connection is lost, `xt job` or `job` on a new one says whether it still runs,
-  finished or was interrupted. For any other lost write, use `health` with `wire` and the
-  original clean `preview.head`, and check the queue and trunk before retrying.
-  A successful `--take` makes outputs available while cleanup finishes.
-- MCP previews require `dry_run: true`. Check `isError` and `structuredContent.state`.
-  If wire setup reports `incomplete`, inspect the returned folder before retrying.
+- A refused write inside a wire, or a program that refuses a file it reaches through a
+  link: `xt own <path>` (`--deep` for a folder). Before a `git cherry-pick`, `merge`,
+  `rebase` or `checkout` of another commit: `xt own --for <commit>`.
+- Ignored files that builds need reach wires only through the owner's seed list
+  (`xt wire seed`). Ask the owner to add a missing one; do not copy it in. Seeded files
+  you add or change do not land with a plug.
+- Find code, notes and tasks anywhere, linked folders included: `xt search <words>`.
+  Leave findings with `xt note add <topic> "<text>"`. Track work with
+  `xt task claim <id>` (`--takeover` only for an agreed handoff).
+- What one agent can use at a time: `xt lock <name> -- <command>`.
+- Short of disk space: `xt wire trim` in your finished wire, then show the owner
+  `xt gc --dry-run --reclaim`. Never put output in an unregistered folder.
+  `xt purge` is human-only.
 - If `xt whoami` shows no model, say yours once: `xt whoami --model <model-id>`.
-- A wire is for one piece of work; it is removed after it lands. Work that is finished
-  and waits for the owner: `xt wire ready`, and the next piece goes in a new wire.
-  Remove a wire by hand with `xt wire drop <name>`, never by deleting its folder.
-- `xt status` shows where you are and how every wire stands. `xt agents guide` has the
-  details: plug's exit codes, builds, read-only links, removal, the MCP tools.
-"#
-}
-
-/// The details for agents, printed by `xt agents guide`: what the short
-/// section in AGENTS.md leaves out. Keep this in step with the commands: a
-/// test checks that each one named here exists.
-pub fn agents_guide() -> &'static str {
-    r#"# Crosstalk: the details for agents
-
-The section in AGENTS.md says how to work in this repository. This is the rest, for when
-it matters. Each agent works in its own wire: an isolated Git worktree on its own branch
-that shares disk space with the others. Finished work reaches trunk only through
-`xt plug`.
-
-### Work in a wire
-
-- Never work in the main folder. In Claude Code, use the EnterWorktree tool or start
-  with `claude -w`. Elsewhere, run `xt wire new <name>` and work in the folder it prints.
-  In a large repository it takes most of a minute and prints each stage as it goes.
-  `--light` is quickest: it leaves out build output and the seed list's files, which
-  `xt build` does not need from the wire (`xt wire seed` brings them in later).
-  In a session that works in a wire, Claude Code's hook refuses an edit aimed at the
-  main folder and names the same file in the wire.
-- To build on another wire's work before it has landed, start from it:
-  `xt wire new <name> --from <other-wire>`. Pass `--carry <path>` (repeatable) to
-  block-clone ignored build output or dependencies from `<other-wire>` into the new
-  wire. Pass `--own <path>` (repeatable) to make read-only linked or hard-linked
-  paths editable upfront. A branch or commit works too.
-- `xt status` says where you are, how every wire stands and which are in use (`--quick`
-  skips untracked-file and handle-table scans in large repositories).
-- Start every shell, watcher and long-running command from your own wire's folder,
-  never from another wire's. A process working in a wire keeps it from being removed,
-  and nobody can tell whose it is.
-- Commit in your wire as usual. Do not use `git stash`: stashes are shared between all
-  worktrees (Claude Code's hook refuses it). `xt checkpoint` saves uncommitted work as a
-  commit off your branch, and `xt checkpoint --restore` brings the latest one back.
-
-### Files Git ignores
-
-- A wire holds what Git tracks, plus the build output it was given. Files Git ignores
-  that a build or test needs (licensed assets, a generated bundle) come only through the
-  repository's seed list, which the owner sets. `xt status` names the list and what it
-  holds, and says when a wire lacks part of it.
-- `xt wire seed` brings the list's files into a wire that lacks them (one made before
-  they were on the list, say), and `xt wire seed --all` seeds every existing wire, idle
-  build slot, and the gate lane at once; files a wire has are left alone. They arrive as
-  clones: no room taken, and editing one changes nothing anywhere else. Build slots,
-  the gate lane and the trunk checks get them too.
-- When a build fails for want of an ignored file the main folder has, do not copy it
-  in by hand: that is a full copy in every wire, gigabytes for assets. Ask the owner to
-  put it on the seed list, then run `xt wire seed`.
-- Files you add or change under the seed list's paths are your work, but Git does not
-  carry them. `xt plug` lands the commits, says which of these files it left behind and
-  keeps the wire; `xt plug --dry-run` names them first; `xt wire drop` refuses without
-  `--force`. The owner copies the ones to keep into the main folder, where new wires get
-  them from.
-
-### Say what your wire is for, and who you are
-
-- Give every wire a description of 8 to 32 words saying what it is for and what done
-  looks like: `xt wire new <name> --description "<description>"`, or, for a wire made
-  for you (as Claude Code's worktrees are), `xt wire describe "<description>"` from
-  inside it. A wire without one is recorded as not described, and `xt status` and the
-  notes page say so; Claude Code's hook refuses `xt wire new` without one, and `xt plug`
-  from a wire that has none.
-- Everything you write through xt (wires, notes, task changes, plugs) is signed with
-  your wire, your model's identifier, your conversation's session id and the path of its
-  transcript, so that whoever reads it can find the conversation. Say them once per
-  session with
-  `xt whoami --model <model-id> --session <session-id> --transcript <transcript-path>`
-  (give what you know: a model alone is fine), give the same options to any command,
-  or set `XT_MODEL`, `XT_SESSION` and `XT_TRANSCRIPT`. Claude Code gives xt the session
-  id and transcript; give the model yourself. What `xt whoami` is told is kept for the
-  program that runs your commands (Claude Code's own process, say), in the main folder
-  as in a wire, and in a wire for the wire too, so later commands that are given nothing
-  (as from a tool that starts every command afresh) are signed with it: say it once,
-  not on every command. Whatever is missing is recorded as `not given`, and the command
-  says so: in full once, then in one line.
-- Through the MCP tools, pass `model`, `session` and `transcript` to the first tool
-  that writes (`wire_new`, `wire_describe`, `note_add`, `task_add`, `task_update`): the
-  server keeps them for the rest of the connection. Check `isError` and
-  `structuredContent.state`. A preview with `dry_run: true` can be `ready` without
-  running checks. Only `landed` means the plug advanced trunk. If `wire_new` reports
-  `incomplete`, inspect its returned folder before retrying.
-- A subagent sharing its parent's session id should not overwrite the parent's model or
-  transcript: pass `--model <id>` and `--transcript <path>` (its own file under the
-  session's `subagents/` folder, when known) on its commands, or run `xt whoami` inside
-  its own wire, which keeps a different model or transcript for that wire alone without
-  changing what is saved for the parent session. Creating a wire with an identity seeds
-  that wire's saved identity for fresh shells inside it, and `xt whoami --env` prints
-  `XT_MODEL`, `XT_SESSION`, and `XT_TRANSCRIPT` lines for spawning subshells or workers.
-
-### Land the work
-
-- When the work is committed, run `xt plug`: it merges the wire onto trunk, runs the
-  project's checks on the result and lands it only if they pass. It exits with 0 when
-  the work landed, 2 on a conflict and 3 when a check failed; trunk is unchanged after
-  either failure. A plug that says the wires' volume filled up did not fail a check:
-  the work is not at fault, so do not debug the check. Plug again once there is room.
-- A landing names the checks that were run. It proves what those checks test and
-  nothing more, so test what you changed yourself before you plug. Some checks run
-  only when the merge changes the paths they cover; the landing names the ones it
-  left out, and the changed files that no such check covered.
-- `xt plug --dry-run` says all of that before anything runs: whether the wire merges,
-  which checks would run, which changed files no check limited to paths covers, and
-  the checks earlier plugs added for themselves when they changed files in the same
-  folders. It changes nothing, and exits with 2 on a conflict and 1 when changes are
-  not committed. It also names other wires marked ready that change the same files:
-  `--with <wire>` merges such a wire first, as if it had landed before yours, and
-  `--run-checks` runs the checks on the merged result in a build slot's folder (exit 3
-  when one fails), so you need not merge them by hand to know they work together.
-- When your change needs a check the repository does not run (a soak test, a
-  benchmark), add it: `xt plug --check "<command>"` for this plug, or
-  `xt wire checks --add "<command>"` for every plug of the wire. It is recorded with
-  the landing. `xt plug --retries 1` runs a failed check once more to tell a flaky
-  check from a failing one; a flaky check still fails the plug, and the result says
-  how often that check has failed before, and in which wires.
-- Keep what you verified outside the checks with the landing. In the wire,
-  `xt evidence add <file>` (a long run's log, timings, picture diffs) or
-  `xt evidence add --note "<text>"` keeps it with the wire, and it goes with the
-  landing whoever plugs it. `xt plug --evidence <file>` and `--evidence-note "<text>"`
-  attach it at the plug; `xt evidence add --landing <commit>` adds to a landing after
-  it. `xt status` and the notes page point to it.
-- A wire is for one piece of work. After a landing it is removed, or, while your session
-  or another process is still in it, removed as soon as nothing uses it (unless it gets
-  new commits or edits first). Start the next piece of work in a new wire. To carry on
-  in the same one, plug with `xt plug --keep-wire`.
-- Work that is finished but must wait for the owner's review or go-ahead before it is
-  plugged: mark the wire with `xt wire ready "<what it waits for>"`. `xt status` shows
-  `READY`, and `READY, CHANGED SINCE` once it has new commits or edits. Another piece
-  of work then goes in a new wire, not into this one: `xt wire new <name> --from
-  <this-wire>` builds on it. `xt wire ready --clear` takes the mark off.
-- After a conflict, run `xt sync`, resolve, commit and plug again. `xt sync` also picks
-  up work other agents have landed. `xt sync --from <other-wire>` merges that wire's
-  latest commits instead of trunk, for a wire stacked on it.
-
-### Share the machine
-
-- Run heavy builds and test suites as `xt build -- <command>`, so agents take turns.
-  An ordinary job gets a turn between exclusive runs. Jobs with a short history
-  can use idle slots while a timing waits. `xt build --queue` shows
-  what is running and who is waiting. Keep quick commands out of it: anything that
-  takes seconds and little CPU should be run directly, or it waits behind full builds.
-- `xt build` ends with a line that says how the command ended: `crosstalk: xt build:
-  passed (exit 0) after 35 s`, or `FAILED (exit 101)`. Run it with nothing after it.
-  A pipe (`xt build ... | tail`) gives the command the pipe's exit code, so a failed
-  build looks like a success, and `head` cuts that last line. To keep the output
-  short, send it to a file and read the end.
-- `xt plug --queue` shows ordered wires, stages and estimated starts. A conflict
-  forecast is advisory. Every landing still needs its actual merge and checks.
-  Use `xt status --verbose` and `xt wire drop <name> --dry-run --verbose` for full lists.
-- Cargo compiles automatically count as heavy. Use `xt build --heavy -- <command>`
-  for scripts that compile. Use `--low-contention` to run beside light commands
-  only, or `--short 30s` for probes that can be stopped at their limit
-  (up to 60 seconds, default 10). `--estimate 20s` only gives a hint. Use
-  `--gpu` to serialize GPU jobs and `--exclusive --quiet-before 3s` to observe
-  load before a timing. Inspect `xt build --queue --explain` or
-  `xt metrics --replay` for waits. Check inputs with `--require-input <path>`.
-  Use
-  repeated `--take` to stage related artifacts together. A destination ending
-  in / receives a file under its original name. `--replace` allows a whole
-  existing generated folder to be replaced. Rebuild restored executables.
-  `xt artifact list`, `xt artifact inspect <file>` and `xt artifact verify <file>`
-  show receipts, hash and Git input checks. Pass multiple files to check one run.
-- `xt wire new <name> --no-seed` keeps build output. Choose `--seed-group <group>`
-  for specific assets. Wait for a background wire with `xt wire wait <name>`.
-  Hydrate with `xt wire seed --group <group>` or `--path <configured-path>`.
-  The owner defines groups with `xt init --seed-group <group>=<pattern>`.
-- Preview a combined landing with `xt plug --dry-run --group <wire>`. Get
-  agreement from each wire owner before landing it with `xt plug --group <wire>`.
-  `xt plug --cancel` withdraws your session's waiting ticket. Only the owner
-  should declare a tree-only check with `xt init --reuse-tree-check <command>`.
-  `xt evidence add <file> --name <alias>` keeps a file under a distinct name.
-- `xt build --queue` also says how long each build usually takes and when each waiter
-  should start, from earlier runs of the same command: decide from it whether to wait
-  or do something else first.
-- A run that needs the machine to itself, such as a timing, goes through
-  `xt build --exclusive -- <command>`. It waits its turn, then holds every slot, so
-  every other build waits for it: keep it short, or add `--max-hold 10m` to have it
-  stopped after that long. Every build without `--max-hold` has a lease of three
-  times its usual time (2 hours with no history): one that needs longer says
-  `--max-hold <time>`. A wire may have one exclusive run in the line at a time.
-  It ends by saying whether other processes loaded the machine meanwhile
-  (`contaminated: 18% CPU from other processes ...`): do not compare a contaminated
-  timing with a clean one; run it again.
-- `xt build` uses the build slots of the repository it runs in. From a folder outside
-  it, give the repository with `--repo <folder>`.
-- For anything only one agent can use at a time (a port, a device, a database), run it
-  as `xt lock <name> -- <command>`.
-- `cargo` run directly builds into your wire's own `target` folder; through `xt build`
-  with warm builds on, into its build slot's folder (see below). Never point
-  `CARGO_TARGET_DIR` or `--target-dir` outside the wire: other agents' builds would
-  wait on yours and mix with them. Claude Code's hook refuses such a command.
-- `xt wire trim` removes build output of your wire that is cheap to make again
-  (incremental state, test programs a newer build replaced) when the disk is short.
-- Output you keep outside the wire (videos, archives, long runs' logs on another
-  drive): record the folder with `xt scratch add <folder>`. `xt status` then shows its
-  size with the wire, and removing the wire asks whether to keep or delete it.
-- `xt build` passes the caller's environment through, except that it sets the
-  repository's configured cache and Rust build variables (`CARGO_HOME`, `TEMP`,
-  `RUSTC_WRAPPER`, etc.) and clears `CARGO_TARGET_DIR` when building in a warm slot or
-  when it points outside the wire (a `CARGO_TARGET_DIR` pointing inside this wire is
-  kept for `--here` and non-cargo commands; when cleared, `xt build` says so).
-- When a non-exclusive `xt build` fails while other builds were running or the machine
-  was heavily loaded, `xt build` notes the contention so timeout failures are not
-  mistaken for code regressions.
-- When the repository has warm builds on (`xt doctor` says), `xt build -- cargo ...`
-  from a wire runs in its build slot's own folder with your wire's files as they are
-  (uncommitted ones and the seed list included; other Git-ignored files in the wire are
-  not carried, and on failure `xt build` names any ignored paths the wire has that the
-  slot lacks). That folder keeps its build output and incremental state
-  from build to build, so a rebuild after an edit is quick even in a new wire. What
-  the build makes stays there: run what you built through `xt build` too
-  (`xt build -- cargo test ...`, `xt build -- cargo run ...`). Changes the command
-  makes to your wire's own files outside `target` (a formatter's edits, updated
-  snapshots) are copied back into your wire. New files it makes, and files Git
-  ignores, stay in the slot's folder and are named: `--take <path>` brings one in.
-  Ignored files a build made there are removed before another wire builds there.
-  `xt build --here -- <command>` builds in your wire itself.
-  Use `xt build --warm -- <command>` for a script that wraps Cargo.
-  Builds and plug checks share a disk budget. If concurrent work would exceed it,
-  wait for that work to finish or use `xt wire trim` in your finished wire.
-- To use a built program outside `xt build`, have the build copy it into your wire
-  while the slot is still yours: `xt build --take target/debug/app.exe -- cargo build`
-  (`--take <path>=<where>` puts it elsewhere; repeatable). The command must write
-  the file or Cargo must report it as an artifact of this build. Never copy files out of a
-  slot's folder by hand: the next build there, yours or another agent's, replaces
-  them, and a failed build leaves an older program in place.
-- When the repository's Rust compile cache is on (`xt doctor` says), `cargo` in a wire
-  compiles through it by itself: a crate another wire already compiled from the same
-  sources comes from the cache in a moment. Build as usual, and do not set
-  `RUSTC_WRAPPER` yourself. `xt cache` shows how often it helped.
-
-### Read-only links
-
-- To save space, parts of a wire are read-only links to a shared base: whole folders,
-  and in some repositories most individual files. Reading a file by path and building
-  work normally.
-- Before a command changes such a path in place, run `xt own <path>` (`--deep` for a
-  whole folder). A refused edit, `Permission denied` or `Access is denied` inside a
-  wire means this. In Claude Code, the hook names the `xt own` to run after a shell
-  command is refused a write.
-- A program that follows links may refuse a file it reaches through one, because the
-  file's real place is outside the wire (a loader or test suite that rejects links or
-  reparse points, or says a path escapes its folder). Recursive copy tools such as
-  Node's `fs.cp` can also fail with `EPERM` on a directory link unless given
-  `dereference: true`. That is a linked-folder refusal, not a broken checkout:
-  `xt own --deep <folder>` makes the folder real. Do not run a command that writes
-  (`git lfs checkout`, a generator) against a linked folder to get around it.
-- Before a `git cherry-pick`, `merge`, `rebase` or `checkout` of another commit by
-  hand, run `xt own --for <ref>`. `xt sync` and `xt plug` do this themselves, and in
-  Claude Code the hook does it before such a command runs.
-- File-search tools may not look inside linked folders. Use `xt search`, or
-  `git ls-files <folder>` and `git grep <pattern> -- <folder>`.
-
-### Find things
-
-- `xt search <words>` looks in one go through trunk, every other wire's changes and the
-  shared notes and tasks. It finds declared names (functions, types, headings), file
-  paths, and words in files, and answers in a fraction of a second. `--what symbols`,
-  `--what files` or `--what text` gives one kind only; `--in trunk`, `wires`, `notes` or
-  a wire's name narrows the place.
-- Text with punctuation, such as `xt search "foo::bar("`, is looked for exactly as
-  typed, and so is any text with `--exact`.
-- A last line starting `Not searched` means some large files are not in the index, so
-  `Nothing found` does not prove absence. `xt index --skipped` lists them.
-
-### Notes and tasks
-
-- Leave findings other agents should know with `xt note add <topic> "<text>"`; read
-  them with `xt note list`, `xt note show <topic>` and `xt note search <words>`. Name
-  the files a finding is about by their paths: each entry records the trunk commit and
-  the paths it mentions, and `xt note show` marks an entry `Possibly stale` once trunk
-  has changed those files.
-- Track work as a task: `xt task add "<title>"`, `xt task claim <id>`,
-  `xt task update <id> --progress 50 --note "<what changed>"` and `xt task done <id>`.
-  `xt task list` shows the open tasks of every agent; `xt task show <id>` shows one
-  with its log. Another wire's open assignment blocks a claim. For an agreed handoff,
-  use `xt task claim <id> --takeover` or `xt task update <id> --owner <wire> --takeover`.
-  In MCP use `task_update` with status `doing` and `takeover: true` for a handoff.
-- A plug leaves tasks claimed or edited while it ran for the next plug.
-  If the wire advances beyond the submitted commit, its own tasks stay open.
-  Otherwise a plug moves the tasks its wire is working on to `landed`, and so the tasks of wires
-  whose commits it brings to trunk (lanes merged into the wire that plugs, kept or
-  removed since). One already at 100% is closed. Close a landed one with
-  `xt task done <id>` when that finished it, or `xt task claim <id>` to carry on. A task
-  marked `[its wire landed ...]`, `[its wire is gone]` or `[... no commit for ...]` is
-  worth checking before closing it or taking it over. One marked
-  `[its wire was removed ...; its commits are on ...]` lands with that wire.
-- To work to a written plan, file its pieces as tasks in one go:
-  `xt task import <plan.md>` takes the rows of its tables and its open checklist items
-  (`--dry-run` lists them first).
-
-### Feedback on Crosstalk
-
-- Where the owner has turned feedback on (the session start says so, and `xt doctor`
-  shows it), write down what in Crosstalk failed you, slowed you down, confused you or
-  was missing, and what worked notably well, when it happens: `xt feedback guide` says
-  how, `xt feedback list` shows what is already there (add to an entry with
-  `--same-as <id>` rather than repeating it), and `xt feedback add --kind <kind>
-  --about <part> "<text>"` writes one. It stays on this machine until the owner passes
-  it on. Through the MCP tools: `feedback_list` and `feedback`.
-- Entries are never deleted. They are marked read once passed on and resolved once
-  dealt with (`xt feedback mark read|resolved|open <ids> [--in <version>] [--note
-  "<text>"]`, MCP `feedback_mark`); resolved ones leave the list, and `--all` shows
-  them with the version that has the fix. Meeting one again with that version or a
-  newer one, add to it with `--same-as`, which opens it again. Mark an entry resolved
-  only when you know it was dealt with: you made the fix, or the owner asked you to.
-
-### Finish
-
-- Remove a wire with `xt wire drop <name>` (several names at once if you like), never
-  with `rm -rf` or `git worktree remove` (Claude Code's hook refuses those on a wire's
-  folder). `--dry-run` shows what would be removed, and
-  exits with 4 when the removal would be refused. It refuses while the wire is in use or
-  holds uncommitted work, and it keeps the branch if its commits are neither on trunk
-  nor on another branch. `--group` also removes every wire started from it (a lane
-  group), lanes first.
-- Removal never follows a link: a folder link, junction or symbolic link inside the
-  wire is unlinked and what it points to is left alone. The dry run lists each one as
-  `unlinked, not followed`.
-- A wire that is in use is listed with each process using it: its number, program,
-  command, how it uses the wire, when it started, whether what started it has ended,
-  and the agent session it belongs to. `xt status` shows the same. Never stop a process
-  of another session.
-- `OPEN IN A WINDOW` instead of `IN USE` means only a file browser or editor window
-  (Explorer, VS Code and the like) holds a folder of the wire open to show or watch it:
-  nobody's work, and safe to close, but the wire cannot be removed until it lets go.
-  Ask the person whose window it is; xt never stops it.
-- Files Git ignores go with the wire and are not saved, except those the repository's
-  keep list names, which are moved out first. What you wrote under the seed list's
-  paths needs `--force` (see above). Add more for one removal with
-  `xt wire drop <name> --keep "<pattern>"`, such as `--keep "**/report*.txt"`. The
-  dry run says how much that moves; above the repository's limit (1 GB unless set) the
-  removal is refused unless you add `--allow-large-keep`, so narrow the pattern first.
-- A wire with scratch folders (`xt scratch add`) is removed only with
-  `--scratch keep` or `--scratch delete`: decide which. Delete never follows a link,
-  and refuses a drive's root and anything holding the repository. `--when-free` keeps
-  these choices for the removal that waits. Output kept from a wire that has gone is
-  deleted with `xt scratch remove <folder> --delete` (`--dry-run` first).
-- When the dry run names processes that were started by something that has ended and
-  only work in the wire or only read (`tail -f`, `grep`, a `sleep` loop),
-  `xt wire drop <name> --stop-orphans` stops those first. It leaves alone a process of
-  another agent session that is still running, a terminal, a desktop window, and the
-  other side of a live command's pipe (named `started ... with pid <n>`). Never
-  stop a process whose starter is still running: it is another agent's work. Claude
-  Code's hook refuses `taskkill`, `Stop-Process` and `pkill` aimed at a process of
-  another session that is still running.
-- Set-up and housekeeping (`xt init`, `xt agents install`, `xt volume` other than
-  `status`, `xt gc`, `xt golden`, `xt unlock`, `xt check`, `xt wire migrate`,
-  `xt build --trim`, `xt build --trim-all`, `xt cache --trim`) belong to the repository's owner: do not run them
-  unless asked (their `--help` and `--dry-run` are fine). Claude Code's hook refuses them.
-  If one should run, hand the owner the exact command to run themselves; when the owner
-  asked you in the conversation to run it and someone approves your commands, run it as
-  `XT_OWNER=1 xt ...` (in PowerShell, `$env:XT_OWNER=1; xt ...`). Builds and plugs give
-  back room on their own when the volume is short. `xt status` shows how
-  the last trunk check (`xt check`) went.
-- Use `xt scratch list` to review external output. `xt build --scratch NAME -- <command>`
-  registers a folder and supplies `XT_SCRATCH` to the command. Keep shared inputs,
-  source and final evidence separate. Review retained output before deletion.
-  Never work around a storage refusal with an unmanaged directory. Read `xt du`,
-  `xt gc --dry-run` and `xt gc --dry-run --reclaim` or MCP gc with dry_run.
-  Cleanup frees internal space. Compacting a VHDX requires an idle volume.
-  Only a person may confirm `xt purge`. Agents can use `xt purge --dry-run`.
-- Many commands take `--json`. If a `crosstalk` MCP server is connected, its tools do
-  the same things from outside a sandboxed shell. If your session's permission rules
-  refuse an `xt` command in the shell, use the tool of the same name (`sync`, `plug`,
-  `own`, `wire_drop`) instead of working around it. `wire_drop` takes `stop_orphans`,
-  `keep`, `allow_large_keep`, `scratch` and `group` too, and `plug` takes `checks`,
-  `retries` and `evidence`. Keep checks self-contained. A shorter check can run first
-  against stale gate output. Build and test together. Read `phases` and `plug_queue`.
-- For MCP `build` or `lock` pass `command` as an argument array. Set `exclusive: true`
-  for timings. Use `xt_cli` with `args` for exact noninteractive options. For slow
-  operations set `background: true` and poll `job` with `job_id`: it gives the stage,
-  the path, the time so far and the usual time, then the result.
-  Preview additive changes with `seed_group`. An owner server can apply them with
-  `dry_run: false`. Hydrate with `wire_seed`. Setting `todo` releases your task claim
-  even with partial progress. Rebuild related executables together and check for
-  running processes before replacing an executable on Windows. Multiple slots
-  held by one cleanup appear together. A successful `--take` precedes cleanup.
-- If MCP closes, reconnect to the same repository, or use the `xt` commands. `xt job`,
-  or `job` without `job_id`, lists the background jobs of the last day: running, finished
-  with the result, or `interrupted`. Some programs end a job together with its server;
-  the reply that starts it says which. For another write, use `health` with `wire` and
-  the original clean preview's `head`. Check `trunk_contains_head` and the queue.
-  A missing ticket alone cannot tell you whether a plug landed. Check evidence
-  and current wire state before retrying. `health` names the server's log.
+- A wire is for one piece of work and is removed after it lands. Finished work that waits
+  for the owner: `xt wire ready`, and the next piece goes in a new wire. Remove one with
+  `xt wire drop <name>`, never by deleting its folder.
+- `xt status` shows where you are and what needs you. `xt agents guide` lists the details
+  by topic: wires, files, plug, builds, search, removal and the MCP tools.
 "#
 }
 

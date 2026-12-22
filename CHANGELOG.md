@@ -3,6 +3,43 @@
 Crosstalk is a preview. Versions before 1.0 may change commands and the layout of
 `.git\crosstalk` between minor versions; the notes below say when one does.
 
+## 0.30.0
+
+Landings save their build output faster, and agents read much less. Restart running
+MCP servers after updating: servers of an earlier version do not know that saved build
+output is now updated in place.
+
+### Changed
+
+- Saving build output after a landing, or with `xt golden save`, copies only the files
+  that differ from the last save. With 57,600 files on a disk that cannot share
+  blocks, a save with nothing to do went from 37 s to 1.4 s. `phases` has
+  `saved_unchanged`, and `xt metrics` the median saving time (`median_save`).
+- `xt status` is short and about where it is asked. In a wire: that wire, what needs
+  action, and which other wires have commits to land. In the main folder: wires with
+  work, and one line for those that have landed. In a repository of 65,000 files with
+  eleven wires it went from 9,400 to 600 characters and from about 5 s to 1.5 s.
+  `--all` gives the full view as before, and `--json` is unchanged. MCP `status`
+  does the same.
+- The MCP server lists 17 tools, and two for feedback where it is on, in place of 79.
+  The definitions went from 104,000 to 13,000 characters. All tools and arguments still
+  work by name and through `xt_cli`. `xt mcp --all-tools` lists everything, for a client
+  that only calls what is listed.
+- The `AGENTS.md` section has a table with the command for each kind of work in place
+  of a list of options. Run `xt agents install` to bring an installed section up to
+  date.
+- `xt agents guide` lists topics, and `xt agents guide <topic>` prints one, such as
+  `builds` or `removal`. `xt agents guide all` prints everything, in about half the
+  length it had.
+- A wire made with `--light` or `--no-seed` is no longer told that it lacks seeded
+  files, until `xt wire seed` brings some in.
+
+### Added
+
+- `xt build --queue`, `xt plug --queue` and their MCP tools end with one figure: when to
+  come back. An empty queue says that there is nothing to wait for. `xt plug --queue
+  --json` has `done_secs`.
+
 ## 0.29.1
 
 ### Fixed

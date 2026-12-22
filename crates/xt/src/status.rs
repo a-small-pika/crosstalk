@@ -18,11 +18,17 @@ pub struct WireStatus {
     pub kind: &'static str,
     /// Files changed or untracked, not yet committed.
     pub uncommitted: usize,
+    /// Nobody looked for uncommitted files (the short view's other wires).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unchecked: bool,
     /// Commits the wire has that trunk lacks.
     pub ahead: u64,
     /// Commits trunk has that the wire lacks.
     pub behind: u64,
     pub age_days: u64,
+    /// What it is for, as its maker said.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub description: String,
     /// Some process has this folder, or something inside it, open.
     pub in_use: bool,
     /// Only file browser or editor windows hold it, by its folders: nobody's
@@ -175,12 +181,23 @@ pub struct Report {
 /// global handle-table probes, and cross-wire overlap diffs for faster status
 /// checks in large repositories.
 pub fn gather(repo: &Repo, cwd: &Path, quick: bool) -> Result<Report> {
+    collect(repo, cwd, quick, false)
+}
+
+/// What [`brief`] needs and no more. In a wire, the other wires are only
+/// counted against trunk: asking Git about each takes a second or more where
+/// there are many files, all of them at once several.
+pub fn gather_brief(repo: &Repo, cwd: &Path, quick: bool) -> Result<Report> {
+    collect(repo, cwd, quick, true)
+}
+
+fn collect(repo: &Repo, cwd: &Path, quick: bool, brief: bool) -> Result<Report> {
     let records = repo.records();
     let record_folds: Vec<String> = records.iter().map(|r| crate::procs::fold(&r.path)).collect();
-    let here = match wire::locate(repo, cwd) {
-        Some((root, _)) => {
-            let root_fold = crate::procs::fold(&root);
-            match records.iter().zip(&record_folds).find(|(_, f)| **f == root_fold) {
+    let mine = wire::locate(repo, cwd).map(|(root, _)| crate::procs::fold(&root));
+    let here = match &mine {
+        Some(root_fold) => {
+            match records.iter().zip(&record_folds).find(|(_, f)| *f == root_fold) {
                 Some((r, _)) => format!("wire {}", r.name),
                 None => "a wire".to_string(),
             }
@@ -198,10 +215,11 @@ pub fn gather(repo: &Repo, cwd: &Path, quick: bool) -> Result<Report> {
         .map(|w| (crate::procs::fold(&w.path), w.head))
         .collect();
     let now = now_unix();
-    let users = wire::Users::look(repo);
+    // A session in a wire need not be told that it uses it.
+    let users = (!brief || mine.is_none()).then(|| wire::Users::look(repo));
     let landings = crate::checks::records(repo);
     let sizes = measured(repo);
-    let seed_state = match repo.cfg.seed.is_empty() {
+    let seed_state = match repo.cfg.seed.is_empty() || (brief && mine.is_none()) {
         true => None,
         false => crate::seed::state(repo),
     };
@@ -213,15 +231,6 @@ pub fn gather(repo: &Repo, cwd: &Path, quick: bool) -> Result<Report> {
                 .map(|w| {
                     let exists = w.path.is_dir();
                     let w_fold = crate::procs::fold(&w.path);
-                    // A wire Git refuses is not clean: nobody can work in it.
-                    let status_args: &[&str] = if quick { &["--untracked-files=no"] } else { &[] };
-                    let (uncommitted, refused) = match exists {
-                        true => match wire::status(&w.path, status_args) {
-                            Ok(s) => (s.lines().count(), None),
-                            Err(e) => (0, Some(refusal(&w.path, &e))),
-                        },
-                        false => (0, None),
-                    };
                     let level = exists && heads.iter().any(|(p, h)| *p == w_fold && !trunk.is_empty() && *h == trunk);
                     let counts = match !exists || level {
                         true => "0 0".to_string(),
@@ -233,6 +242,34 @@ pub fn gather(repo: &Repo, cwd: &Path, quick: bool) -> Result<Report> {
                     let record = records.iter().zip(&record_folds).find(|(_, f)| **f == w_fold).map(|(r, _)| r);
                     let created = record.map(|r| r.created_unix).unwrap_or(now);
                     let from = record.and_then(|r| r.from.clone());
+                    let used = match (&users, exists) {
+                        (Some(users), true) if quick || brief => users.of_quickly(&w.path),
+                        (Some(users), true) => users.of_named(&w.path),
+                        _ => None,
+                    };
+                    // Held by anything at all, this command's own shell
+                    // included, it cannot be removed; shown as in use only
+                    // when something else uses it.
+                    let held = used.is_some();
+                    let used = used.and_then(|u| u.without_this_command());
+                    let in_use = used.is_some();
+                    let has_landed =
+                        landings.iter().any(|r| r.wire == w.name && r.state == "landed" && r.when_unix >= created);
+                    let closely = match (brief, &mine) {
+                        (false, _) => true,
+                        (true, Some(mine)) => *mine == w_fold,
+                        // Many landed wires at rest would each cost a look at every file.
+                        (true, None) => !has_landed || ahead > 0 || in_use,
+                    };
+                    // A wire Git refuses is not clean: nobody can work in it.
+                    let status_args: &[&str] = if quick { &["--untracked-files=no"] } else { &[] };
+                    let (uncommitted, refused) = match exists && closely {
+                        true => match wire::status(&w.path, status_args) {
+                            Ok(s) => (s.lines().count(), None),
+                            Err(e) => (0, Some(refusal(&w.path, &e))),
+                        },
+                        false => (0, None),
+                    };
                     // As `xt du` last measured them: walking a scratch folder
                     // (a build's output) on every status would take long.
                     let scratch = record
@@ -247,31 +284,20 @@ pub fn gather(repo: &Repo, cwd: &Path, quick: bool) -> Result<Report> {
                         })
                         .unwrap_or_default();
                     let owns = sizes.wires.iter().find(|(n, _, _)| *n == w.name).map(|(_, b, _)| *b);
-                    let used = match (exists, quick) {
-                        (true, true) => users.of_quickly(&w.path),
-                        (true, false) => users.of_named(&w.path),
-                        (false, _) => None,
-                    };
-                    // Held by anything at all, this command's own shell
-                    // included, it cannot be removed; shown as in use only
-                    // when something else uses it.
-                    let held = used.is_some();
-                    let used = used.and_then(|u| u.without_this_command());
-                    let in_use = used.is_some();
                     let ready = record.and_then(|r| r.ready.as_ref()).map(|r| ReadyState {
                         at_unix: r.at_unix,
                         note: r.note.clone(),
                         changed: uncommitted > 0 || !heads.iter().any(|(p, h)| *p == w_fold && *h == r.head),
                     });
                     let seed_missing = match (&seed_state, exists) {
-                        (Some(s), true) => crate::seed::missing(s, &w.path),
+                        // Left out on purpose: nothing is missing.
+                        (Some(s), true) if closely && !record.is_some_and(|r| r.no_seed) => crate::seed::missing(s, &w.path),
                         _ => Vec::new(),
                     };
                     let clean = exists && refused.is_none() && uncommitted == 0 && ahead == 0;
-                    let landed = clean
-                        && landings.iter().any(|r| r.wire == w.name && r.state == "landed" && r.when_unix >= created);
+                    let landed = clean && has_landed;
                     let seed_changed = record
-                        .filter(|r| r.seeded.is_some() && exists && !quick)
+                        .filter(|r| r.seeded.is_some() && exists && !quick && closely && !(brief && mine.is_none()))
                         .map(|r| crate::seed::changed(repo, r).len());
                     WireStatus {
                         seed_changed,
@@ -281,24 +307,26 @@ pub fn gather(repo: &Repo, cwd: &Path, quick: bool) -> Result<Report> {
                         holders: used.map(|u| u.holders).unwrap_or_default(),
                         from,
                         landed,
-                        removable: clean && !quick && !held && w.kind == "wire" && seed_changed.unwrap_or(0) == 0,
+                        removable: clean && closely && !quick && !held && w.kind == "wire" && seed_changed.unwrap_or(0) == 0,
                         queued: record.is_some_and(|r| r.remove_when_free.is_some()),
                         owns,
                         scratch,
                         ready,
                         seed_groups: seed_state
                             .as_ref()
-                            .filter(|_| exists && !quick)
+                            .filter(|_| exists && !quick && !brief)
                             .map(|s| crate::seed::groups(repo, s, &seed_missing))
                             .unwrap_or_default(),
                         seed_missing,
                         refused,
                         overlaps: Vec::new(),
+                        description: record.filter(|r| r.described).map(|r| r.description.clone()).unwrap_or_default(),
                         name: w.name,
                         path: w.path,
                         branch: w.branch,
                         kind: w.kind,
                         uncommitted,
+                        unchecked: exists && !closely,
                         ahead,
                         behind,
                         age_days: now.saturating_sub(created) / 86_400,
@@ -413,12 +441,226 @@ fn grouped(wires: &[WireStatus]) -> Vec<(usize, &WireStatus)> {
     out
 }
 
-pub fn render(report: &Report, all: bool) -> String {
-    let mut out = String::new();
-    // Before anything else: it stops builds and new wires, and puts work at risk.
-    if let Some(why) = report.volume.as_ref().and_then(|s| s.host_refusal(1 << 30)) {
-        out.push_str(&format!("DISK ALMOST FULL. {why} Builds and new wires are refused until then. Commit or checkpoint your work.\n\n"));
+/// Before anything else: it stops builds and new wires, and puts work at risk.
+fn disk_alarm(report: &Report) -> String {
+    match report.volume.as_ref().and_then(|s| s.host_refusal(1 << 30)) {
+        Some(why) => format!(
+            "DISK ALMOST FULL. {why} Builds and new wires are refused until then. Commit or checkpoint your work.\n\n"
+        ),
+        None => String::new(),
     }
+}
+
+fn versus(w: &WireStatus) -> String {
+    match (w.ahead, w.behind) {
+        (0, 0) => "level with trunk".to_string(),
+        (a, 0) => format!("{a} ahead of trunk"),
+        (0, b) => format!("{b} behind trunk"),
+        (a, b) => format!("{a} ahead, {b} behind trunk"),
+    }
+}
+
+fn work(w: &WireStatus) -> String {
+    match (w.uncommitted, &w.refused) {
+        (_, Some(_)) => "GIT REFUSES IT".to_string(),
+        (0, None) => "clean".to_string(),
+        (n, None) => format!("{n} uncommitted"),
+    }
+}
+
+fn age(w: &WireStatus) -> String {
+    match w.age_days {
+        0 => "today".to_string(),
+        1 => "1 day old".to_string(),
+        n => format!("{n} days old"),
+    }
+}
+
+/// `text`, cut at a word near `limit` characters.
+fn cut(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_string();
+    }
+    let short: String = text.chars().take(limit).collect();
+    format!("{}...", short.rsplit_once(' ').map_or(short.as_str(), |(start, _)| start))
+}
+
+/// What needs doing about a wire, a line each.
+fn needs(w: &WireStatus) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(why) = &w.refused {
+        out.push(why.clone());
+    }
+    if let Some(r) = w.ready.as_ref().filter(|_| !w.landed) {
+        let note = if r.note.is_empty() { String::new() } else { format!(" ({})", cut(&r.note, 80)) };
+        out.push(match r.changed {
+            true => format!("Marked ready{note} and changed since: `xt wire ready` again, or `xt wire ready --clear`."),
+            false => format!("Marked ready{note}: new work goes in a new wire (`xt wire new <name> --from {}`).", w.name),
+        });
+    }
+    for (other, files) in &w.overlaps {
+        out.push(format!("Changes some of the same files as ready wire {other}: {}.", crate::checks::name_some(files, 2)));
+    }
+    if let Some(n) = w.seed_changed.filter(|n| *n > 0) {
+        out.push(format!("{n} changed seeded file(s), which a plug does not land."));
+    }
+    if !w.seed_missing.is_empty() {
+        out.push(format!("Lacks {} path(s) of the seed list. If a build needs them: `xt wire seed`.", w.seed_missing.len()));
+    }
+    out
+}
+
+/// The names in `wires`, a few of them, and how many more there are.
+fn names(wires: &[&WireStatus], limit: usize) -> String {
+    let name = |w: &&WireStatus| format!("{}{}", w.name, if w.in_use && !w.in_use_harmless { " (in use)" } else { "" });
+    let mut out = wires.iter().take(limit).map(name).collect::<Vec<_>>().join(", ");
+    if wires.len() > limit {
+        out.push_str(&format!(" and {} more", wires.len() - limit));
+    }
+    out
+}
+
+/// Most wires with work that the main folder's view lists one by one.
+const LISTED: usize = 15;
+
+/// `xt status` as an agent needs it at the start and between steps: where it
+/// is, what stands in its way, and what waits for it. [`render`] has the rest.
+pub fn brief(report: &Report) -> String {
+    let mut out = disk_alarm(report);
+    let me = report.here.strip_prefix("wire ").and_then(|name| report.wires.iter().find(|w| w.name == name));
+    match me {
+        Some(w) => {
+            let landed = match (w.queued, w.landed) {
+                (true, _) => ", landed: it goes when nothing uses it, so start the next work in a new wire",
+                (_, true) => ", landed: start the next work in a new wire",
+                _ => "",
+            };
+            out.push_str(&format!("You are in: wire {} ({}, {}, {}{landed})\n", w.name, work(w), versus(w), age(w)));
+            match w.description.is_empty() {
+                false => out.push_str(&format!("  For: {}\n", cut(&w.description, 200))),
+                true if w.kind == "wire" => {
+                    out.push_str("  Not described yet: `xt wire describe \"<8 to 32 words: what for, what done looks like>\"`.\n")
+                }
+                true => {}
+            }
+            for line in needs(w) {
+                out.push_str(&format!("  {line}\n"));
+            }
+        }
+        None => out.push_str(&format!("You are in: {}. Work goes in a wire: `xt wire new <name>`.\n", report.here)),
+    }
+    if let Some(line) = &report.main_behind {
+        out.push_str(&format!("{line}\n"));
+    }
+    for line in &report.being_made {
+        out.push_str(&format!("{line}\n"));
+    }
+    let others: Vec<&WireStatus> = report.wires.iter().filter(|w| me.is_none_or(|m| m.name != w.name)).collect();
+    let busy = |w: &&WireStatus| w.ahead > 0 || w.uncommitted > 0 || w.refused.is_some() || (w.ready.is_some() && !w.landed);
+    let (with_work, idle): (Vec<&WireStatus>, Vec<&WireStatus>) = others.into_iter().partition(busy);
+    if me.is_some() {
+        if !with_work.is_empty() {
+            let each: Vec<String> = with_work
+                .iter()
+                .take(6)
+                .map(|w| format!("{} ({} ahead{})", w.name, w.ahead, if w.ready.is_some() { ", READY" } else { "" }))
+                .collect();
+            let more = if with_work.len() > 6 { format!(" and {} more", with_work.len() - 6) } else { String::new() };
+            out.push_str(&format!("Other wires with commits to land: {}{more}.\n", each.join(", ")));
+        }
+    } else {
+        if !with_work.is_empty() {
+            out.push_str(&format!("Wires with work ({}):\n", with_work.len()));
+        }
+        for w in with_work.iter().take(LISTED) {
+            let mark = match &w.ready {
+                Some(r) if r.changed => "  READY, CHANGED SINCE".to_string(),
+                Some(r) if !r.note.is_empty() => format!("  READY ({})", cut(&r.note, 80)),
+                Some(_) => "  READY".to_string(),
+                None => String::new(),
+            };
+            let used = match (w.in_use, w.in_use_harmless) {
+                (true, false) => "  IN USE",
+                (true, true) => "  OPEN IN A WINDOW",
+                _ => "",
+            };
+            out.push_str(&format!("  {:<26} {:<14} {:<25} {}{used}{mark}\n", w.name, work(w), versus(w), age(w)));
+            if let Some(why) = &w.refused {
+                out.push_str(&format!("      {why}\n"));
+            }
+            for (other, files) in &w.overlaps {
+                out.push_str(&format!("      same files as ready wire {other}: {}\n", crate::checks::name_some(files, 2)));
+            }
+        }
+        if with_work.len() > LISTED {
+            out.push_str(&format!("  and {} more: `xt status --all`\n", with_work.len() - LISTED));
+        }
+        let (landed, unused): (Vec<&WireStatus>, Vec<&WireStatus>) = idle.into_iter().partition(|w| w.landed);
+        if !landed.is_empty() {
+            // Without the look, say so; the removal looks for itself.
+            let but = match landed.iter().any(|w| w.unchecked) {
+                true => "not looked at for uncommitted files; `xt gc --landed` removes those that have none and are not in use",
+                false => "`xt gc --landed` removes those not in use",
+            };
+            out.push_str(&format!("Landed ({}): {} ({but}).\n", landed.len(), names(&landed, 6)));
+        }
+        if !unused.is_empty() {
+            out.push_str(&format!("Without changes ({}): {}.\n", unused.len(), names(&unused, 6)));
+        }
+        if report.wires.is_empty() {
+            out.push_str("No wires yet.\n");
+        }
+    }
+    let now = now_unix();
+    if let Some(last) = &report.last_plug {
+        // In full when it is this wire's own and something went wrong.
+        let own_failure = last.state != "landed" && me.is_some_and(|w| w.name == last.wire);
+        let when = crate::checks::ago(now.saturating_sub(last.when_unix));
+        out.push_str(&match (own_failure, last.state.as_str()) {
+            (true, _) => crate::checks::describe_last(last, &report.last_plug_evidence, now),
+            (_, "landed") => format!(
+                "Last plug: wire {} landed as {}, {when} ago.\n",
+                last.wire,
+                &last.commit[..last.commit.len().min(10)]
+            ),
+            _ => format!("Last plug: wire {} did not land, {when} ago.\n", last.wire),
+        });
+    }
+    match &report.last_trunk_check {
+        Some(run) if !run.passed => out.push_str(&crate::trunkcheck::describe(run, now)),
+        Some(run) => out.push_str(&format!(
+            "Trunk checks passed on {}, {} ago.\n",
+            &run.commit[..run.commit.len().min(10)],
+            crate::checks::ago(now.saturating_sub(run.when_unix))
+        )),
+        None => {}
+    }
+    if let Some(space) = &report.volume {
+        for line in crate::volume::status_advice(space) {
+            out.push_str(&format!("Disk: {line}\n"));
+        }
+    }
+    if let Some(n) = report.open_tasks.filter(|n| *n > 0) {
+        out.push_str(&format!("{n} open task(s): `xt task list`.\n"));
+    }
+    if let Some(u) = &report.update_available {
+        out.push_str(&format!("Update: Crosstalk {} is available (running {}): `xt update`.\n", u.latest, u.current));
+    }
+    out
+}
+
+/// The whole short view: [`brief`], and the queues and locks while there are any.
+pub fn short(repo: &Repo, cwd: &Path, quick: bool) -> Result<String> {
+    let mut out = brief(&gather_brief(repo, cwd, quick)?);
+    out.push_str(&crate::slots::describe(repo));
+    out.push_str(&crate::plug::describe_queue(repo, false));
+    out.push_str(&crate::slots::describe_locks(repo));
+    out.push_str("More: `xt status --all` (every wire in full, seeds, storage).\n");
+    Ok(out)
+}
+
+pub fn render(report: &Report, all: bool) -> String {
+    let mut out = disk_alarm(report);
     out.push_str(match report.tier {
         Tier::Shared => "Storage: SHARED. Wires share blocks with their base.\n",
         Tier::Plain => "Storage: PLAIN. Every wire is a full copy; `xt doctor` explains why.\n",
@@ -434,22 +676,7 @@ pub fn render(report: &Report, all: bool) -> String {
         out.push_str("No wires yet. `xt wire new <name>` makes one.\n");
     }
     for (depth, w) in grouped(&report.wires) {
-        let work = match (w.uncommitted, &w.refused) {
-            (_, Some(_)) => "GIT REFUSES IT".to_string(),
-            (0, None) => "clean".to_string(),
-            (n, None) => format!("{n} uncommitted"),
-        };
-        let versus = match (w.ahead, w.behind) {
-            (0, 0) => "level with trunk".to_string(),
-            (a, 0) => format!("{a} ahead of trunk"),
-            (0, b) => format!("{b} behind trunk"),
-            (a, b) => format!("{a} ahead, {b} behind trunk"),
-        };
-        let age = match w.age_days {
-            0 => "today".to_string(),
-            1 => "1 day old".to_string(),
-            n => format!("{n} days old"),
-        };
+        let (work, versus, age) = (work(w), versus(w), age(w));
         let fate = match (w.landed, w.queued, w.removable, &w.ready) {
             (_, true, _, _) => "  landed, goes when nothing uses it",
             (true, _, true, _) => "  landed, removable",

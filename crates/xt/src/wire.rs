@@ -718,6 +718,7 @@ pub fn create(repo: &Repo, name: &str, from: Option<&str>, verify: bool, full: b
         scratch: Vec::new(),
         ready: None,
         seeded: None,
+        no_seed: purpose.no_seed,
     };
     crate::seed::mark(&mut record, &seeded);
     if let Some(author) = &record.author {
@@ -1724,6 +1725,7 @@ pub fn adopt(repo: &Repo, path: &Path) -> Result<WireRecord> {
         scratch: Vec::new(),
         ready: None,
         seeded: None,
+        no_seed: false,
     };
     repo.save_record(&record)?;
     Ok(record)
@@ -1898,6 +1900,7 @@ pub fn migrate(repo: &Repo, name: &str, keep: &[String], dry_run: bool) -> Resul
         scratch: rec.scratch.clone(),
         ready: None,
         seeded: rec.seeded.clone(),
+        no_seed: false,
     };
     crate::seed::mark(&mut record, &seeded);
     if let Some(author) = &record.author {

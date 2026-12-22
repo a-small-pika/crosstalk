@@ -120,7 +120,7 @@ pub fn report(repo: &Repo, replay: bool) -> serde_json::Value {
             "job_io_bytes_p95":percentile(jobs.iter().map(|j|j.io_bytes).filter(|n|*n>0).collect(),95)},
         "warm":{"predicted_reuse":jobs.iter().filter(|j|j.reused).count(),"estimated_seconds_saved":savings},
         "landed_last_hour":records.iter().filter(|r|r.state=="landed" && crate::repo::now_unix().saturating_sub(r.when_unix)<=3600).count(),
-        "plug_phase_ms":{"samples":phases.len(),"queue":phases.iter().map(|p|p.queue_ms).sum::<u64>(),"prep":phases.iter().map(|p|p.preparation_ms).sum::<u64>(),"slots":phases.iter().map(|p|p.slot_wait_ms).sum::<u64>(),"checks":phases.iter().map(|p|p.checks_ms).sum::<u64>(),"landing":phases.iter().map(|p|p.landing_ms).sum::<u64>()}
+        "plug_phase_ms":{"samples":phases.len(),"queue":phases.iter().map(|p|p.queue_ms).sum::<u64>(),"prep":phases.iter().map(|p|p.preparation_ms).sum::<u64>(),"slots":phases.iter().map(|p|p.slot_wait_ms).sum::<u64>(),"checks":phases.iter().map(|p|p.checks_ms).sum::<u64>(),"save":phases.iter().map(|p|p.save_ms).sum::<u64>(),"median_save":percentile(phases.iter().filter(|p|p.saved_files+p.saved_unchanged>0).map(|p|p.save_ms).collect(),50),"landing":phases.iter().map(|p|p.landing_ms).sum::<u64>()}
     });
     if replay {
         r["replay"] = crate::slots::replay(&past);

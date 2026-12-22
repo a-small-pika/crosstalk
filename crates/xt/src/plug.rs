@@ -1134,6 +1134,9 @@ pub struct Entry {
     started: Option<u64>,
     pub stage: String,
     pub eta_secs: Option<u64>,
+    /// When it should be done, in seconds from now, as far as can be told.
+    #[serde(default)]
+    pub done_secs: Option<u64>,
 }
 
 fn line(repo: &Repo) -> Vec<(String, Entry)> {
@@ -1168,9 +1171,11 @@ pub fn queue(repo: &Repo) -> Vec<Entry> {
         let ran = row.started.map_or(0, |s| now_unix().saturating_sub(s));
         if let Some(end) = row.expected_end {
             eta = end.checked_sub(now_unix()).filter(|s| *s > 0);
+            row.done_secs = eta;
             continue;
         }
         eta = eta.zip(typical).and_then(|(e, t)| (t > ran).then(|| e.saturating_add(t - ran)));
+        row.done_secs = eta;
     }
     rows.into_iter().map(|(_, e)| e).collect()
 }
@@ -1196,13 +1201,34 @@ impl Entry {
 pub fn describe_queue(repo: &Repo, include_empty: bool) -> String {
     let rows = queue(repo);
     if rows.is_empty() {
-        return if include_empty { "Plug queue empty.\n".into() } else { String::new() };
+        return match include_empty {
+            true => "Plug queue empty: nothing to wait for. `xt plug` starts at once and returns when it is done.\n".into(),
+            false => String::new(),
+        };
     }
     let mut out = String::from("Plug queue (in order)\n");
     for (i, row) in rows.iter().enumerate() {
         out.push_str(&format!("  {}\n", row.describe(i)));
     }
     out
+}
+
+/// The last line of the queue view: when to come back. About `me`'s own plug
+/// when it is in the line, else about a plug started now.
+pub fn outlook(rows: &[Entry], me: Option<&str>) -> String {
+    let Some(last) = rows.last() else { return String::new() };
+    let mine = rows.iter().find(|r| me == Some(r.wire.as_str()));
+    match (mine, mine.unwrap_or(last).done_secs) {
+        (Some(_), Some(n)) => format!("Yours should be done in about {}: come back then.\n", slots::span(n.max(1))),
+        (None, Some(n)) => format!(
+            "A plug started now would have its turn in about {}. Start it and it waits by itself, or come back then.\n",
+            slots::span(n.max(1))
+        ),
+        (Some(_), None) => {
+            "No telling when yours will be done: `xt plug` returns by itself, so there is no need to look.\n".into()
+        }
+        (None, None) => "A plug started now waits its turn by itself: there is no need to look again.\n".into(),
+    }
 }
 
 // Keep the ticket until the real plug lock is released. The merge below
@@ -1259,6 +1285,7 @@ impl Turn {
             started: None,
             stage: "waiting".into(),
             eta_secs: None,
+            done_secs: None,
         };
         let ticket = {
             let _join = slots::acquire_quiet(repo, ".plug-join")?;
@@ -1759,8 +1786,9 @@ fn in_lane(job: &Job, lane: &Path, commit: Option<&str>, made: Option<&wire::Mat
         if let Ok(saved) = cargo::save(repo, lane, Some(source), Some(&progress)) {
             phases.saved_files = saved.stats.files;
             phases.saved_bytes = saved.stats.bytes;
+            phases.saved_unchanged = saved.unchanged;
             for old in crate::gc::old_goldens(repo) {
-                let _ = fs::remove_dir_all(old);
+                cargo::remove_saved(repo, &old);
             }
         }
     }

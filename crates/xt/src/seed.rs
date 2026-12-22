@@ -491,6 +491,7 @@ pub fn mark(rec: &mut WireRecord, seeded: &Seeded) {
     if seeded.roots.is_empty() {
         return;
     }
+    rec.no_seed = false;
     let mark = rec.seeded.get_or_insert_with(|| Mark { at_ms: seeded.started_ms, roots: Vec::new() });
     for root in &seeded.roots {
         if !mark.roots.contains(root) {

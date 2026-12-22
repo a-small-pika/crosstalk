@@ -840,6 +840,52 @@ pub(crate) fn predictions(
         .collect()
 }
 
+/// The last line of the queue view: when to come back, so that nobody looks
+/// again before then. About `me`'s own build when it has one here, else
+/// about a build started now.
+pub fn outlook(repo: &Repo, me: Option<&str>) -> String {
+    let (busy, line) = snapshot(repo);
+    outlook_of(&busy, &line, &history(repo), repo.build_slots(), me, now_unix())
+}
+
+fn outlook_of(
+    busy: &[Job], line: &[(String, Job)], past: &[Past], count: usize, me: Option<&str>, now: u64,
+) -> String {
+    if busy.is_empty() && line.is_empty() {
+        return "Nothing to wait for: `xt build` starts at once and returns when its command is done.\n".into();
+    }
+    // Upkeep and warm-ups of the wire's slot are not what it waits for.
+    let mine = |job: &Job| me.is_some_and(|me| job.who == me);
+    let load = load_of(busy);
+    let done = |n: u64| format!("Yours should be done in about {}: come back then.\n", span(n.max(1)));
+    if let Some(job) = busy.iter().find(|j| mine(j)) {
+        let ran = now.saturating_sub(job.since);
+        let left = usual(past, job, load).map(|u| u.secs.saturating_sub(ran)).filter(|n| *n > 0);
+        return match left.or_else(|| typical_left(past, job, ran)) {
+            Some(n) => done(n),
+            None => "No telling when yours will be done: its command returns by itself, so there is no need to look.\n".into(),
+        };
+    }
+    let mut forecast = Forecast::new(busy, count, past, now);
+    for (_, job) in line {
+        let est = usual(past, job, if job.exclusive { 1 } else { load });
+        let start = forecast.typical.start(job.exclusive).map(|s| s.0);
+        let takes = est.map(|u| u.secs).or_else(|| typical_left(past, job, 0));
+        if let (true, Some(start), Some(takes)) = (mine(job), start, takes) {
+            return done(start.saturating_add(takes));
+        }
+        forecast.next(job, est, past);
+    }
+    match forecast.typical.start(false).map(|s| s.0) {
+        Some(0) if line.is_empty() => "A slot is free: a build started now runs at once.\n".into(),
+        Some(n) => format!(
+            "A build started now would run in about {}. Start it and it waits by itself, or come back then.\n",
+            span(n.max(1))
+        ),
+        None => "A build started now waits its turn by itself: there is no need to look again.\n".into(),
+    }
+}
+
 fn estimate_wait(busy: &[Job], line: &[(String, Job)], ticket_name: &str, count: usize, past: &[Past]) -> Option<String> {
     let mut forecast = Forecast::new(busy, count, past, now_unix());
     for (name, job) in line {
@@ -1388,6 +1434,27 @@ pub fn acquire_quiet(repo: &Repo, name: &str) -> Result<Named> {
     let file = open(repo.state.join("locks").join(format!("{name}.lock")))?;
     file.lock().with_context(|| format!("waiting for lock `{name}`"))?;
     Ok(Named { _lock: file, note: None })
+}
+
+/// A share of a quiet lock, for whoever only reads what its holder changes.
+pub fn share_quiet(repo: &Repo, name: &str) -> Result<Named> {
+    let file = open(repo.state.join("locks").join(format!("{name}.lock")))?;
+    file.lock_shared().with_context(|| format!("waiting for lock `{name}`"))?;
+    Ok(Named { _lock: file, note: None })
+}
+
+/// As [`acquire_quiet`], giving up after `limit`.
+pub fn wait_quiet(repo: &Repo, name: &str, limit: Duration) -> Result<Option<Named>> {
+    let began = std::time::Instant::now();
+    loop {
+        if let Some(held) = try_quiet(repo, name)? {
+            return Ok(Some(held));
+        }
+        if began.elapsed() >= limit {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// Non-blocking counterpart to acquire_quiet. Internal names retain dots and plus signs.

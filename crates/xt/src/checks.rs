@@ -370,6 +370,8 @@ pub struct Phases {
     pub advance_ms: u64,
     pub saved_files: u64,
     pub saved_bytes: u64,
+    /// Files of the build output that the last save had already.
+    pub saved_unchanged: u64,
     pub landing_ms: u64,
 }
 

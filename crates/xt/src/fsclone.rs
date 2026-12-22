@@ -408,6 +408,8 @@ struct Tally<'a> {
     shared_files: AtomicU64,
     shared_bytes: AtomicU64,
     linked_files: AtomicU64,
+    same: AtomicU64,
+    removed: AtomicU64,
     failed: std::sync::atomic::AtomicBool,
     error: std::sync::Mutex<Option<io::Error>>,
 }
@@ -417,6 +419,41 @@ impl Tally<'_> {
         self.failed.store(true, Ordering::Relaxed);
         let mut slot = self.error.lock().unwrap_or_else(|p| p.into_inner());
         slot.get_or_insert(e);
+    }
+
+    fn count(&self, how: Method, len: u64) {
+        let files = self.files.fetch_add(1, Ordering::Relaxed) + 1;
+        let bytes = self.bytes.fetch_add(len, Ordering::Relaxed) + len;
+        if let Some(report) = self.report {
+            report(files, bytes);
+        }
+        match how {
+            Method::Shared => {
+                self.shared_files.fetch_add(1, Ordering::Relaxed);
+                self.shared_bytes.fetch_add(len, Ordering::Relaxed);
+            }
+            Method::Linked => {
+                self.linked_files.fetch_add(1, Ordering::Relaxed);
+            }
+            Method::Copied => {}
+        }
+    }
+
+    /// The totals, with the files left as they were and those deleted, or
+    /// the first error.
+    fn done(self) -> io::Result<(TreeStats, u64, u64)> {
+        if let Some(e) = self.error.into_inner().unwrap_or_else(|p| p.into_inner()) {
+            return Err(e);
+        }
+        let stats = TreeStats {
+            files: self.files.into_inner(),
+            dirs: self.dirs.into_inner(),
+            bytes: self.bytes.into_inner(),
+            shared_files: self.shared_files.into_inner(),
+            shared_bytes: self.shared_bytes.into_inner(),
+            linked_files: self.linked_files.into_inner(),
+        };
+        Ok((stats, self.same.into_inner(), self.removed.into_inner()))
     }
 }
 
@@ -487,23 +524,7 @@ fn clone_dir<'s>(
             return;
         }
         match cloner.clone_file(from, to) {
-            Ok(how) => {
-                let files = tally.files.fetch_add(1, Ordering::Relaxed) + 1;
-                let bytes = tally.bytes.fetch_add(*len, Ordering::Relaxed) + len;
-                if let Some(report) = tally.report {
-                    report(files, bytes);
-                }
-                match how {
-                    Method::Shared => {
-                        tally.shared_files.fetch_add(1, Ordering::Relaxed);
-                        tally.shared_bytes.fetch_add(*len, Ordering::Relaxed);
-                    }
-                    Method::Linked => {
-                        tally.linked_files.fetch_add(1, Ordering::Relaxed);
-                    }
-                    Method::Copied => {}
-                }
-            }
+            Ok(how) => tally.count(how, *len),
             Err(e) => tally.fail(io::Error::new(e.kind(), format!("{} -> {}: {e}", from.display(), to.display()))),
         }
     };
@@ -530,17 +551,146 @@ pub fn clone_reporting(
     fs::create_dir_all(dst)?;
     let tally = Tally { report, ..Default::default() };
     rayon::scope(|scope| clone_dir(scope, src, dst, PathBuf::new(), cloner, keep, &tally));
-    if let Some(e) = tally.error.lock().unwrap_or_else(|p| p.into_inner()).take() {
-        return Err(e);
+    tally.done().map(|(stats, _, _)| stats)
+}
+
+/// What [`mirror`] did.
+pub struct Mirrored {
+    /// The files that were new or had changed.
+    pub cloned: TreeStats,
+    pub same: u64,
+    pub removed: u64,
+}
+
+/// Make `dst` hold what `src` holds: clone what is new or has another size or
+/// time, delete what is gone, and leave the rest. The entries `own` names in
+/// `dst` itself are the caller's, and are neither copied nor deleted.
+///
+/// `dst` is not whole until this returns without an error, so nobody may read
+/// it meanwhile.
+pub fn mirror(
+    src: &Path, dst: &Path, cloner: &Cloner, keep: Keep, own: &[&str], report: Option<Progress>,
+) -> io::Result<Mirrored> {
+    let tally = Tally { report, ..Default::default() };
+    let job = Mirror { src, dst, cloner, keep, own, tally: &tally };
+    rayon::scope(|scope| mirror_dir(scope, &job, PathBuf::new()));
+    let (cloned, same, removed) = tally.done()?;
+    Ok(Mirrored { cloned, same, removed })
+}
+
+struct Mirror<'a> {
+    src: &'a Path,
+    dst: &'a Path,
+    cloner: &'a Cloner,
+    keep: Keep<'a>,
+    own: &'a [&'a str],
+    tally: &'a Tally<'a>,
+}
+
+fn delete(path: &Path, is_dir: bool) -> io::Result<()> {
+    if is_dir {
+        return fs::remove_dir_all(path);
     }
-    Ok(TreeStats {
-        files: tally.files.into_inner(),
-        dirs: tally.dirs.into_inner(),
-        bytes: tally.bytes.into_inner(),
-        shared_files: tally.shared_files.into_inner(),
-        shared_bytes: tally.shared_bytes.into_inner(),
-        linked_files: tally.linked_files.into_inner(),
-    })
+    match fs::remove_file(path) {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            // A read-only file has to be opened up first on Windows.
+            let mut rights = fs::metadata(path)?.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            rights.set_readonly(false);
+            fs::set_permissions(path, rights)?;
+            fs::remove_file(path)
+        }
+        other => other,
+    }
+}
+
+fn mirror_dir<'s>(scope: &rayon::Scope<'s>, job: &'s Mirror<'s>, rel: PathBuf) {
+    let tally = job.tally;
+    if tally.failed.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Err(e) = mirror_entries(scope, job, &rel) {
+        tally.fail(io::Error::new(e.kind(), format!("{}: {e}", job.src.join(&rel).display())));
+    }
+}
+
+fn mirror_entries<'s>(scope: &rayon::Scope<'s>, job: &'s Mirror<'s>, rel: &Path) -> io::Result<()> {
+    let tally = job.tally;
+    let mine = |name: &std::ffi::OsStr| rel.as_os_str().is_empty() && job.own.iter().any(|o| name == *o);
+    // On Windows the size and time come with the folder listing.
+    let mut there = std::collections::HashMap::new();
+    for entry in fs::read_dir(job.dst.join(rel))? {
+        let entry = entry?;
+        if !mine(&entry.file_name()) {
+            let (kind, meta) = (entry.file_type()?, entry.metadata()?);
+            there.insert(entry.file_name(), (kind, meta.len(), meta.modified().ok()));
+        }
+    }
+    let (mut dirs, mut files) = (Vec::new(), Vec::new());
+    for entry in fs::read_dir(job.src.join(rel))? {
+        let entry = entry?;
+        let (name, kind) = (entry.file_name(), entry.file_type()?);
+        let child = rel.join(&name);
+        if mine(&name) || !(kind.is_dir() || kind.is_file()) || !(job.keep)(&child, kind.is_dir()) {
+            continue;
+        }
+        let old = match there.get(&name) {
+            Some((old, _, _)) if *old != kind => None,
+            _ => there.remove(&name),
+        };
+        if kind.is_dir() {
+            dirs.push((child, old.is_some()));
+        } else {
+            let meta = entry.metadata()?;
+            let alike = old.as_ref().is_some_and(|(_, len, when)| *len == meta.len() && when.is_some() && *when == meta.modified().ok());
+            files.push((child, meta.len(), old.is_some(), alike));
+        }
+    }
+    // First what is gone or has become something else: on Windows a name that
+    // only changed its capitals is the same file.
+    for (name, (kind, _, _)) in there {
+        delete(&job.dst.join(rel).join(name), kind.is_dir())?;
+        tally.removed.fetch_add(1, Ordering::Relaxed);
+    }
+    for (child, exists) in dirs {
+        if !exists {
+            fs::create_dir(job.dst.join(&child))?;
+            tally.dirs.fetch_add(1, Ordering::Relaxed);
+        }
+        scope.spawn(move |s| mirror_dir(s, job, child));
+    }
+    let one = |(child, len, exists, alike): &(PathBuf, u64, bool, bool)| -> io::Result<()> {
+        if tally.failed.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let (from, to) = (job.src.join(child), job.dst.join(child));
+        if *alike {
+            // The listing of a file with a second name (Cargo gives programs
+            // two) can be older than the file: ask the file itself.
+            let now = fs::metadata(&from)?;
+            if now.len() == *len && now.modified().ok() == fs::symlink_metadata(&to)?.modified().ok() {
+                tally.same.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            }
+        }
+        if *exists {
+            delete(&to, false)?;
+        }
+        let how = job.cloner.clone_file(&from, &to)?;
+        tally.count(how, fs::metadata(&to)?.len());
+        Ok(())
+    };
+    let told = |file: &(PathBuf, u64, bool, bool)| {
+        if let Err(e) = one(file) {
+            tally.fail(io::Error::new(e.kind(), format!("{}: {e}", job.src.join(&file.0).display())));
+        }
+    };
+    if files.len() > 48 {
+        files.par_iter().for_each(told);
+    } else {
+        files.iter().for_each(told);
+    }
+    Ok(())
 }
 
 /// What one file's blocks are, as the volume says.
@@ -713,5 +863,59 @@ mod tests {
         // Clusters 100-113, 300-304 and 500; files 7 and 9 once each.
         assert_eq!(a.bytes(), (14 + 5 + 1) * 4096 + 4096 + 8192);
         assert_eq!(Shared::default().bytes(), 0);
+    }
+
+    #[test]
+    fn a_mirror_touches_only_what_differs() {
+        let root = std::env::temp_dir().join(format!("xt-mirror-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (src, dst) = (root.join("src"), root.join("dst"));
+        let put = |path: PathBuf, text: &str| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        };
+        for (file, text) in
+            [("same", "1"), ("edited", "old"), ("gone", "x"), ("deep/a/b", "1"), ("dead/c", "1"), ("turns", "file"), ("Name", "1")]
+        {
+            put(src.join(file), text);
+        }
+        put(src.join("skip/me"), "1");
+        let cloner = Cloner::for_paths(&src, &root);
+        let keep = |rel: &Path, _: bool| rel != Path::new("skip");
+        clone_tree(&src, &dst, &cloner, &keep).unwrap();
+        put(dst.join("note"), "ours");
+        let again = mirror(&src, &dst, &cloner, &keep, &["note"], None).unwrap();
+        assert_eq!((again.cloned.files, again.same, again.removed), (0, 7, 0));
+        // The same size, another time; and a read-only copy to replace.
+        fs::write(src.join("edited"), "new").unwrap();
+        let when = fs::metadata(dst.join("edited")).unwrap().modified().unwrap();
+        let later = when + std::time::Duration::from_millis(5);
+        OpenOptions::new().write(true).open(src.join("edited")).unwrap().set_modified(later).unwrap();
+        let mut rights = fs::metadata(dst.join("edited")).unwrap().permissions();
+        rights.set_readonly(true);
+        fs::set_permissions(dst.join("edited"), rights).unwrap();
+        fs::remove_file(src.join("gone")).unwrap();
+        fs::remove_dir_all(src.join("dead")).unwrap();
+        fs::remove_file(src.join("turns")).unwrap();
+        put(src.join("turns/into/a/folder"), "1");
+        fs::rename(src.join("Name"), src.join("name")).unwrap();
+        // A second name for a program, written through the first one.
+        fs::hard_link(src.join("same"), src.join("deep/twin")).unwrap();
+        let done = mirror(&src, &dst, &cloner, &keep, &["note"], None).unwrap();
+        assert_eq!((done.cloned.files, done.same, done.removed), (4, 2, 4));
+        assert_eq!(fs::read_to_string(dst.join("edited")).unwrap(), "new");
+        assert_eq!(fs::read_to_string(dst.join("note")).unwrap(), "ours");
+        assert!(dst.join("turns/into/a/folder").is_file() && !dst.join("gone").exists() && !dst.join("dead").exists());
+        assert!(!dst.join("skip").exists());
+        let names: Vec<_> = fs::read_dir(&dst).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert!(names.contains(&"name".into()) && !names.contains(&"Name".into()), "{names:?}");
+        let mut first = OpenOptions::new().write(true).truncate(true).open(src.join("same")).unwrap();
+        io::Write::write_all(&mut first, b"longer").unwrap();
+        drop(first);
+        mirror(&src, &dst, &cloner, &keep, &["note"], None).unwrap();
+        for file in ["same", "deep/twin"] {
+            assert_eq!(fs::read_to_string(dst.join(file)).unwrap(), "longer", "{file}");
+        }
+        fs::remove_dir_all(&root).unwrap();
     }
 }

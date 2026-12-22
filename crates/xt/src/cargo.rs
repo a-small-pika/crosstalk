@@ -80,6 +80,15 @@ const BUILT_FROM: &str = "xt-built-from.txt";
 /// The times of the lane's files that differed from its base when the output
 /// was saved: one `<nanoseconds since 1970>\t<path>` per line.
 const FILE_TIMES: &str = "xt-file-times.txt";
+/// There while a saved build output is being brought up to date. One that has
+/// it and whose lock is free was left half done, and must not be used.
+const UPDATING: &str = "xt-updating.txt";
+/// The files in a saved build output that are Crosstalk's.
+const NOTES: [&str; 4] = [BUILT_AT, BUILT_FROM, FILE_TIMES, UPDATING];
+/// How long a landing waits for wires that are copying the saved output. It
+/// then lands without saving: the lane keeps its own output, and the next
+/// landing saves.
+const LANDING_WAITS: Duration = Duration::from_secs(10);
 /// Added to the key of output that was saved from anywhere but the gate lane.
 const BY_HAND: &str = ".wire";
 
@@ -96,8 +105,33 @@ fn is_lane(repo: &Repo, dir: &Path) -> bool {
 #[derive(Serialize)]
 pub struct Saved {
     pub key: String,
+    /// The files that were copied.
     pub stats: TreeStats,
+    /// Files that the last save had already, unchanged.
+    pub unchanged: u64,
+    /// Files and folders the last save had that are gone.
+    pub removed: u64,
+    /// Nothing was saved: new wires were copying the last save.
+    pub skipped: bool,
     pub ms: u64,
+}
+
+/// The lock on one saved build output: shared by those who copy it, held
+/// alone by whoever changes it.
+fn lock_name(saved: &Path) -> String {
+    format!("gold-{}", saved.file_name().unwrap_or_default().to_string_lossy())
+}
+
+fn usable(saved: &Path) -> bool {
+    saved.join(BUILT_AT).is_file() && !saved.join(UPDATING).exists()
+}
+
+/// Delete a saved build output, unless a new wire is copying it.
+pub fn remove_saved(repo: &Repo, saved: &Path) -> bool {
+    match crate::slots::try_quiet(repo, &lock_name(saved)) {
+        Ok(Some(_held)) => fs::remove_dir_all(saved).is_ok(),
+        _ => false,
+    }
 }
 
 fn nanos(t: SystemTime) -> u128 {
@@ -120,6 +154,10 @@ pub struct LaneSource<'a> {
 
 /// Save `from/target` as the golden for its lockfile and compiler. A gate
 /// lane says what it was built from; anything else is asked for its commit.
+///
+/// A landing changes few files of a large `target`, often none, so the last
+/// save is brought up to date where there is one: comparing 57,600 files
+/// takes a second or two, where cloning them all took 45 s of every landing.
 pub fn save(repo: &Repo, from: &Path, lane: Option<LaneSource>, report: Option<fsclone::Progress>) -> Result<Saved> {
     let started = Instant::now();
     let target = from.join("target");
@@ -128,36 +166,77 @@ pub fn save(repo: &Repo, from: &Path, lane: Option<LaneSource>, report: Option<f
     }
     let key = key(repo, from)?.with_context(|| format!("{} has no Cargo.lock", from.display()))?;
     // Output saved by hand goes beside the lane's, never over it.
-    let name = if lane.is_some() || is_lane(repo, from) { key.clone() } else { format!("{key}{BY_HAND}") };
+    let lane_kind = lane.is_some() || is_lane(repo, from);
+    let name = if lane_kind { key.clone() } else { format!("{key}{BY_HAND}") };
     let root = gold_dir(repo);
     fs::create_dir_all(&root)?;
-    let staging = root.join(format!("{name}.tmp{}", std::process::id()));
-    if staging.exists() {
-        fs::remove_dir_all(&staging)?;
-    }
+    let dest = root.join(&name);
     let cloner = Cloner::for_paths(&target, &root);
     // Incremental state is good only at the path it was built at: rustc
     // throws it away anywhere else. The gate lane is always at the same
     // path, so its own is kept, and its next plug compiles only what changed.
-    let lane_kind = lane.is_some() || is_lane(repo, from);
+    // Notes of an earlier save may have come along inside `target`.
     let keep = move |rel: &Path, is_dir: bool| {
-        lane_kind || !(is_dir && rel.file_name().map(|n| n == "incremental").unwrap_or(false))
+        (lane_kind || !(is_dir && rel.file_name().is_some_and(|n| n == "incremental")))
+            && !NOTES.iter().any(|n| rel == Path::new(n))
     };
-    let stats = match fsclone::clone_reporting(&target, &staging, &cloner, &keep, report) {
-        Ok(s) => s,
+    let ms = || started.elapsed().as_millis() as u64;
+    let limit = if lane.is_some() { LANDING_WAITS } else { Duration::from_secs(600) };
+    let lock = lock_name(&dest);
+    let Some(held) = crate::slots::wait_quiet(repo, &lock, limit)? else {
+        return Ok(Saved { key, stats: TreeStats::default(), unchanged: 0, removed: 0, skipped: true, ms: ms() });
+    };
+    if usable(&dest) {
+        let update = || -> Result<fsclone::Mirrored> {
+            fs::write(dest.join(UPDATING), b"")?;
+            let done = fsclone::mirror(&target, &dest, &cloner, &keep, &NOTES, report)?;
+            write_notes(repo, from, &dest, lane.as_ref())?;
+            fs::remove_file(dest.join(UPDATING))?;
+            Ok(done)
+        };
+        match update() {
+            Ok(done) => {
+                return Ok(Saved { key, stats: done.cloned, unchanged: done.same, removed: done.removed, skipped: false, ms: ms() })
+            }
+            Err(e) => eprintln!("crosstalk: the saved build output could not be brought up to date ({e:#}); saving it whole"),
+        }
+    }
+    // None yet, or one that was left half done: made whole beside its place.
+    if dest.exists() {
+        fs::remove_dir_all(&dest)?;
+    }
+    drop(held);
+    let staging = root.join(format!("{name}.tmp{}", std::process::id()));
+    if staging.exists() {
+        fs::remove_dir_all(&staging)?;
+    }
+    let whole = || -> Result<TreeStats> {
+        let stats = fsclone::clone_reporting(&target, &staging, &cloner, &keep, report)?;
+        write_notes(repo, from, &staging, lane.as_ref())?;
+        let _held = crate::slots::acquire_quiet(repo, &lock)?;
+        if dest.exists() {
+            fs::remove_dir_all(&dest)?;
+        }
+        fs::rename(&staging, &dest)?;
+        Ok(stats)
+    };
+    match whole() {
+        Ok(stats) => Ok(Saved { key, stats, unchanged: 0, removed: 0, skipped: false, ms: ms() }),
         Err(e) => {
             let _ = fs::remove_dir_all(&staging);
-            return Err(e).context("saving the build output");
+            Err(e).context("saving the build output")
         }
-    };
-    // Where it was built: output is only fully valid again at that path.
-    fs::write(staging.join(BUILT_AT), from.to_string_lossy().as_bytes())?;
-    // Notes of an earlier save may have come along inside `target`.
-    let _ = fs::remove_file(staging.join(BUILT_FROM));
-    let _ = fs::remove_file(staging.join(FILE_TIMES));
-    match &lane {
+    }
+}
+
+/// Say in `saved` where its output was built, from what, and the times of the
+/// files it was built from.
+fn write_notes(repo: &Repo, from: &Path, saved: &Path, lane: Option<&LaneSource>) -> Result<()> {
+    let _ = fs::remove_file(saved.join(BUILT_FROM));
+    let _ = fs::remove_file(saved.join(FILE_TIMES));
+    match lane {
         Some(source) => {
-            fs::write(staging.join(BUILT_FROM), source.commit)?;
+            fs::write(saved.join(BUILT_FROM), source.commit)?;
             // Every file the lane wrote itself, with the time it has now.
             let mut times = String::new();
             for file in differing(repo, source.base, source.commit).unwrap_or_default() {
@@ -165,20 +244,18 @@ pub fn save(repo: &Repo, from: &Path, lane: Option<LaneSource>, report: Option<f
                     times.push_str(&format!("{}\t{file}\n", nanos(when)));
                 }
             }
-            fs::write(staging.join(FILE_TIMES), times)?;
+            fs::write(saved.join(FILE_TIMES), times)?;
         }
         None => {
             if let Ok(head) = crate::git::git(from, ["rev-parse", "HEAD"]) {
-                fs::write(staging.join(BUILT_FROM), head)?;
+                fs::write(saved.join(BUILT_FROM), head)?;
             }
         }
     }
-    let dest = root.join(&name);
-    if dest.exists() {
-        fs::remove_dir_all(&dest)?;
-    }
-    fs::rename(&staging, &dest)?;
-    Ok(Saved { key, stats, ms: started.elapsed().as_millis() as u64 })
+    // Where it was built: output is only fully valid again at that path. Its
+    // own time says when the output was saved.
+    fs::write(saved.join(BUILT_AT), from.to_string_lossy().as_bytes())?;
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -314,14 +391,19 @@ pub fn restore(repo: &Repo, wire: &Path) -> Result<Option<Restored>> {
         found.sort_by_key(|d| std::cmp::Reverse(saved_unix(d)));
     }
     let target = wire.join("target");
-    let Some(gold) = found.into_iter().next().filter(|_| !target.exists()) else { return Ok(None) };
+    // Whoever brings one up to date does so in seconds, and is waited for.
+    let mut held = None;
+    let gold = found.into_iter().find(|gold| {
+        held = crate::slots::share_quiet(repo, &lock_name(gold)).ok();
+        held.is_some() && usable(gold)
+    });
+    let Some(gold) = gold.filter(|_| !target.exists()) else { return Ok(None) };
     let cloner = Cloner::for_paths(&gold, wire);
-    let notes = [BUILT_AT, BUILT_FROM, FILE_TIMES];
     // The lane's incremental state is no use anywhere but in the lane.
     let here_too = is_lane(repo, wire);
     let stats = fsclone::clone_tree(&gold, &target, &cloner, &|rel, is_dir| {
         let incremental = is_dir && rel.file_name().is_some_and(|n| n == "incremental");
-        !notes.iter().any(|n| rel == Path::new(n)) && (here_too || !incremental)
+        !NOTES.iter().any(|n| rel == Path::new(n)) && (here_too || !incremental)
     })?;
     let times: Vec<(String, SystemTime)> = fs::read_to_string(gold.join(FILE_TIMES))
         .unwrap_or_default()
@@ -335,12 +417,14 @@ pub fn restore(repo: &Repo, wire: &Path) -> Result<Option<Restored>> {
         })
         .collect();
     let (built_from, saved_unix) = (built_from(&gold), saved_unix(&gold));
+    let built_at = fs::read_to_string(gold.join(BUILT_AT));
+    drop(held);
     // Build output moved to another folder can call the workspace's own
     // crates fresh while they still hold the old folder's path, so those are
     // rebuilt. At the very folder it was built in, none of that applies and
     // Cargo's own freshness check is the right one: only what changed is
     // rebuilt. The gate lane is always at the same path for this reason.
-    let built_here = fs::read_to_string(gold.join(BUILT_AT))
+    let built_here = built_at
         .map(|at| crate::repo::same_path(Path::new(at.trim()), wire))
         .unwrap_or(false);
     if built_here && std::env::var_os("XT_COLD_CHECKS").is_none() {

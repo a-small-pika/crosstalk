@@ -892,7 +892,7 @@ fn status_compacts_seeds_and_flags_changed_inputs() {
     lab.ok(r, &args.iter().map(String::as_str).collect::<Vec<_>>());
     let wire = lab.wire("alpha");
     fs::write(wire.join("seed0/asset"), "my changed asset").unwrap();
-    let status = lab.ok(r, &["status"]);
+    let status = lab.ok(r, &["status", "--all"]);
     assert!(
         !status.contains("seed14") && status.contains("changed seeded") && status.contains("--verbose"),
         "{status}"
@@ -928,7 +928,8 @@ fn status_says_where_you_are_and_how_each_wire_stands() {
     let from_main = lab.ok(&lab.repo, &["status"]);
     assert!(from_main.contains("You are in: main folder"), "{from_main}");
     assert!(from_main.contains("1 uncommitted") && from_main.contains("1 ahead of trunk"), "{from_main}");
-    assert!(from_main.contains("1 other worktree(s)") && !from_main.contains("plain-worktree"), "{from_main}");
+    let more = lab.ok(&lab.repo, &["status", "--verbose"]);
+    assert!(more.contains("1 other worktree(s)") && !from_main.contains("other worktree"), "{more}");
     assert!(lab.ok(&lab.repo, &["status", "--all"]).contains("plain-worktree"));
     assert!(lab.ok(&wire, &["status"]).contains("You are in: wire alpha"));
 
@@ -936,6 +937,86 @@ fn status_says_where_you_are_and_how_each_wire_stands() {
     for field in ["\"here\"", "\"uncommitted\": 1", "\"ahead\": 1", "\"behind\": 0", "\"in_use\"", "\"others\""] {
         assert!(json.contains(field), "missing {field} in {json}");
     }
+}
+
+#[test]
+fn status_is_short_and_about_the_wire_it_is_asked_from() {
+    let lab = Lab::new("status-short");
+    fs::write(lab.repo.join(".gitignore"), "assets/\n").unwrap();
+    lab.commit_all(&lab.repo, "ignore assets");
+    fs::create_dir_all(lab.repo.join("assets")).unwrap();
+    fs::write(lab.repo.join("assets").join("level.bin"), "level").unwrap();
+    lab.ok(&lab.repo, &["init", "--seed", "assets", "--check", "git --version"]);
+    let light = |name: &str| {
+        lab.ok(&lab.repo, &["wire", "new", name, "--light", "--description", "Try the short status with a light wire until the test ends"]);
+        lab.repo.join(".claude").join("worktrees").join(name)
+    };
+    let (alpha, beta, gone) = (light("alpha"), light("beta"), light("gone"));
+
+    // Its own state, what it is for, and no word on seeds it was made without.
+    let status = lab.ok(&alpha, &["status"]);
+    assert!(status.starts_with("You are in: wire alpha (clean, level with trunk, today)\n  For: Try the short status"), "{status}");
+    assert!(!status.contains("seed list") && !status.contains("beta") && status.len() < 600, "{status}");
+    // `--all` has the rest, and a wire that wants its seeds is told.
+    assert!(lab.ok(&alpha, &["status", "--all"]).contains("Seed list"));
+    lab.ok(&alpha, &["wire", "seed"]);
+    fs::remove_dir_all(alpha.join("assets")).unwrap();
+    assert!(lab.ok(&alpha, &["status"]).contains("Lacks 1 path(s) of the seed list"));
+
+    // Another wire's work is one line; what waits for the owner says so.
+    append(&beta.join("src").join("lib.txt"), "two\n").unwrap();
+    lab.commit_all(&beta, "two");
+    lab.ok(&beta, &["wire", "ready", "the owner's review"]);
+    let status = lab.ok(&alpha, &["status"]);
+    assert!(status.contains("Other wires with commits to land: beta (1 ahead, READY)."), "{status}");
+    assert!(lab.ok(&beta, &["status"]).contains("Marked ready (the owner's review): new work goes in a new wire"));
+    assert!(lab.ok(&lab.repo, &["status"]).contains("READY (the owner's review)"));
+
+    // From the main folder, landed wires are one line, which does not claim
+    // to have looked for uncommitted files. One with new work is listed.
+    append(&gone.join("src").join("other.txt"), "more\n").unwrap();
+    lab.commit_all(&gone, "more");
+    lab.ok(&gone, &["plug", "--keep-wire"]);
+    let status = lab.ok(&lab.repo, &["status"]);
+    assert!(status.contains("Landed (1): gone (not looked at for uncommitted files;"), "{status}");
+    assert!(status.contains("Last plug: wire gone landed as") && status.contains("Wires with work (1):"), "{status}");
+    append(&gone.join("src").join("other.txt"), "again\n").unwrap();
+    lab.commit_all(&gone, "again");
+    assert!(lab.ok(&lab.repo, &["status"]).contains("Wires with work (2):"));
+}
+
+#[test]
+fn a_look_at_an_empty_queue_says_that_there_is_nothing_to_wait_for() {
+    use serde_json::json;
+    let lab = Lab::new("outlook");
+    lab.ok(&lab.repo, &["init", "--build-slots", "1"]);
+    let alpha = lab.wire("alpha");
+    let builds = lab.ok(&lab.repo, &["build", "--queue"]);
+    assert!(builds.contains("nobody waiting") && builds.contains("Nothing to wait for"), "{builds}");
+    assert!(lab.ok(&lab.repo, &["plug", "--queue"]).contains("nothing to wait for"));
+    let replies = mcp_calls(&lab.repo, &[("plug_queue", json!({})), ("build_queue", json!({}))]);
+    assert!(replies.iter().all(|(text, failed)| !failed && text.to_lowercase().contains("nothing to wait for")), "{replies:?}");
+
+    // Its own build, with a history to go by: one figure, and when to come back.
+    let wait = |n: u32| match cfg!(windows) {
+        true => vec!["build", "--here", "--", "ping", "-n", if n == 0 { "2" } else { "30" }, "127.0.0.1"],
+        false => vec!["build", "--here", "--", "sleep", if n == 0 { "1" } else { "29" }],
+    };
+    lab.ok(&alpha, &wait(0));
+    let mut busy = Command::new(env!("CARGO_BIN_EXE_xt"))
+        .current_dir(&alpha)
+        .args(wait(1))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    assert!(wait_for(20, || lab.ok(&lab.repo, &["build", "--queue"]).contains("1 of 1 in use")));
+    let mine = lab.ok(&alpha, &["build", "--queue"]);
+    assert!(mine.contains("Yours should be done in about") || mine.contains("No telling when yours will be done"), "{mine}");
+    let other = lab.ok(&lab.repo, &["build", "--queue"]);
+    assert!(other.contains("A build started now") && !other.contains("Yours"), "{other}");
+    let _ = busy.kill();
+    let _ = busy.wait();
 }
 
 /// Run one MCP session in `cwd`: send each message, return the replies in order.
@@ -997,7 +1078,34 @@ fn mcp_offers_every_tool_and_acts_on_a_named_wire_from_the_main_folder() {
     for word in ["status", "plug", "sync", "search", "task", "checkpoint", "xt build", "xt lock"] {
         assert!(told.contains(word), "the server's instructions do not mention {word}");
     }
+    // A client keeps the list in front of the model all session: only what
+    // agents use is on it, in few words.
     let tools = hello[1]["result"]["tools"].as_array().unwrap();
+    let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(
+        names,
+        [
+            "status", "wire_new", "wire_drop", "wire_seed", "own", "build", "plug", "plug_queue", "job", "sync",
+            "evidence_add", "artifact", "search", "task_list", "task_update", "health", "xt_cli"
+        ]
+    );
+    assert!(hello[1]["result"]["tools"].to_string().len() < 16_000 && told.len() < 2_500);
+    for t in tools {
+        let schema = &t["inputSchema"];
+        assert!(t["description"].as_str().unwrap().len() > 40 && schema["type"] == "object", "{t}");
+        // Each argument named is one the tool has, and each needed one is named.
+        let properties = schema["properties"].as_object().unwrap();
+        assert!(properties.values().all(|p| !p["type"].is_null()), "{t}");
+        assert!(schema["required"].as_array().is_none_or(|r| r.iter().all(|n| properties.contains_key(n.as_str().unwrap()))), "{t}");
+    }
+
+    // `--all-tools` lists one for every command.
+    let all = mcp_session_with(
+        &lab.repo,
+        &["mcp", "--all-tools"],
+        &[json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })],
+    );
+    let tools = all[0]["result"]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
@@ -1109,8 +1217,14 @@ fn agents_install_keeps_the_written_instructions_current() {
         assert!(section.contains(word), "the instructions do not mention {word}");
     }
     // The details are a command away, not always loaded.
-    let guide = lab.ok(&lab.repo, &["agents", "guide"]);
+    let topics = lab.ok(&lab.repo, &["agents", "guide"]);
+    assert!(topics.contains("xt agents guide builds") && topics.len() < 1500, "{topics}");
+    let guide = lab.ok(&lab.repo, &["agents", "guide", "all"]);
     assert!(guide.contains("xt task claim") && guide.contains("--stop-orphans"), "{guide}");
+    let removal = lab.ok(&lab.repo, &["agents", "guide", "removal"]);
+    assert!(removal.contains("--stop-orphans") && !removal.contains("xt task claim") && guide.contains(&removal), "{removal}");
+    let unknown = lab.xt(&lab.repo, &["agents", "guide", "nonsense"]);
+    assert!(!unknown.status.success() && text(&unknown).contains("builds"), "the topics are named: {}", text(&unknown));
 
     // Not written unless asked for.
     lab.ok(&lab.repo, &["agents", "install"]);
@@ -1131,7 +1245,7 @@ fn agents_install_keeps_the_written_instructions_current() {
 
 /// The line of `xt status` about one wire.
 fn status_line(lab: &Lab, name: &str) -> String {
-    let status = lab.ok(&lab.repo, &["status"]);
+    let status = lab.ok(&lab.repo, &["status", "--all"]);
     status.lines().find(|l| l.trim_start().starts_with(name)).unwrap_or_default().to_string()
 }
 
@@ -1170,7 +1284,7 @@ fn status_and_dry_run_see_use_anywhere_inside_a_wire() {
     assert_eq!(plan.status.code(), Some(4));
     let me = format!("pid {} ", std::process::id());
     assert!(text(&plan).contains(&me) && text(&plan).contains("holds README.md open"), "{}", text(&plan));
-    assert!(lab.ok(&lab.repo, &["status"]).contains("holds README.md open"), "status names it too");
+    assert!(lab.ok(&lab.repo, &["status", "--all"]).contains("holds README.md open"), "status names it too");
     assert!(!lab.xt(&lab.repo, &["wire", "drop", "alpha"]).status.success(), "the real removal agrees");
     drop(held);
 
@@ -1206,11 +1320,11 @@ fn status_does_not_count_the_command_that_asks() {
             .unwrap();
         text(&out)
     };
-    let status = piped("status");
+    let status = piped("status --all");
     assert!(status.contains("IN USE") && status.contains("-n 40 127.0.0.1"), "the other process is named: {status}");
     assert!(!status.contains("findstr") && !status.contains("cmd.exe"), "its own shell and pipe are not: {status}");
     stop(other);
-    let status = piped("status");
+    let status = piped("status --all");
     assert!(!status.contains("IN USE") && !status.contains("--stop-orphans"), "{status}");
     // The wire still cannot be removed from a shell that stands in it, and
     // the answer says that the shell is the asker's own.
@@ -1260,7 +1374,7 @@ fn a_window_that_only_shows_a_folder_is_named_as_harmless() {
 
     let line = status_line(&lab, "alpha");
     assert!(line.contains("OPEN IN A WINDOW") && !line.contains("IN USE"), "{line}");
-    let status = lab.ok(&lab.repo, &["status"]);
+    let status = lab.ok(&lab.repo, &["status", "--all"]);
     assert!(status.contains("Code.exe (an editor): holds src/ open") && status.contains("closing it is safe"), "{status}");
     assert!(!status.contains("which has ended") && !status.contains("--stop-orphans"), "{status}");
     let json = lab.ok(&lab.repo, &["status", "--json"]);
@@ -1899,7 +2013,7 @@ fn a_check_limited_to_paths_runs_only_when_they_change() {
     assert!(out.contains("`git --version` (") && out.contains("`git status --short` (") && !out.contains("Not run"), "{out}");
 
     // The record says what the last plug ran, to people and to programs.
-    let status = lab.ok(&lab.repo, &["status"]);
+    let status = lab.ok(&lab.repo, &["status", "--all"]);
     // In either order: a plug runs the quicker first, and both take about no time.
     let passed = status.lines().find(|l| l.starts_with("Last plug: wire code landed as")).unwrap_or_default();
     assert!(passed.contains("Passed: `") && passed.contains("`git --version` (") && passed.contains("`git status --short` ("), "{status}");
@@ -1922,7 +2036,7 @@ fn a_check_limited_to_paths_runs_only_when_they_change() {
     append(&bad.join("src").join("other.txt"), "x\n").unwrap();
     lab.commit_all(&bad, "code again");
     assert_eq!(lab.xt(&bad, &["plug", "--keep-wire"]).status.code(), Some(3));
-    let status = lab.ok(&lab.repo, &["status"]);
+    let status = lab.ok(&lab.repo, &["status", "--all"]);
     assert!(status.contains("Last plug: wire bad did not land") && status.contains("Failed: `exit 1`"), "{status}");
     let json: serde_json::Value = serde_json::from_str(&lab.ok(&lab.repo, &["status", "--json"])).unwrap();
     assert_eq!(json["last_plug"]["state"], "failed", "{json}");
@@ -2700,7 +2814,7 @@ fn the_other_side_of_a_live_commands_pipe_is_not_stopped() {
     assert!(launcher.wait().unwrap().success());
     std::thread::sleep(std::time::Duration::from_millis(500));
 
-    let status = lab.ok(&lab.repo, &["status"]);
+    let status = lab.ok(&lab.repo, &["status", "--all"]);
     assert!(status.contains("IN USE") && !status.contains("--stop-orphans"), "{status}");
     let plan = text(&lab.xt(&lab.repo, &["wire", "drop", "alpha", "--dry-run"]));
     let partner = format!("with pid {} (", live.id());
@@ -2775,7 +2889,7 @@ fn a_landed_wire_is_removed_at_once_or_as_soon_as_nothing_uses_it() {
     lab.commit_all(&delta, "d");
     assert!(lab.ok(&delta, &["plug", "--keep-wire"]).contains("It was kept: --keep-wire"));
     assert!(status_line(&lab, "delta").contains("landed, removable"), "{}", status_line(&lab, "delta"));
-    assert!(lab.ok(&lab.repo, &["status"]).contains("`xt gc --landed` removes them"));
+    assert!(lab.ok(&lab.repo, &["status", "--all"]).contains("`xt gc --landed` removes them"));
 
     // A repository can keep them all.
     lab.ok(&lab.repo, &["init", "--drop-after-plug", "off"]);
@@ -2845,7 +2959,7 @@ fn trimming_removes_incremental_state_and_replaced_test_programs() {
 fn a_written_plan_becomes_tasks_and_status_says_when_none_are_open() {
     let lab = Lab::new("plan");
     lab.ok(&lab.repo, &["init"]);
-    assert!(lab.ok(&lab.repo, &["status"]).contains("No open tasks"), "a reminder while nothing is filed");
+    assert!(lab.ok(&lab.repo, &["status", "--all"]).contains("No open tasks"), "a reminder while nothing is filed");
     let plan = lab.root.join("plan.md");
     fs::write(
         &plan,
@@ -2859,7 +2973,7 @@ fn a_written_plan_becomes_tasks_and_status_says_when_none_are_open() {
     let listed = lab.ok(&lab.repo, &["task", "list"]);
     assert!(listed.contains("Net replication") && listed.contains("Release notes") && !listed.contains("Vehicle"), "{listed}");
     assert!(lab.ok(&lab.repo, &["task", "import", plan.to_str().unwrap()]).contains("Nothing to file"), "no task twice");
-    assert!(!lab.ok(&lab.repo, &["status"]).contains("No open tasks"));
+    assert!(!lab.ok(&lab.repo, &["status", "--all"]).contains("No open tasks"));
 }
 
 #[test]
@@ -3123,8 +3237,9 @@ fn a_process_of_another_live_session_is_not_stopped() {
         shell("PowerShell", &format!("Stop-Process -Id {pid} -Force"), "mine"),
         shell("Bash", &format!("taskkill //F //PID {pid}"), "mine"),
         shell("PowerShell", &format!("taskkill /F /PID {pid}"), "mine"),
-        shell("PowerShell", "taskkill /IM PING.EXE /F", "mine"),
     ];
+    // By name it may be a ping of another test that runs beside this one.
+    let by_name = shell("PowerShell", "taskkill /IM PING.EXE /F", "mine");
     let allowed = [
         shell("PowerShell", &format!("Stop-Process -Id {pid}"), "other-session"),
         shell("PowerShell", &format!("$env:XT_OWNER=1; Stop-Process -Id {pid}"), "mine"),
@@ -3135,6 +3250,7 @@ fn a_process_of_another_live_session_is_not_stopped() {
     for said in refused {
         assert!(said.contains("\"deny\"") && said.contains("other-session"), "{said}");
     }
+    assert!(by_name.contains("\"deny\"") && by_name.contains("belongs to another agent session"), "{by_name}");
     for said in allowed {
         assert!(said.is_empty(), "{said}");
     }
@@ -3770,7 +3886,7 @@ fn a_landing_names_what_no_limited_check_covered_runs_wire_checks_and_keeps_evid
     assert!(out.contains("Kept with the landing as evidence") && out.contains("soak.log"), "{out}");
 
     // Status and the evidence list point to it; more can be added afterwards.
-    let status = lab.ok(&lab.repo, &["status"]);
+    let status = lab.ok(&lab.repo, &["status", "--all"]);
     assert!(status.contains("soak.log"), "{status}");
     fs::write(lab.root.join("timings.csv"), "before,after\n10,8\n").unwrap();
     lab.ok(&lab.repo, &["evidence", "add", lab.root.join("timings.csv").to_str().unwrap(), "--landing", "ev"]);
@@ -3851,7 +3967,7 @@ fn a_wire_marked_ready_says_so_until_it_changes_or_lands() {
     lab.commit_all(&wire, "readme");
     let said = lab.ok(&wire, &["wire", "ready", "waiting for the owner's review"]);
     assert!(said.contains("marked ready at ") && said.contains("xt wire new <name> --from alpha"), "{said}");
-    let status = lab.ok(&lab.repo, &["status"]);
+    let status = lab.ok(&lab.repo, &["status", "--all"]);
     assert!(status_line(&lab, "alpha").ends_with("READY"), "{status}");
     assert!(status.contains("waiting for the owner's review. New work goes in a new wire"), "{status}");
     // A session that starts in it is told to put new work elsewhere.
@@ -3860,7 +3976,7 @@ fn a_wire_marked_ready_says_so_until_it_changes_or_lands() {
 
     // Work added afterwards shows, and the mark can be taken off.
     append(&wire.join("README.md"), "and more\n").unwrap();
-    let status = lab.ok(&lab.repo, &["status"]);
+    let status = lab.ok(&lab.repo, &["status", "--all"]);
     assert!(status_line(&lab, "alpha").ends_with("READY, CHANGED SINCE") && status.contains("xt wire ready --clear"), "{status}");
     lab.commit_all(&wire, "more");
     assert!(status_line(&lab, "alpha").ends_with("READY, CHANGED SINCE"));
@@ -4029,7 +4145,7 @@ fn scratch_folders_are_counted_with_their_wire_and_decided_on_removal() {
     lab.ok(&beta, &["scratch", "add", runs_b.to_str().unwrap()]);
     // Never the repository itself, nor a folder holding it.
     assert!(!lab.xt(&alpha, &["scratch", "add", lab.root.to_str().unwrap()]).status.success());
-    assert!(lab.ok(&lab.repo, &["status"]).contains("scratch"), "status counts it");
+    assert!(lab.ok(&lab.repo, &["status", "--all"]).contains("scratch"), "status counts it");
     assert!(lab.ok(&lab.repo, &["scratch", "list"]).contains("runs-a"));
 
     // Removal waits for a decision.
@@ -4064,7 +4180,7 @@ fn lanes_land_with_their_integration_wire_and_go_as_a_group() {
     lab.commit_all(&b, "lane b");
 
     // Status shows the lanes under the wire they came from.
-    let status = lab.ok(&lab.repo, &["status"]);
+    let status = lab.ok(&lab.repo, &["status", "--all"]);
     assert!(status.contains("
     lane-a ") && status.contains("Lane groups: int"), "{status}");
     assert!(status_line(&lab, "lane-b").contains("(from int)"), "{status}");
@@ -4221,7 +4337,7 @@ fn seeded_files_come_from_one_copy_that_follows_the_main_folder() {
     let alpha = lab.repo.join(".claude").join("worktrees").join("alpha");
     assert_eq!(fs::read_to_string(alpha.join("assets").join("level.bin")).unwrap(), "level one");
     assert_eq!(fs::read_to_string(alpha.join("art").join("raw").join("3d").join("rock.fbx")).unwrap(), "rock");
-    let status = lab.ok(&lab.repo, &["status"]);
+    let status = lab.ok(&lab.repo, &["status", "--all"]);
     assert!(status.contains(": 4 file(s)") && status.contains("in 3 path(s)"), "each file counted once: {status}");
 
     // The copy follows the main folder: changed and new files come, gone ones go.
@@ -4235,13 +4351,13 @@ fn seeded_files_come_from_one_copy_that_follows_the_main_folder() {
     assert_eq!(fs::read_to_string(beta.join("assets").join("level.bin")).unwrap(), "level one, second cut");
     assert_eq!(fs::read_to_string(alpha.join("assets").join("level.bin")).unwrap(), "level one", "a wire keeps its own");
 
-    let status = lab.ok(&lab.repo, &["status"]);
+    let status = lab.ok(&lab.repo, &["status", "--all"]);
     assert!(status.contains("Seed list") && status.contains("a copy on the wires' volume"), "{status}");
     assert!(!status.contains("lacks files the seed list"), "{status}");
 
     // A wire that lacks them says so, and gets them back; what it has stays.
     fs::remove_dir_all(beta.join("assets")).unwrap();
-    let status = lab.ok(&lab.repo, &["status"]);
+    let status = lab.ok(&lab.repo, &["status", "--all"]);
     assert!(status.contains("lacks files the seed list") && status.contains("xt wire seed --wire beta"), "{status}");
     fs::create_dir_all(beta.join("assets")).unwrap();
     fs::write(beta.join("assets").join("level.bin"), "beta's own level").unwrap();
@@ -4417,7 +4533,7 @@ fn feedback_is_written_only_where_the_owner_turned_it_on() {
     );
     assert!(!calls[0].1 && calls[0].0.contains("Marked resolved: f2"), "{}", calls[0].0);
     assert!(!calls[1].1 && calls[1].0.contains("Left as resolved: f2"), "{}", calls[1].0);
-    assert!(tools(&lab).contains("\"feedback_mark\""));
+    assert!(!tools(&lab).contains("\"feedback_mark\""), "it works, but only the owner's agents need it");
     assert!(lab.ok(&lab.repo, &["feedback", "list"]).contains("No open feedback: 2 resolved"));
     assert!(lab.ok(&lab.repo, &["doctor"]).contains("on, 0 new, 0 read, 2 resolved"));
 
@@ -6182,4 +6298,68 @@ fn a_take_over_a_running_program_leaves_nothing_beside_it() {
     running.wait().unwrap();
     take("second");
     assert_eq!(fs::read_dir(&staging).unwrap().count(), 0, "and a later build clears it");
+}
+
+/// The saved output of the gate lane.
+fn lane_gold(lab: &Lab) -> PathBuf {
+    let gold = lab.root.join("repo.xt").join("gold").join("cargo");
+    let mut all: Vec<PathBuf> = fs::read_dir(&gold).unwrap().flatten().map(|e| e.path()).collect();
+    assert_eq!(all.len(), 1, "one saved output and nothing beside it: {all:?}");
+    all.pop().unwrap()
+}
+
+#[test]
+fn a_landing_saves_only_the_build_output_that_changed() {
+    let lab = Lab::new("save-changes");
+    fs::write(lab.repo.join("Cargo.lock"), "version = 3\n\n[[package]]\nname = \"demo\"\nversion = \"0.1.0\"\n").unwrap();
+    fs::write(lab.repo.join(".gitignore"), "target/\n").unwrap();
+    // Stands in for a build: a large part that stays, a file for each run.
+    fs::write(
+        lab.repo.join("build.py"),
+        "import os,time\nos.makedirs('target/debug/deps',exist_ok=True)\n\
+         for i in range(60):\n p=f'target/debug/deps/lib{i}'\n if not os.path.exists(p): open(p,'w').write('same')\n\
+         old=[f for f in os.listdir('target/debug') if f.startswith('run')]\n\
+         [os.remove('target/debug/'+f) for f in old]\nopen(f'target/debug/run{time.time_ns()}','w').write('x')\n",
+    )
+    .unwrap();
+    lab.commit_all(&lab.repo, "a workspace");
+    lab.ok(&lab.repo, &["init", "--check", "python build.py"]);
+    let wire = lab.wire("one");
+    let plug = |text: &str| -> serde_json::Value {
+        append(&wire.join("src").join("lib.txt"), text).unwrap();
+        lab.commit_all(&wire, text.trim());
+        serde_json::from_str(&lab.ok(&wire, &["plug", "--json", "--keep-wire"])).unwrap()
+    };
+    let runs = |dir: &Path| fs::read_dir(dir.join("debug")).unwrap().flatten().filter(|e| e.file_type().unwrap().is_file()).count();
+
+    let first = plug("two\n");
+    assert_eq!((&first["phases"]["saved_files"], &first["phases"]["saved_unchanged"]), (&61.into(), &0.into()), "{first}");
+    let second = plug("three\n");
+    assert_eq!((&second["phases"]["saved_files"], &second["phases"]["saved_unchanged"]), (&1.into(), &60.into()), "{second}");
+    let gold = lane_gold(&lab);
+    assert_eq!(runs(&gold), 1, "the file of the run before is gone from the saved output");
+    assert_eq!(fs::read_to_string(gold.join("xt-built-from.txt")).unwrap(), second["commit"].as_str().unwrap());
+
+    // Left half done, as when the machine stops: no wire takes it, and the
+    // next landing saves it whole.
+    fs::write(gold.join("xt-updating.txt"), "").unwrap();
+    fs::remove_file(gold.join("debug").join("deps").join("lib7")).unwrap();
+    assert!(!lab.wire("cold").join("target").exists(), "half a build output is not given to a wire");
+    let third = plug("four\n");
+    assert_eq!(third["phases"]["saved_files"], 61, "{third}");
+    let gold = lane_gold(&lab);
+    assert!(!gold.join("xt-updating.txt").exists() && gold.join("debug/deps/lib7").is_file());
+    let warm = lab.wire("warm").join("target");
+    assert!(warm.join("debug/deps/lib7").is_file() && !warm.join("xt-built-at.txt").exists());
+
+    // While a new wire copies it, a landing neither waits long nor saves.
+    let locks = lab.repo.join(".git/crosstalk/locks");
+    let lock = locks.join(format!("gold-{}.lock", gold.file_name().unwrap().to_str().unwrap()));
+    let copying = fs::OpenOptions::new().write(true).open(lock).unwrap();
+    copying.lock_shared().unwrap();
+    let fourth = plug("five\n");
+    assert_eq!((&fourth["state"], &fourth["phases"]["saved_files"]), (&"landed".into(), &0.into()), "{fourth}");
+    assert_eq!(fs::read_to_string(gold.join("xt-built-from.txt")).unwrap(), third["commit"].as_str().unwrap());
+    drop(copying);
+    assert_eq!(plug("six\n")["phases"]["saved_unchanged"], 60);
 }

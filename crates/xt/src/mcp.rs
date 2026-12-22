@@ -23,7 +23,226 @@ fn signed(mut properties: Value) -> Value {
     properties
 }
 
-/// The tools on offer: the feedback tools only where the owner has turned
+/// `xt mcp --all-tools`: list a tool for every command.
+static ALL_TOOLS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What `tools/list` answers. A client puts every tool it is told of in front
+/// of the model for the whole session, so by default these are the ones
+/// agents use, in few words and with the arguments they need. Nothing else is
+/// lost: the server takes every tool and argument there is ([`tools`]), and
+/// `xt_cli` runs any command.
+fn listed(feedback: bool) -> Value {
+    let all = tools(feedback);
+    if ALL_TOOLS.load(std::sync::atomic::Ordering::Relaxed) {
+        return all;
+    }
+    let find = |name: &str| all.as_array().into_iter().flatten().find(|t| t["name"] == name);
+    let mut out = Vec::new();
+    for (name, about, arguments) in SHORT {
+        let Some(tool) = find(name) else { continue };
+        let schema = &tool["inputSchema"];
+        let mut properties = json!({});
+        for (argument, about) in *arguments {
+            let mut property = schema["properties"][argument].clone();
+            match about.is_empty() {
+                true => drop(property.as_object_mut().and_then(|p| p.remove("description"))),
+                false => property["description"] = json!(about),
+            }
+            properties[argument] = property;
+        }
+        let mut short = json!({ "name": name, "description": about, "inputSchema": { "type": "object", "properties": properties } });
+        if schema["required"].is_array() {
+            short["inputSchema"]["required"] = schema["required"].clone();
+        }
+        out.push(short);
+    }
+    Value::Array(out)
+}
+
+const WIRE: (&str, &str) = ("wire", "Wire to act on. Default: the one this session is in");
+const LATER: (&str, &str) = ("background", "Return a job_id at once, for `job`");
+const WHO: [(&str, &str); 3] = [
+    ("model", "Your model's id. Give these three once per connection: what you write is signed with them"),
+    ("session", "Your conversation's id"),
+    ("transcript", "Path of its transcript"),
+];
+
+type Listed = (&'static str, &'static str, &'static [(&'static str, &'static str)]);
+
+/// The tools `tools/list` names: what each is for, and its arguments with a
+/// few words on those that do not speak for themselves.
+const SHORT: &[Listed] = &[
+    (
+        "status",
+        "Where you are, what your wire needs, which wires have work, queues and open tasks. Call it first: it also gives this repository's rules.",
+        &[("all", "Every wire in full, with seeds and storage"), ("quick", "Skip untracked files"), WHO[0], WHO[1], WHO[2]],
+    ),
+    (
+        "wire_new",
+        "Make a wire: your own Git worktree on its own branch, at the folder it returns. Work and commit there. If the state is `incomplete`, look at the folder before trying again.",
+        &[
+            ("name", "Letters, digits, . _ - and /"),
+            ("description", "What it is for and what done looks like, in 8 to 32 words"),
+            ("from", "Start from this wire (its unlanded work), branch or commit instead of trunk"),
+            ("light", "Quickest: no saved build output, no seeded files. For reading, docs and scripts"),
+            ("no_seed", "Keep the build output, leave out seeded files. For compiled code"),
+            ("seed_groups", "Only these groups of seeded files"),
+            ("carry", "With `from`: ignored files to bring from that wire, such as a built program"),
+            ("own", "Linked paths to make editable from the start"),
+            LATER,
+            WHO[0],
+            WHO[1],
+            WHO[2],
+        ],
+    ),
+    (
+        "wire_drop",
+        "Remove a wire and its folder. Refused while something uses it or it has uncommitted work; its branch stays unless its commits are elsewhere. Ignored files go with it. Call with dry_run first.",
+        &[
+            ("name", ""),
+            ("dry_run", "Say what would go and what blocks it; change nothing"),
+            ("when_free", "Remove it as soon as nothing uses it, such as your own session"),
+            ("force", "Despite uncommitted work, which is saved as a checkpoint first"),
+            ("keep", "Patterns of ignored files to move out first"),
+            ("scratch", "What to do with its scratch folders, if it has any"),
+            ("stop_orphans", "First stop leftover processes whose starter has ended"),
+        ],
+    ),
+    (
+        "wire_seed",
+        "Bring ignored files that builds need (the owner's seed list) into a wire, as clones. Existing files stay as they are.",
+        &[("groups", "Only these seed groups"), ("paths", "Only these configured paths"), WIRE, LATER],
+    ),
+    (
+        "own",
+        "Make read-only linked paths in a wire editable. Call it before a shell command writes there (formatter, generator), or after `Permission denied`, `Access is denied` or a refused edit.",
+        &[
+            ("paths", "Files or folders"),
+            ("deep", "Everything below a folder too"),
+            ("for", "Instead of paths: all that a merge or checkout of this commit would write"),
+            WIRE,
+        ],
+    ),
+    (
+        "build",
+        "Run a heavy build or test suite in a build slot, where agents take turns. Returns when the command is done, or a job_id with background. With warm builds on, Cargo runs in the slot's own folder: use `take` for output you need. Run quick commands in your shell instead.",
+        &[
+            ("command", "The program and its arguments, one per item"),
+            ("take", "Output to copy into the wire after success: `<path>` or `<path>=<where>`. List every program you use together"),
+            ("warm", "Use the slot's warm folder for a script that wraps Cargo"),
+            ("here", "Run in the wire itself, such as a program you built"),
+            ("exclusive", "Hold every slot, for a timing. Put all runs you compare in one script"),
+            ("quiet_before", "With exclusive: first wait for this long a quiet spell, such as 3s"),
+            ("max_hold", "Stop it after this long, such as 10m. Default: three times its usual time"),
+            ("short", "Stop it after this long, 60s at most; may use a slot while a timing waits"),
+            ("heavy", "It compiles, though it is not Cargo itself"),
+            ("gpu", "Take turns with other GPU jobs"),
+            ("require_input", "Do not start without these files"),
+            ("scratch", "Name of a registered folder for large output, given to the command as XT_SCRATCH"),
+            WIRE,
+            LATER,
+        ],
+    ),
+    (
+        "plug",
+        "Land a committed wire: merge it onto trunk, run the checks, and advance trunk only if they pass. Only the state `landed` did. Returns when done. Preview with dry_run first. After a conflict: sync, resolve, commit, plug again.",
+        &[
+            ("dry_run", "Change nothing: whether it merges, which checks would run, which changed files none covers"),
+            ("run_checks", "With dry_run: run the checks on the merged result"),
+            ("with", "With dry_run: merge these wires first, as if they had landed"),
+            ("checks", "Commands to run beside the repository's. Build and test in one command"),
+            ("retries", "Run a failed check again, to tell a flaky one. It still fails the plug"),
+            ("evidence_note", "What you verified by hand and how, kept with the landing"),
+            ("evidence", "Files to keep with the landing"),
+            ("group", "Land these wires with it, once their agents agree"),
+            ("keep_wire", "Keep the wire after it lands"),
+            ("cancel", "Withdraw your waiting plug"),
+            WIRE,
+            LATER,
+        ],
+    ),
+    (
+        "plug_queue",
+        "The plugs running and waiting, and when to come back. Your own plug needs no watching: it returns when done.",
+        &[],
+    ),
+    (
+        "job",
+        "The state or result of a call made with background. It answers when the job ends or wait_ms is over. Without job_id: the last day's jobs, also after a lost connection.",
+        &[("job_id", ""), ("wait_ms", "Up to 60000, which saves asking again")],
+    ),
+    (
+        "sync",
+        "Merge the latest trunk into a wire, after a conflict or to pick up landed work. A conflict is left in the wire as an ordinary Git merge and its files are named.",
+        &[("from", "Another wire, branch or commit instead of trunk"), WIRE],
+    ),
+    (
+        "evidence_add",
+        "Keep files or a note on what you verified outside the checks. They wait with the wire and go with its landing.",
+        &[("files", ""), ("note", ""), ("name", "File name to keep a single file under"), ("landing", "Add to a past landing: `last`, a commit or a wire"), WIRE],
+    ),
+    (
+        "artifact",
+        "Whether built files are what you think: which run made them and whether the sources still match. Lists receipts without arguments.",
+        &[("path", "Inspect this file"), ("verify", "Check that these files came from one run and match the sources"), WIRE],
+    ),
+    (
+        "search",
+        "Search trunk, every wire's changes, notes and tasks at once, linked folders included. Quicker than grep. A last line `Not searched` means large files are left out.",
+        &[
+            ("query", "Words that must all appear, or text with punctuation, taken exactly"),
+            ("what", ""),
+            ("exact", "Take the text exactly as typed"),
+            ("in", "all (default), trunk, wires, notes or a wire's name"),
+            ("limit", "Results per kind. Default 20"),
+        ],
+    ),
+    (
+        "task_list",
+        "Open tasks of every agent, with owner, progress and whether they look abandoned.",
+        &[("all", "Finished ones too"), ("id", "One task with its log")],
+    ),
+    (
+        "task_update",
+        "Claim a task (status doing), record progress, give it back (todo) or close it (done).",
+        &[
+            ("id", ""),
+            ("status", ""),
+            ("progress", ""),
+            ("note", "What changed"),
+            ("takeover", "Take another wire's open task, only after an agreed handoff"),
+            WIRE,
+        ],
+    ),
+    (
+        "health",
+        "Server, trunk and queue after a lost connection. With wire and the clean preview's head, says whether trunk already holds that plug.",
+        &[("wire", ""), ("head", "Full commit id from the preview")],
+    ),
+    (
+        "xt_cli",
+        "Run any other xt command, such as [\"note\", \"add\", \"<topic>\", \"<text>\"], [\"checkpoint\"], [\"wire\", \"ready\"] or [\"build\", \"--help\"]. Commands of the owner need XT_OWNER=1 on the server.",
+        &[("args", "The arguments, without xt"), WIRE, LATER],
+    ),
+    (
+        "feedback",
+        "Write down what in Crosstalk failed you, slowed you down, confused you or was missing, or worked notably well. The owner collects it.",
+        &[
+            ("text", "At least 12 words, facts first, no secrets or long logs"),
+            ("kind", ""),
+            ("about", "The command, tool or part, such as `xt plug`"),
+            ("same_as", "Id of an entry to add this to"),
+            WIRE,
+        ],
+    ),
+    (
+        "feedback_list",
+        "Feedback already written, so that you add to an entry rather than repeat it. With guide, how to write some.",
+        &[("guide", ""), ("all", "Resolved ones too"), ("id", "One entry in full")],
+    ),
+];
+
+/// Every tool there is: the feedback tools only where the owner has turned
 /// feedback on.
 fn tools(feedback: bool) -> Value {
     let mut all = base_tools();
@@ -90,12 +309,12 @@ fn base_tools() -> Value {
     json!([
         {
             "name": "status",
-            "description": "Where you are (main folder or a wire), the rules for this repository, open tasks and note topics, and each wire's state: uncommitted files, commits ahead of or behind trunk, age, what it was started from, whether it has landed, and whether a process is using it (working anywhere in it, or holding a file in it open), with each such process named: its number, program, command, start and whether what started it has ended. Also what is running in the build slots and who is waiting, the last plug and trunk check, and a warning when the wires' disk is low. Call this first.",
-            "inputSchema": { "type": "object", "properties": {
-                "all": { "type": "boolean", "description": "Also list worktrees that Crosstalk does not manage" },
+            "description": "Where you are (main folder or a wire), what your wire needs, the rules for this repository, which other wires have work, the queues, the last plug and open tasks. With `all`, every wire in full: uncommitted files, commits ahead of or behind trunk, age, what it was started from, whether it has landed, what uses it, and the seed list and storage",
+            "inputSchema": { "type": "object", "properties": signed(json!({
+                "all": { "type": "boolean", "description": "Every wire in full, with seeds and storage, and worktrees that Crosstalk does not manage" },
                 "verbose": { "type": "boolean", "description": "Show the full seed list" },
                 "quick": { "type": "boolean", "description": "Faster status in large repositories: skips untracked-file scans, handle-table probes, and cross-wire overlap checks" }
-            } }
+            })) }
         },
         {
             "name": "wire_new",
@@ -307,33 +526,29 @@ fn base_tools() -> Value {
 /// What the server tells a client when it connects.
 pub(crate) const INSTRUCTIONS: &str = "Crosstalk gives each agent an isolated Git worktree (a wire) that shares disk space \
 with the others, and a queue that merges finished wires onto trunk after the project's checks pass. Call `status` \
-first: it says where you are and what the rules are. Read structuredContent.state and isError. \
-After transport loss reconnect and call health with wire and the original preview.head. Check queue and trunk_contains_head before retrying. Set dry_run to true for plug previews including with or run_checks. Only landed advances trunk. \
-Inspect an incomplete wire_new result before retrying. Claim tasks with task_update status doing. \
-Use takeover only for an agreed handoff. Work in a wire (`wire_new`), commit with Git as usual, then \
-`plug`; after a conflict, `sync`, resolve, commit and plug again. A wire is for one piece of work: after a landing \
-it is removed, or once nothing uses it, so start the next piece with `wire_new`. Work that is finished but waits for \
-the owner before it is plugged: mark it with `wire_ready`, and put the next piece in a new wire (`wire_new` with \
-`from`). Give each wire a description of 8 to \
-32 words (`wire_new`'s `description`, or `wire_describe`), and pass `model`, `session` and `transcript` to the first \
-tool that writes (`wire_new`, `wire_describe`, `note_add`, `task_add`, `task_update`): the server keeps them for the \
-connection and records them with what you write, so that readers can find your conversation. A landing proves only \
-what its checks test: `plug` with `dry_run` names the checks that would run and the changed files none covers; give \
-`plug` the `checks` your change needs beside the repository's (or set them for every plug \
-of the wire with `wire_checks`), and the `evidence` files of what you verified by hand. `scratch_add` records a folder \
-outside the wire that holds its output. `search` looks through trunk, every wire and the \
-shared notes and tasks. `note_add` and the `task_*` tools record findings and progress for other agents. \
-`checkpoint` saves uncommitted work. These tools act on the wire the server was started in; pass `wire` to name \
-another. Use background=true on long calls such as wire_new and plug, then poll job with job_id and wait_ms for the final result. After a lost connection, job without job_id, or `xt job` in a shell, tells whether it runs, finished or was interrupted. \
-Use build and lock with command arrays or xt_cli with exact noninteractive arguments. Owner actions require XT_OWNER=1 on the server. \
-Use build scratch NAME and write to XT_SCRATCH. Never use unmanaged offloads. Inspect gc with dry_run and optional reclaim. Purge is human-only. Use xt_cli with purge --dry-run for review. Use seed_group to preview additive configuration. Explicit todo releases your task claim. Keep checks self-contained to avoid stale output. \
-Read phases on a landing or failure. In a shell use `xt build -- <command>` and `xt lock <name> -- <command>`. The last build line says how \
-the command ended. A timing that needs the machine to itself is \
-`xt build --exclusive -- <command>`: every other build waits for it, so keep it short, and it says whether other \
-processes loaded the machine meanwhile. Short jobs may run while it waits. Use build_queue or `xt plug --queue` for expected starts. \
-Use --short TIME for a hard timeout (10s default, 60s maximum), --estimate for a hint, --gpu for GPU jobs, --quiet-before with --exclusive, --require-input to check assets, --heavy for compiler scripts or --low-contention for sensitive tests. \
-Use wire_new no_seed or seed_groups and wire_seed groups or paths. Use xt wire wait after --background. Only use plug group for agreed combined landings, cancel for your waiting ticket, evidence_add name for aliases, build_queue explain and metrics for scheduling. Repeat --take to stage outputs together and use artifact to verify them. Use --replace only for disposable folders. Use --verbose on status and wire drop previews for full lists. \
-If concurrent work exceeds the disk budget, wait or run `xt wire trim` in a finished wire.";
+first: it says where you are and what the rules are. \
+\n\nWork: `wire_new` with a description of 8 to 32 words (`light` for docs and scripts, `no_seed` for compiled code), \
+work and commit there with Git, then `plug` with `dry_run`, then `plug`. A landing proves only what its checks test: \
+add `checks`, and `evidence_add` for what you verified by hand. After a conflict: `sync`, resolve, commit, plug again. \
+A wire is for one piece of work and goes after it lands. Finished work that waits for the owner: `xt wire ready`. \
+Give `model`, `session` and `transcript` once, to `status` or `wire_new`. \
+\n\nHeavy builds and tests: `build`, or `xt build -- <command>` in a shell with nothing piped after it. One user at a \
+time: `xt lock <name> -- <command>`. A refused write: `own`. Find code, notes and tasks: `search`; claim a task with \
+`task_update`. Save uncommitted work with `xt checkpoint`. \
+\n\nWaiting: `build` and `plug` return when done. For a long one use background=true, then `job` with wait_ms=60000; do \
+not poll the queues. Read isError and structuredContent.state: only `landed` advanced trunk. After a lost connection \
+call `job` without job_id (or `xt job`), then `health` with wire and the preview's head, before repeating a write. \
+\n\nThe list holds the tools used most. `xt_cli` runs every other command, and `xt agents guide <topic>` has the \
+details: wires, files, plug, builds, search, removal, mcp. Actions of the owner need XT_OWNER=1 on the server, and \
+only a person may purge.";
+
+/// The wire a question about the queues is asked from, by name.
+fn whose(repo: &Repo, cwd: &Path, args: &Value) -> Option<String> {
+    match args["wire"].as_str() {
+        Some(name) => Some(name.to_string()),
+        None => target(repo, cwd, args).ok().map(|(_, name)| name),
+    }
+}
 
 fn resolve(cwd: &Path, p: &str) -> PathBuf {
     if Path::new(p).is_absolute() {
@@ -517,14 +732,20 @@ fn call(name: &str, args: &Value, cwd: &Path, data: &mut Value, given: &crate::i
         "status" => {
             let all = args["all"].as_bool().unwrap_or(false);
             let quick = args["quick"].as_bool().unwrap_or(false);
-            let mut report = crate::status::gather(&repo, &cwd, quick)?;
-            if flag(args, "verbose")? && report.seed.is_some() {
-                report.seed = Some(crate::seed::describe_state(&repo, crate::seed::state(&repo).as_ref()));
-            }
-            let mut text = crate::status::render(&report, all);
-            text.push_str(&crate::slots::describe(&repo));
-            text.push_str(&crate::plug::describe_queue(&repo, false));
-            text.push_str(&crate::slots::describe_locks(&repo));
+            let verbose = flag(args, "verbose")?;
+            let mut text = if all || verbose {
+                let mut report = crate::status::gather(&repo, &cwd, quick)?;
+                if verbose && report.seed.is_some() {
+                    report.seed = Some(crate::seed::describe_state(&repo, crate::seed::state(&repo).as_ref()));
+                }
+                let mut text = crate::status::render(&report, all);
+                text.push_str(&crate::slots::describe(&repo));
+                text.push_str(&crate::plug::describe_queue(&repo, false));
+                text.push_str(&crate::slots::describe_locks(&repo));
+                text
+            } else {
+                crate::status::short(&repo, &cwd, quick)?
+            };
             if !SENT_RULES.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 if let Some(ctx) = hook::context_for(&cwd, args["model"].as_str().is_some_and(|m| !m.trim().is_empty())) {
                     text.push_str(&ctx);
@@ -565,10 +786,18 @@ fn call(name: &str, args: &Value, cwd: &Path, data: &mut Value, given: &crate::i
             };
             text.push_str(&crate::plug::describe_queue(&repo, false));
             text.push_str(&crate::slots::describe_locks(&repo));
+            text.push_str(&crate::slots::outlook(&repo, whose(&repo, &cwd, args).as_deref()));
             if flag(args, "explain")? {
                 text.push_str(&crate::slots::explain(&repo));
                 text.push_str(&format!("\n{} {}", crate::storage::brief(&repo), crate::storage::SCRATCH_HELP));
             }
+            Ok(text)
+        }
+        "plug_queue" => {
+            let rows = crate::plug::queue(&repo);
+            let mut text = crate::plug::describe_queue(&repo, true);
+            text.push_str(&crate::plug::outlook(&rows, whose(&repo, &cwd, args).as_deref()));
+            *data = json!({ "state": "ok", "output": rows });
             Ok(text)
         }
         "wire_new" => {
@@ -1298,7 +1527,8 @@ pub(crate) fn held() -> bool {
     HELD.get().copied().unwrap_or(false)
 }
 
-pub fn serve(repo: Option<&Path>) -> Result<()> {
+pub fn serve(repo: Option<&Path>, all_tools: bool) -> Result<()> {
+    ALL_TOOLS.store(all_tools, std::sync::atomic::Ordering::Relaxed);
     let _ = HELD.set(crate::procs::held_by_host());
     // Checks started by `plug` must not outlive a server that is killed.
     let _tie = crate::procs::Tie::new();
@@ -1355,7 +1585,7 @@ fn talk(cwd: &Path, input: &mut impl BufRead, out: &mut impl Write) -> Result<()
             "tools/list" => {
                 // Read at each listing, so that turning feedback on needs no restart.
                 let feedback = Repo::open(cwd).map(|r| r.cfg.feedback).unwrap_or(false);
-                Some(Ok(json!({ "tools": tools(feedback) })))
+                Some(Ok(json!({ "tools": listed(feedback) })))
             }
             "tools/call" => {
                 let name = msg["params"]["name"].as_str().unwrap_or("");

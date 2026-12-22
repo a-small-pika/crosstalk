@@ -241,6 +241,13 @@ Built:
   restored executables. Verification covers Git inputs, file hashes and the
   shared run identifier. It cannot attest ignored inputs or external tools.
 
+- **Faster landings, less text (0.30)**. `cargo::save` brings the saved build output up
+  to date in place with `fsclone::mirror`, which compares size and time. It holds the
+  `gold-<name>` lock and leaves `xt-updating.txt` while it works, so read saved output
+  only through `cargo::usable` and under that lock shared, and delete it with
+  `cargo::remove_saved`. `status::brief` is what agents see and `status::render` the full
+  view behind `--all`. `gather_brief` must not run `git status` in every wire.
+  `slots::outlook` and `plug::outlook` say when to come back.
 - **MCP that survives (0.29.1)**. `say.rs` replaces `eprintln!` in the whole crate: a
   message that cannot be written never stops the work, and in the MCP server and in a
   job it goes to a log instead. Never print with `std::eprintln!`. `mcp::execute` turns
@@ -283,12 +290,13 @@ changes, change all three in the same piece of work, and the guide (and the READ
 where it names it) with them:
 
 - `hook::agents_md` in `crates/xt/src/hook.rs`: the short section written into a
-  repository's `AGENTS.md`, and `hook::agents_guide` beside it: the details that
-  `xt agents guide` prints.
+  repository's `AGENTS.md`, and `guide.rs`: the details that `xt agents guide <topic>`
+  prints, one topic at a time.
 - `hook::context_for` in the same file: the note given at session start and by the
   MCP `status` tool.
-- `tools` and `INSTRUCTIONS` in `crates/xt/src/mcp.rs`: the MCP tool list and
-  descriptions.
+- `SHORT`, `tools` and `INSTRUCTIONS` in `crates/xt/src/mcp.rs`: the MCP tools a client
+  is shown, all there are, and what it is told. Every character of `SHORT` is in front
+  of a model all session: add a tool or an argument there only when agents need it often.
 
 Tests check that every command named in the instructions exists, that the MCP tool
 list is the expected one, and that each tool answers.

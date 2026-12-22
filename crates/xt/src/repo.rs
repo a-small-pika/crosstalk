@@ -237,6 +237,10 @@ pub struct WireRecord {
     /// What the seed list brought into it, and when (`seed.rs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seeded: Option<crate::seed::Mark>,
+    /// It was made without the seed list's files on purpose (`--light`,
+    /// `--no-seed`), so that nobody is told it lacks them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_seed: bool,
 }
 
 /// The choices a deferred removal was asked for with, kept until it happens.

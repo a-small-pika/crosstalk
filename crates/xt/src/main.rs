@@ -15,6 +15,7 @@ mod feedback;
 mod fsclone;
 mod gc;
 mod git;
+mod guide;
 mod hook;
 mod housekeep;
 mod ident;
@@ -324,7 +325,9 @@ enum Cmd {
     },
     /// Where you are, and the state of every wire.
     Status {
-        /// Also list worktrees that Crosstalk does not manage.
+        /// Every wire in full, with seeds, storage and worktrees that
+        /// Crosstalk does not manage. Without it: where you are, what your
+        /// wire needs and which wires have work.
         #[arg(long)]
         all: bool,
         /// Faster status in large repositories: skips untracked-file walks,
@@ -603,6 +606,10 @@ enum Cmd {
         /// (default: the current folder's).
         #[arg(long)]
         repo: Option<PathBuf>,
+        /// List a tool for every command, not only the ones agents use most.
+        /// The others work either way, through `xt_cli` or by name.
+        #[arg(long)]
+        all_tools: bool,
     },
     /// Entry points for agent hooks.
     Hook {
@@ -1187,8 +1194,11 @@ enum AgentsCmd {
     /// Print the AGENTS.md section.
     Instructions,
     /// Print the details for agents that the short AGENTS.md section leaves
-    /// out: plug's exit codes, builds, read-only links, removal, MCP tools.
-    Guide,
+    /// out, one topic at a time. Without a topic, lists them.
+    Guide {
+        #[arg(value_parser = guide::NAMES)]
+        topic: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2611,7 +2621,9 @@ fn run() -> Result<i32> {
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&plug::queue(&repo))?);
                 } else {
+                    let me = here(&repo, &cwd).ok().map(|(_, n)| n);
                     print!("{}", plug::describe_queue(&repo, true));
+                    print!("{}", plug::outlook(&plug::queue(&repo), me.as_deref()));
                 }
                 return Ok(0);
             }
@@ -2896,6 +2908,8 @@ fn run() -> Result<i32> {
                 }
                 print!("{}", plug::describe_queue(&repo, false));
                 print!("{}", slots::describe_locks(&repo));
+                let me = here(&repo, &cwd).ok().map(|(_, n)| n);
+                print!("{}", slots::outlook(&repo, me.as_deref()));
                 return Ok(0);
             }
             if trim || trim_all {
@@ -3441,14 +3455,18 @@ fn run() -> Result<i32> {
             let saved = cargo::save(&repo, &from.unwrap_or(cwd), None, None)?;
             // Only the newest of each kind is used: older ones only cost room.
             for old in gc::old_goldens(&repo) {
-                let _ = std::fs::remove_dir_all(old);
+                cargo::remove_saved(&repo, &old);
+            }
+            if saved.skipped {
+                bail!("new wires have been copying the saved build output for ten minutes; nothing was saved");
             }
             println!(
-                "Saved build output {}: {} files, {} ({} sharing blocks) in {} ms",
+                "Saved build output {}: {} files, {} ({} sharing blocks), {} unchanged since the last save, in {} ms",
                 saved.key,
                 saved.stats.files,
                 human(saved.stats.bytes),
                 human(saved.stats.shared_bytes),
+                saved.unchanged,
                 saved.ms
             );
             println!("New wires start from it. The gate lane keeps the output its own checks built.");
@@ -3472,7 +3490,7 @@ fn run() -> Result<i32> {
             }
             AgentsCmd::Print => println!("{}", hook::settings_snippet()?),
             AgentsCmd::Instructions => print!("{}", hook::agents_md_for(Repo::open(&cwd).ok().as_ref())),
-            AgentsCmd::Guide => print!("{}", hook::agents_guide()),
+            AgentsCmd::Guide { topic } => print!("{}", guide::text(topic.as_deref())),
         },
         Cmd::Adopt { path } => {
             let repo = Repo::open(&cwd)?;
@@ -3496,7 +3514,7 @@ fn run() -> Result<i32> {
             }
         }
         Cmd::Du { wire } => du(&Repo::open(&cwd)?, wire.as_deref(), cli.json)?,
-        Cmd::Mcp { repo } => mcp::serve(repo.as_deref())?,
+        Cmd::Mcp { repo, all_tools } => mcp::serve(repo.as_deref(), all_tools)?,
         Cmd::Hook { cmd } => match cmd {
             HookCmd::WorktreeCreate => hook::worktree_create()?,
             HookCmd::WorktreeRemove => hook::worktree_remove()?,
@@ -3793,6 +3811,11 @@ fn init(
 }
 
 fn status(repo: &Repo, cwd: &Path, json: bool, all: bool, quick: bool, verbose: bool) -> Result<()> {
+    // The short view, unless the whole of it is asked for.
+    if !(json || all || verbose) {
+        print!("{}", status::short(repo, cwd, quick)?);
+        return Ok(());
+    }
     let mut report = status::gather(repo, cwd, quick)?;
     if (verbose || json) && report.seed.is_some() {
         report.seed = Some(seed::describe_state(repo, seed::state(repo).as_ref()));
@@ -4126,7 +4149,7 @@ mod tests {
         let told = format!(
             "{}\n{}\n{}\n{}\n{}",
             hook::agents_md(),
-            hook::agents_guide(),
+            guide::text(None) + &guide::text(Some("all")),
             mcp::INSTRUCTIONS,
             hook::FEEDBACK_BULLET,
             feedback::guide()
@@ -4148,6 +4171,8 @@ mod tests {
                             | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
                             | ErrorKind::DisplayVersion
                     ) => {}
+                // A placeholder where only certain words will do.
+                Err(e) if e.kind() == ErrorKind::InvalidValue && snippet.contains("<topic>") => {}
                 Err(e) => panic!("the instructions name `{snippet}`, which xt does not accept: {e}"),
             }
             checked += 1;

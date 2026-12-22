@@ -163,9 +163,9 @@ xt wire new fix-login --description "Fix the login form so a wrong password show
 | `xt plug --queue` | Shows plugs in order, current checks and estimated starts. Add `-i` for live progress |
 | `xt sync` | Merges the latest trunk into the current wire |
 | `xt own <path>` | Makes a protected path in a wire writable |
-| `xt status` | Shows wires, holders and changed seeds. Use `--verbose` for the full seed list |
+| `xt status` | Shows where you are, what your wire needs and which wires have work. `--all` shows every wire in full |
 | `xt build -- <command>` | Runs a heavy command in a build slot |
-| `xt build --queue` | Shows running jobs, upcoming turns and estimated waits |
+| `xt build --queue` | Shows running jobs, upcoming turns, estimated waits and when to come back |
 | `xt build --short 30s -- <command>` | Gives a probe a hard timeout. Bare `--short` means 10 seconds, maximum 60 |
 | `xt wire new <name> --no-seed --background` | Keeps saved builds, defers assets and returns immediately. Use `xt wire wait <name>` before editing |
 | `xt wire seed --group editor` | Adds a group defined by the owner with `xt init --seed-group editor=PATH` |
@@ -190,8 +190,9 @@ xt wire new fix-login --description "Fix the login form so a wrong password show
 resolve, commit, plug again) and 3 when a check failed (fix, commit, plug again). The
 [command reference](docs/guide.md#command-reference) lists every command and option.
 
-MCP clients can use named tools including `build`, `lock`, `plug_queue` and
-`seed_group`, or pass exact noninteractive arguments to `xt_cli`. A slow
+MCP clients are shown a short list of the tools agents use most, such as `status`,
+`build` and `plug`, and pass any other command to `xt_cli`. `xt mcp --all-tools` lists
+a tool for every command. A slow
 `wire_new` or `plug` can return a job ID with `background: true`. Read the job
 with `job` on any connection, or with `xt job <id>`: it says whether it still
 runs, finished or was interrupted, also after the connection is lost. For another interrupted write, reconnect and use `health` with

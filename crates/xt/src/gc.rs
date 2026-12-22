@@ -143,8 +143,9 @@ pub fn run(repo: &Repo, landed: bool) -> Result<Report> {
     // Saved build output: keep the two newest from the gate lane, and the
     // two newest saved by hand.
     for path in old_goldens(repo) {
-        report.bytes += fsclone::measure(&path).1;
-        if fs::remove_dir_all(&path).is_ok() {
+        let bytes = fsclone::measure(&path).1;
+        if crate::cargo::remove_saved(repo, &path) {
+            report.bytes += bytes;
             report.goldens += 1;
         }
     }

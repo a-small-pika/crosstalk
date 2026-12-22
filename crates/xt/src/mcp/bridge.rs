@@ -113,9 +113,6 @@ fn argv(name: &str, args: &Value) -> Result<Vec<String>> {
     if name == "xt_cli" {
         return arguments(args, "args");
     }
-    if name == "plug_queue" {
-        return Ok(vec!["plug".into(), "--queue".into(), "--json".into()]);
-    }
     let tool = catalog().iter().find(|t| t.schema["name"] == name).with_context(|| format!("unknown tool {name}"))?;
     for key in args.as_object().context("expected arguments object")?.keys() {
         if key != "background" && tool.schema["inputSchema"]["properties"].get(key).is_none() {
