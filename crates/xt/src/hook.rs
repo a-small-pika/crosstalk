@@ -493,9 +493,43 @@ fn others_processes(repo: &Repo, mine: Option<&str>, ids: &[u32], names: &[Strin
     out
 }
 
+/// What to say to a PowerShell command that moves into a wire and then gives
+/// .NET a relative path that ends up in another checkout, mostly the main
+/// folder: `Set-Location` does not move .NET.
+fn dotnet_outside_the_wire(command: &str, start: &Path) -> Option<String> {
+    let mut astray = crate::pwsh::astray(command, start);
+    astray.dedup_by(|a, b| a.here == b.here && a.net == b.net);
+    astray.into_iter().find_map(|a| {
+        let repo = Repo::open(&a.here).ok().filter(|r| r.initialised)?;
+        let (root, _) = wire::locate(&repo, &a.here)?;
+        let lands = a.net.join(&a.path);
+        let place = match wire::locate(&repo, &lands) {
+            Some((other, _)) if other == root => return None,
+            Some((other, _)) => format!("in the wire at {}", other.display()),
+            None if crate::procs::within(&crate::procs::fold(&lands), &crate::procs::fold(&repo.main)) => {
+                "in the main folder".to_string()
+            }
+            None => "outside your wire".to_string(),
+        };
+        Some(format!(
+            "Crosstalk: .NET does not follow `Set-Location`. It reads a relative path from the folder the shell started in \
+             ({}), so `{}` with `{}` would use {}, {place}, and not the file in {}. Nothing was run. Give .NET full \
+             paths, as in `\"$PWD\\{}\"`, or put `[Environment]::CurrentDirectory = $PWD` right after `Set-Location`, \
+             and run it again.",
+            a.net.display(),
+            a.call,
+            a.path,
+            lands.display(),
+            a.here.display(),
+            a.path
+        ))
+    })
+}
+
 /// `PreToolUse` for shell commands. Refuses, each with what to do instead:
 /// `git stash` (stashes are shared by every worktree); deleting a wire by
-/// hand; the owner's housekeeping commands, unless `XT_OWNER=1`; and a
+/// hand; the owner's housekeeping commands, unless `XT_OWNER=1`; a
+/// PowerShell script whose .NET calls miss the wire it moved to; and a
 /// command that points Cargo's build folder outside the wire (every wire
 /// builds into its own `target`; a shared one makes agents wait on each
 /// other's builds and mixes their output).
@@ -515,6 +549,12 @@ fn guard_shell(input: &serde_json::Value) -> Result<()> {
     }
     let stash = command.contains("stash") && uses_git_stash(command);
     let powershell = input["tool_name"].as_str() == Some("PowerShell");
+    if powershell && command.to_ascii_lowercase().contains("io.") {
+        if let Some(reason) = dotnet_outside_the_wire(command, &input_cwd(input)) {
+            deny(&reason);
+            return Ok(());
+        }
+    }
     let by_owner = std::env::var_os("XT_OWNER").is_some() || command.contains("XT_OWNER=1");
     let owner = (command.contains("xt") && !by_owner).then(|| owner_command_in(command)).flatten();
     let removal = ["rm", "Remove-Item", "rmdir", "rd ", "del ", "ri ", "worktree"].iter().any(|w| command.contains(w));
@@ -1465,7 +1505,7 @@ its own branch that shares disk space with the others. Work reaches trunk only t
 | Use what you built | One build with `--take <path>` for every program you use together |
 | Run a built program | `xt build --here -- <command>`, with `--gpu` if it draws |
 | Run something quick and light | Run it directly |
-| Time something | Every run you compare in one script: `xt build --exclusive --quiet-before 3s --max-hold 10m -- <script>`. If it ends with `contaminated`, deal with the program it names before one more try |
+| Time something | Every run you compare in one script: `xt build --exclusive --quiet-before 3s --max-hold 10m -- <script>`. If it ends with `contaminated`, have the program it names stopped by whoever it belongs to before one more try |
 | Run a generator or formatter | `xt own --deep <output folder>` first, for each folder it writes, or `xt own --like <wire or commit>` for all that an earlier run changed |
 | Write large output | `xt build --scratch NAME -- <command>`, writing to `XT_SCRATCH` |
 | Land | Commit, `xt plug --dry-run`, then `xt plug --check "<build and test in one command>"` |

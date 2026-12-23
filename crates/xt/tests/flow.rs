@@ -3146,6 +3146,44 @@ fn shell_hooks_keep_builds_in_the_wire_and_explain_a_refused_write() {
 }
 
 #[test]
+fn a_powershell_script_whose_dotnet_paths_miss_the_wire_is_refused() {
+    use serde_json::json;
+    let lab = Lab::new("dotnet-paths");
+    lab.ok(&lab.repo, &["init"]);
+    let wire = lab.wire("alpha");
+    let other = lab.wire("beta");
+    // The shell starts in `from`, as Claude Code's does in the session's folder.
+    let run = |tool: &str, from: &Path, script: &str| {
+        let input = json!({ "tool_name": tool, "cwd": from.to_str().unwrap(), "tool_input": { "command": script } });
+        let said = hook(&lab, "pre-tool-use", input);
+        serde_json::from_str::<serde_json::Value>(said.trim())
+            .map(|out| {
+                assert_eq!(out["hookSpecificOutput"]["permissionDecision"], "deny", "{out}");
+                out["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap().to_string()
+            })
+            .unwrap_or_default()
+    };
+    let script = format!("Set-Location '{}'; $f='src/lib.txt'; [IO.File]::WriteAllText($f, 'x')", wire.display());
+
+    let refused = run("PowerShell", &lab.repo, &script);
+    assert!(refused.contains("in the main folder") && refused.contains("[Environment]::CurrentDirectory = $PWD"), "{refused}");
+    assert!(refused.contains(&*lab.repo.join("src/lib.txt").to_string_lossy()), "names the file it would use: {refused}");
+    let refused = run("PowerShell", &other, &script);
+    assert!(refused.contains("in the wire at") && refused.contains("beta"), "{refused}");
+
+    // The same script as the refusal says to write it, and scripts that never missed.
+    let moved = script.replace("; $f", "; [Environment]::CurrentDirectory = $PWD; $f");
+    let full = script.replace("'src/lib.txt'", "\"$PWD\\src\\lib.txt\"");
+    for fine in [moved.as_str(), full.as_str(), "[IO.File]::ReadAllText('src/lib.txt')"] {
+        assert_eq!(run("PowerShell", &lab.repo, fine), "", "{fine}");
+    }
+    assert_eq!(run("PowerShell", &wire, &script), "", "the shell started in the wire");
+    let main = format!("cd '{}'; cd '{}'; [IO.File]::ReadAllText('src/lib.txt')", wire.display(), lab.repo.display());
+    assert_eq!(run("PowerShell", &lab.repo, &main), "", "back in the main folder");
+    assert_eq!(run("Bash", &lab.repo, &script), "", "not a PowerShell script");
+}
+
+#[test]
 fn hooks_refuse_what_harms_other_wires_and_say_what_to_do_instead() {
     use serde_json::json;
     let lab = Lab::new("guards");

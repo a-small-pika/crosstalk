@@ -22,6 +22,10 @@ pub const TOPICS: [Topic; 8] = [
   `claude -w`; elsewhere run `xt wire new <name>` and work in the folder it prints. Start
   every shell and long command from your own wire's folder: a process working in a wire
   keeps it from being removed.
+- `Set-Location` does not move .NET. In a shell that started in the main folder,
+  `[IO.File]::WriteAllText('docs/a.md', ...)` writes there and not in your wire. Give .NET
+  full paths (`"$PWD\docs\a.md"`), or put `[Environment]::CurrentDirectory = $PWD` after
+  `Set-Location`.
 - What a new wire holds decides how long it takes. `--light` leaves out saved build output
   and the seed list's files (`xt wire seed` adds those later); `--no-seed` keeps the build
   output; `--seed-group <group>` picks the assets; `--no-build-output` leaves out only the

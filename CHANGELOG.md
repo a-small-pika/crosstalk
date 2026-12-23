@@ -3,6 +3,21 @@
 Crosstalk is a preview. Versions before 1.0 may change commands and the layout of
 `.git\crosstalk` between minor versions; the notes below say when one does.
 
+## 0.31.1
+
+### Fixed
+
+- In Claude Code, a PowerShell script that moves into a wire and then gives .NET a
+  relative path no longer works on the wrong checkout without a word. `Set-Location` does
+  not move .NET, so `[IO.File]::WriteAllText('docs/a.md', ...)` wrote to the main folder,
+  and `ReadAllText` read the main folder's version. The hook now refuses such a command
+  before it runs, names the file it would have used, and says how to correct it. It also
+  follows paths held in variables and lists. A path it cannot work out, such as a
+  function's parameter, is let through.
+- The instructions that `xt agents install` writes no longer read as leave to stop other
+  people's programs after a `contaminated` timing: whoever a program belongs to stops it.
+  Run `xt agents install` again to update that section.
+
 ## 0.31.0
 
 Fixes for builds with C++ in them, for timings that Crosstalk itself disturbed, and for

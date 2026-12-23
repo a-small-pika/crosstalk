@@ -33,6 +33,7 @@ mod plug;
 mod procs;
 mod provenance;
 mod purge;
+mod pwsh;
 mod repo;
 mod rustcache;
 mod seed;
