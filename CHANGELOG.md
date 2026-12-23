@@ -3,7 +3,9 @@
 Crosstalk is a preview. Versions before 1.0 may change commands and the layout of
 `.git\crosstalk` between minor versions; the notes below say when one does.
 
-## 0.31.1
+## 0.31.2
+
+The v0.31.1 tag failed one of its tests before publication, so this version takes its place.
 
 ### Fixed
 

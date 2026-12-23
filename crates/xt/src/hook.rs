@@ -502,7 +502,13 @@ fn dotnet_outside_the_wire(command: &str, start: &Path) -> Option<String> {
     astray.into_iter().find_map(|a| {
         let repo = Repo::open(&a.here).ok().filter(|r| r.initialised)?;
         let (root, _) = wire::locate(&repo, &a.here)?;
-        let lands = a.net.join(&a.path);
+        // In full and with one kind of separator: a shell may give a folder by
+        // its short name (`RUNNER~1`).
+        let full = |p: &Path| {
+            let long = crate::procs::long_name(p).into_owned();
+            std::path::absolute(&long).unwrap_or(long)
+        };
+        let lands = full(&a.net.join(&a.path));
         let place = match wire::locate(&repo, &lands) {
             Some((other, _)) if other == root => return None,
             Some((other, _)) => format!("in the wire at {}", other.display()),
@@ -516,11 +522,11 @@ fn dotnet_outside_the_wire(command: &str, start: &Path) -> Option<String> {
              ({}), so `{}` with `{}` would use {}, {place}, and not the file in {}. Nothing was run. Give .NET full \
              paths, as in `\"$PWD\\{}\"`, or put `[Environment]::CurrentDirectory = $PWD` right after `Set-Location`, \
              and run it again.",
-            a.net.display(),
+            full(&a.net).display(),
             a.call,
             a.path,
             lands.display(),
-            a.here.display(),
+            full(&a.here).display(),
             a.path
         ))
     })

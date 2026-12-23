@@ -3167,7 +3167,9 @@ fn a_powershell_script_whose_dotnet_paths_miss_the_wire_is_refused() {
 
     let refused = run("PowerShell", &lab.repo, &script);
     assert!(refused.contains("in the main folder") && refused.contains("[Environment]::CurrentDirectory = $PWD"), "{refused}");
-    assert!(refused.contains(&*lab.repo.join("src/lib.txt").to_string_lossy()), "names the file it would use: {refused}");
+    // Not compared in full: the lab's folder may be given by its short name.
+    let used = Path::new("repo").join("src").join("lib.txt");
+    assert!(refused.contains(&*used.to_string_lossy()), "names the file it would use: {refused}");
     let refused = run("PowerShell", &other, &script);
     assert!(refused.contains("in the wire at") && refused.contains("beta"), "{refused}");
 
