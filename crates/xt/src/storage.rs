@@ -161,7 +161,16 @@ fn batches(root: &Path, plan: &mut Plan) -> Vec<Batch> {
 }
 
 fn trim(root: &Path, limit: u64, plan: &mut Plan) {
-    let mut groups = batches(root, plan);
+    trim_groups(root, batches(root, plan), limit, plan);
+}
+
+fn reclaim_for_limit(root: &Path, bytes: u64, plan: &mut Plan) {
+    let groups = batches(root, plan);
+    let total = groups.iter().map(|g| g.footprint.owned).sum::<u64>();
+    trim_groups(root, groups, total.saturating_sub(bytes), plan);
+}
+
+fn trim_groups(root: &Path, mut groups: Vec<Batch>, limit: u64, plan: &mut Plan) {
     let mut owned = groups.iter().map(|g| g.footprint.owned).sum::<u64>();
     // Prefer old profiles with the most uniquely held blocks. Shared-only
     // batches buy no space. Rebuilding one leaves newer profiles warm.
@@ -234,6 +243,19 @@ fn trim(root: &Path, limit: u64, plan: &mut Plan) {
     }
 }
 
+fn slot_folders(repo: &Repo, i: usize) -> impl Iterator<Item = PathBuf> {
+    let legacy = repo.cfg.xt_dir.join("slots").join(i.to_string());
+    std::iter::once(warm::folder(repo, i))
+        .chain(repo.single_target().then_some(legacy))
+        .filter(|p| p.join("target").is_dir())
+}
+
+fn check_folders(repo: &Repo) -> impl Iterator<Item = PathBuf> {
+    std::iter::once(crate::trunkcheck::folder(repo))
+        .chain(repo.single_target().then(|| repo.cfg.xt_dir.join("check/trunk")))
+        .filter(|p| p.join("target").is_dir())
+}
+
 pub fn plan(repo: &Repo, dry_run: bool, reclaim: bool, landed: bool) -> Result<Plan> {
     let Some(_barrier) = slots::maintenance(repo)? else {
         bail!("exclusive timing active or waiting. Retry storage maintenance later")
@@ -245,8 +267,7 @@ pub fn plan(repo: &Repo, dry_run: bool, reclaim: bool, landed: bool) -> Result<P
     } else {
         let users = crate::wire::Users::look(repo);
         for i in 0..repo.build_slots() {
-            let path = warm::folder(repo, i);
-            if !path.is_dir() {
+            if slot_folders(repo, i).next().is_none() {
                 continue;
             }
             let _slot = if dry_run {
@@ -262,14 +283,15 @@ pub fn plan(repo: &Repo, dry_run: bool, reclaim: bool, landed: bool) -> Result<P
                 };
                 Some(slot)
             };
-            if !warm::registered(repo, i) || users.of(&path).is_some() {
-                report.skipped.push(format!("slot {i} unverified or in use"));
-                continue;
+            for path in slot_folders(repo, i) {
+                if !warm::registered_at(repo, &path) || users.of(&path).is_some() {
+                    report.skipped.push(format!("slot {i} unverified or in use"));
+                    continue;
+                }
+                trim(&path, 0, &mut report);
             }
-            trim(&path, 0, &mut report);
         }
-        let path = crate::trunkcheck::folder(repo);
-        if path.is_dir() {
+        for path in check_folders(repo) {
             if let Some(_lock) = slots::try_named(repo, "trunk-check")? {
                 if verified(repo, &path) && users.of(&path).is_none() {
                     trim(&path, 0, &mut report)
@@ -368,9 +390,75 @@ pub fn enforce(repo: &Repo, space: &crate::volume::Space, reserved: u64) -> Resu
     if gb == 0 {
         return Ok(());
     }
-    let used = used(repo, space);
-    if used.saturating_add(reserved) > limit(gb) {
-        bail!("storage limit of {gb} GiB reached. {} in use plus {} for this request, active reservations and margin. Run xt gc --dry-run --reclaim and xt du. Keep outputs in the wire or registered scratch. No command started.",human(used),human(reserved))
+    let mut occupied = used(repo, space);
+    let cap = limit(gb);
+    let excess = |n: u64| n.saturating_add(reserved).saturating_sub(cap);
+    if excess(occupied) > 0 && reserved <= cap {
+        // Aggregate limits include other volumes. The free-space trigger on
+        // the build volume alone can never see this shortfall.
+        let wanted = space.free.saturating_add(excess(occupied));
+        if let Some(room) = crate::housekeep::make_room(repo, None, crate::housekeep::Need::Budget(wanted)) {
+            eprintln!("crosstalk: {}", room.describe());
+        }
+        let remeasure = || {
+            crate::volume::space(repo)
+                .map(|s| used(repo, &s))
+                .context("cannot recheck storage limit")
+        };
+        occupied = remeasure()?;
+        let mut plan = Plan::default();
+        for index in 0..repo.build_slots() {
+            if excess(occupied) == 0 {
+                break;
+            }
+            if slot_folders(repo, index).next().is_none() {
+                continue;
+            }
+            let Ok(Some(_slot)) = slots::try_index(repo, index, "xt", "making room before admission") else {
+                continue;
+            };
+            for path in slot_folders(repo, index) {
+                if excess(occupied) == 0 {
+                    break;
+                }
+                if crate::wire::is_in_use(&path) {
+                    continue;
+                }
+                if repo.single_target() && path == warm::folder(repo, index) {
+                    let _ = warm::BuildTarget::recover(repo, &path);
+                } else if warm::registered_at(repo, &path) {
+                    reclaim_for_limit(&path, excess(occupied), &mut plan);
+                }
+                occupied = remeasure()?;
+            }
+        }
+        if excess(occupied) > 0 {
+            if let Ok(Some(_guard)) = slots::try_quiet(repo, "trunk-check") {
+                for path in check_folders(repo) {
+                    if excess(occupied) == 0 {
+                        break;
+                    }
+                    if !verified(repo, &path) || crate::wire::is_in_use(&path) {
+                        continue;
+                    }
+                    if repo.single_target() && path == crate::trunkcheck::folder(repo) {
+                        let _ = warm::BuildTarget::recover(repo, &path);
+                    } else {
+                        reclaim_for_limit(&path, excess(occupied), &mut plan);
+                    }
+                    occupied = remeasure()?;
+                }
+            }
+        }
+        if plan.removed_files > 0 {
+            eprintln!(
+                "crosstalk: released {} idle Cargo intermediates before rechecking the storage limit",
+                plan.removed_files
+            );
+        }
+    }
+    if excess(occupied) > 0 {
+        bail!("storage limit of {gb} GiB reached. {} in use plus {} for this request, active reservations and margin. Run xt gc --dry-run --reclaim and xt du. Keep outputs in the wire or registered scratch. No command started.",human(occupied),human(reserved))
     }
     Ok(())
 }
@@ -612,6 +700,9 @@ pub fn brief(repo: &Repo) -> String {
         fmt(repo.cfg.storage_limit_gb),
         fmt(repo.cfg.slot_limit_gb)
     );
+    if repo.single_target() {
+        line.push_str(" Single Cargo target, private build clones.");
+    }
     if let Some(s) = crate::volume::space(repo) {
         if let (Some(bytes), Some(host)) = (s.file_bytes, s.host_free) {
             line.push_str(&format!(
@@ -624,4 +715,68 @@ pub fn brief(repo: &Repo) -> String {
         }
     }
     line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aggregate_admission_reclaims_only_idle_verified_files_and_measures_again() {
+        let root = std::env::temp_dir().join(format!(
+            "xt-pressure-{}-{}",
+            std::process::id(),
+            crate::repo::now_unix()
+        ));
+        fs::create_dir(&root).unwrap();
+        let main = root.join("main");
+        fs::create_dir(&main).unwrap();
+        git::git(&main, ["init", "-q", "-b", "main"]).unwrap();
+        git::git(
+            &main,
+            [
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "initial",
+            ],
+        )
+        .unwrap();
+        let mut repo = Repo::discover(&main).unwrap();
+        repo.cfg.xt_dir = root.join("xt");
+        repo.cfg.wires_root = root.join("wires");
+        repo.cfg.storage_limit_gb = 1;
+        repo.cfg.min_free_gb = Some(0);
+        repo.cfg.single_target = Some(false);
+        fs::create_dir(&repo.cfg.wires_root).unwrap();
+        let at = crate::trunkcheck::folder(&repo);
+        git::git(&main, ["worktree", "add", "--detach", at.to_str().unwrap(), "HEAD"]).unwrap();
+        let profile = at.join("target/debug");
+        fs::create_dir_all(profile.join("deps")).unwrap();
+        fs::create_dir_all(profile.join(".fingerprint")).unwrap();
+        let cache = profile.join("deps/libdemo-0123456789abcdef.rlib");
+        let note = profile.join("deps/keep.txt");
+        fs::write(&cache, vec![42; 2 << 20]).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&cache)
+            .unwrap()
+            .sync_all()
+            .unwrap();
+        fs::write(&note, "keep").unwrap();
+        let space = crate::volume::space(&repo).unwrap();
+        let reserve = GIB - used(&repo, &space) + (1 << 20);
+        assert!(reserve < GIB);
+        let lock = slots::acquire_quiet(&repo, "trunk-check").unwrap();
+        assert!(enforce(&repo, &space, reserve).is_err());
+        assert!(cache.exists());
+        drop(lock);
+        enforce(&repo, &space, reserve).unwrap();
+        assert!(!cache.exists() && note.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
 }

@@ -73,6 +73,7 @@ fn free(repo: &Repo) -> Option<u64> {
 
 impl<'a> Budget<'a> {
     pub fn start(repo: &'a Repo, slot: usize, at: &Path, commands: &[&str], cold: bool) -> Result<Option<Self>> {
+        crate::temporary::sweep(repo, None, None);
         let Some(space) = volume::space(repo) else {
             if repo.cfg.storage_limit_gb > 0 {
                 anyhow::bail!("cannot measure storage limit. Check xt doctor")

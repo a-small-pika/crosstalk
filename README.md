@@ -65,8 +65,8 @@ flowchart LR
   cover, per-wire extra checks, retries to tell flaky checks from failing ones,
   evidence of what was verified by hand, and a report of what each landing did and
   did not test.
-- **Build sharing for Rust:** a compile cache shared by every wire, build folders that
-  stay warm between agents, saved build output for new wires, and build slots so
+- **Build sharing for Rust:** a shared compile cache, one saved Cargo target
+  for private build clones on ReFS, and build slots so
   agents take turns instead of all compiling at once. Short builds can use idle
   slots while a benchmark waits. Once it starts, it holds every slot.
 - **Shared disk budget** for builds and checks. Crosstalk learns how much space
@@ -210,6 +210,18 @@ Only `landed` means that the call advanced trunk. A wire creation that reports
 See the [MCP result reference](docs/guide.md#mcp-server).
 
 ## Keeping storage bounded
+
+With block sharing, `xt init --single-target on` is the default. Each warm
+build starts from the saved Cargo output when available and releases its
+private target when done. Use `xt build --take target/debug/app.exe -- cargo build`
+to keep a binary. `--single-target off` retains per-slot incremental builds.
+
+With a cache folder configured, commands and hooked sessions get private
+temporary folders. Store results you need outside TEMP. Refresh existing hooks
+with `xt agents install --refresh` and start a new session. Previously untracked
+temp directories stay intact. `xt du` lists the largest ones separately.
+An owner can run `xt volume compact --when-idle` to wait for an idle Windows
+volume and return freed space to the host.
 
 Run `xt du` for unique usage and host space. Inspect `xt gc --dry-run`
 for ordinary cleanup or `xt gc --dry-run --reclaim` for idle Cargo caches.

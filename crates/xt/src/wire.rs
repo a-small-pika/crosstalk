@@ -617,6 +617,7 @@ pub fn create(repo: &Repo, name: &str, from: Option<&str>, verify: bool, full: b
     }
     crate::metrics::begin_wire();
     let _quiet = crate::slots::background(repo)?;
+    crate::temporary::sweep(repo, None, None);
     if repo.cfg.storage_limit_gb > 0 {
         let volume = crate::volume::space(repo).context("cannot measure storage limit")?;
         crate::storage::enforce(repo, &volume, 256 << 20)?;
@@ -1082,6 +1083,12 @@ pub fn set_scratch(repo: &Repo, name: &str, add: Option<&Path>, remove: Option<&
     let mut rec = record_named(repo, name)?;
     if let Some(path) = add {
         let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        if path.ancestors().any(|p| p.join(".xt-owner").is_file()) {
+            bail!(
+                "{} is in disposable TEMP. Use xt build --scratch NAME for retained output.",
+                path.display()
+            );
+        }
         if let Some(why) = scratch_refusal(repo, &path) {
             bail!("{} cannot be a scratch folder: {why}", path.display());
         }

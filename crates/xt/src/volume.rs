@@ -459,8 +459,9 @@ pub fn status_advice(s: &Space) -> Vec<String> {
 /// Refuse while anything uses the volume: it is detached for a moment.
 fn must_be_idle(root: &Path) -> Result<()> {
     let mut busy = Vec::new();
-    if let Ok(dir) = std::fs::read_dir(root) {
-        for entry in dir.flatten() {
+    {
+        for entry in std::fs::read_dir(root)? {
+            let entry = entry?;
             let name = entry.file_name().to_string_lossy().to_lowercase();
             if name == "$recycle.bin" || name == "system volume information" || !entry.path().is_dir() {
                 continue;
@@ -470,6 +471,23 @@ fn must_be_idle(root: &Path) -> Result<()> {
             }
         }
     }
+    let folded = crate::procs::fold(root);
+    let mut holders: Vec<_> = crate::procs::open_under(std::slice::from_ref(&folded))
+        .into_iter()
+        .map(|(pid, p)| format!("pid {pid} {p}"))
+        .collect();
+    for p in crate::procs::list() {
+        if [p.cwd.as_ref(), p.exe.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|path| crate::procs::within(path, &folded))
+        {
+            holders.push(format!("{} (pid {})", p.name, p.pid));
+        }
+    }
+    holders.sort();
+    holders.dedup();
+    busy.extend(holders.into_iter().take(8));
     if !busy.is_empty() {
         bail!(
             "these folders on the volume are in use: {}. The volume is detached for a moment, so stop the agents, builds and terminals working there first. Nothing was changed.",
@@ -536,6 +554,9 @@ pub fn compact_script(file: &Path, letter: char) -> String {
     format!(
         "$before = (Get-Item -LiteralPath '{file}').Length
 $v = Get-VHD -Path '{file}'
+if (!$v.Attached -or $v.DiskNumber -ne (Get-Partition -DriveLetter {letter}).DiskNumber) {{
+    throw 'The configured drive no longer matches the attached virtual disk.'
+}}
 if ($v.Attached) {{
     Optimize-Volume -DriveLetter {letter} -ReTrim | Out-Null
     Dismount-VHD -Path '{file}'
@@ -555,7 +576,7 @@ if ($v.VhdType -eq 'Dynamic' -and $v.BlockSize -gt {BLOCK_BYTES}) {{
 
 /// Give the host disk back the room that was freed inside the volume: a
 /// volume that grows as used never shrinks by itself.
-pub fn compact(repo: &crate::repo::Repo, dry_run: bool) -> Result<String> {
+pub fn compact(repo: &crate::repo::Repo, dry_run: bool, when_idle: bool) -> Result<String> {
     let file = repo.cfg.volume_file.clone().context("this repository's wires are not on a volume in a file")?;
     must_be_disk_file(&file)?;
     let s = space(repo).context("the wires' volume cannot be read")?;
@@ -563,11 +584,34 @@ pub fn compact(repo: &crate::repo::Repo, dry_run: bool) -> Result<String> {
     if dry_run {
         return Ok(format!("Would run, with administrator rights:\n\n{script}"));
     }
-    let _guard = crate::slots::cold_reset(repo)?;
-    let _plug = crate::slots::try_named(repo, "plug-queue")?.context("plug active")?;
-    let _check = crate::slots::try_named(repo, "trunk-check")?.context("trunk check active")?;
-    must_be_idle(&s.root)?;
-    run_as_admin(&script)
+    let idle = || -> Result<_> {
+        let guard = crate::slots::cold_reset(repo)?;
+        let plug = crate::slots::try_named(repo, "plug-queue")?.context("plug active")?;
+        let check = crate::slots::try_named(repo, "trunk-check")?.context("trunk check active")?;
+        must_be_idle(&s.root)?;
+        Ok((guard, plug, check))
+    };
+    let start = Instant::now();
+    let mut quiet = false;
+    let mut last = String::new();
+    loop {
+        match idle() {
+            Ok(_locks) if !when_idle || quiet => return run_as_admin(&script),
+            Ok(_) => quiet = true,
+            Err(e) if !when_idle => return Err(e),
+            Err(e) => {
+                quiet = false;
+                if e.to_string() != last {
+                    last = e.to_string();
+                    eprintln!("crosstalk: waiting to compact: {last}");
+                }
+            }
+        }
+        if start.elapsed() >= Duration::from_secs(86400) {
+            bail!("still busy after a day. Nothing detached. {last}");
+        }
+        std::thread::sleep(Duration::from_secs(30));
+    }
 }
 
 /// The block size of a volume file that grows as used, in bytes: `None` for

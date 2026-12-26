@@ -1685,7 +1685,7 @@ pub fn run_in(repo: &Repo, command: &[String], limit: Option<Duration>, cwd: Opt
 /// As [`run_in`], with control over `CARGO_TARGET_DIR` and extra environment
 /// variables.
 pub fn run_with(repo: &Repo, command: &[String], opts: RunOptions<'_>) -> Result<i32> {
-    let child = start_command(repo, command, opts, false)?;
+    let (child, _temp) = start_command(repo, command, opts, false)?;
     wait_command(child, &command[0], opts.limit)
 }
 
@@ -1694,7 +1694,7 @@ pub fn run_piped(
     repo: &Repo, command: &[String], opts: RunOptions<'_>,
     read: impl FnOnce(std::process::ChildStdout) -> Result<()> + Send,
 ) -> Result<i32> {
-    let mut child = start_command(repo, command, opts, true)?;
+    let (mut child, _temp) = start_command(repo, command, opts, true)?;
     let stdout = child.stdout.take().context("missing command output pipe")?;
     std::thread::scope(|scope| {
         let reader = scope.spawn(move || read(stdout));
@@ -1704,9 +1704,14 @@ pub fn run_piped(
     })
 }
 
-fn start_command(repo: &Repo, command: &[String], opts: RunOptions<'_>, pipe: bool) -> Result<std::process::Child> {
+fn start_command(
+    repo: &Repo,
+    command: &[String],
+    opts: RunOptions<'_>,
+    pipe: bool,
+) -> Result<(std::process::Child, crate::temporary::CommandTemp)> {
     let (program, args) = command.split_first().context("no command given")?;
-    let env = crate::cache::prepare(repo);
+    let (env, _temp) = crate::cache::prepare(repo)?;
     let found = on_path(program);
     // From PowerShell or cmd, `bash` is the WSL launcher, which sees another
     // file system. That is rarely what was meant, so it is said.
@@ -1750,7 +1755,7 @@ fn start_command(repo: &Repo, command: &[String], opts: RunOptions<'_>, pipe: bo
     if WATCH_ERRORS.load(std::sync::atomic::Ordering::Relaxed) {
         eprintln!("crosstalk: started {program} (pid {})", child.id());
     }
-    Ok(child)
+    Ok((child, _temp))
 }
 
 // A CLI build runs a single command. Preserve stderr byte for byte and

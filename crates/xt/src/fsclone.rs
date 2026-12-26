@@ -769,10 +769,24 @@ impl Shared {
 /// What files share is kept aside, so that it can be counted once over many
 /// folders.
 pub fn footprint(root: &Path) -> Footprint {
+    measure_tree(root, false)
+}
+
+pub fn without_temp_dirs(root: &Path) -> Footprint {
+    measure_tree(root, true)
+}
+
+fn measure_tree(root: &Path, split_temp: bool) -> Footprint {
     let files: Vec<(PathBuf, u64)> = walkdir::WalkDir::new(root)
         .follow_root_links(false)
         .follow_links(false)
         .into_iter()
+        .filter_entry(|e| {
+            !split_temp
+                || !e.file_type().is_dir()
+                || (crate::temporary::plain(e.path())
+                    && !(e.depth() == 2 && e.path().parent() == Some(root.join("tmp").as_path())))
+        })
         .flatten()
         .filter(|e| e.file_type().is_file())
         .map(|e| {

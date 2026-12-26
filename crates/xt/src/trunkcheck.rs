@@ -61,7 +61,10 @@ fn remember(repo: &Repo, run: &Run) {
 
 /// Where the trunk checks run.
 pub fn folder(repo: &Repo) -> PathBuf {
-    repo.cfg.xt_dir.join("check").join("trunk")
+    repo.cfg
+        .xt_dir
+        .join("check")
+        .join(if repo.single_target() { "cow-trunk" } else { "trunk" })
 }
 
 /// Bring the trunk-check worktree to `commit`, making it the first time.
@@ -119,8 +122,16 @@ pub fn prepare_made(repo: &Repo, at: &Path, commit: &str) -> Result<Option<crate
         let _ = fs::remove_dir_all(at);
     }
     // Every folder a real copy: nothing links into a base that may go.
-    let made = crate::wire::materialize(repo, at, commit, None, true, false, true)
-        .with_context(|| format!("making the folder {}", at.display()))?;
+    let made = crate::wire::materialize(
+        repo,
+        at,
+        commit,
+        None,
+        true,
+        false,
+        !repo.single_target() || at == crate::cargo::lane_path(repo),
+    )
+    .with_context(|| format!("making the folder {}", at.display()))?;
     seed(repo, at);
     Ok(Some(made))
 }
@@ -168,9 +179,10 @@ pub fn run(repo: &Repo, if_due: bool) -> Result<std::result::Result<Run, String>
         .partition(|c| prev_failed.contains(&c.run) || changed.as_ref().map(|files| c.applies(files)).unwrap_or(true));
     let at = folder(repo);
     prepare(repo, &at, &trunk)?;
+    let _target = crate::warm::BuildTarget::begin(repo, &at)?;
     let logs = repo.state.join("logs");
     fs::create_dir_all(&logs)?;
-    let env = crate::cache::prepare(repo);
+    let (env, _temp) = crate::cache::prepare(repo)?;
     let id = format!("{}-{}", now_unix(), std::process::id());
     let limit = Duration::from_secs(match repo.cfg.trunk_check_timeout_secs {
         0 => 7200,
@@ -194,7 +206,9 @@ pub fn run(repo: &Repo, if_due: bool) -> Result<std::result::Result<Run, String>
         turn.say(&format!("check {} of {}: {}", i + 1, wanted.len(), check.run));
         let mut cmd = slots::shell(&check.run);
         crate::cache::apply(&mut cmd, &env);
-        cmd.env("XT_KEEP_INCREMENTAL", "1");
+        if !repo.single_target() {
+            cmd.env("XT_KEEP_INCREMENTAL", "1");
+        }
         let mut child = cmd
             .current_dir(&at)
             .stdin(Stdio::null())

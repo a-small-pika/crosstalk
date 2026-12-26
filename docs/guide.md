@@ -1146,8 +1146,23 @@ Warm builds are on by default where the wires' volume shares blocks (a ReFS Dev 
 elsewhere each folder would be a full copy of the repository, so they stay off unless
 asked for. With warm builds on, `xt build -- cargo ...` from a wire does not build in the
 wire.
-Each build slot has a folder of its own in Crosstalk's folder (`slots\<n>`), at a fixed
-path, which keeps its `target` from build to build, whichever wire asked:
+Each build slot has a fixed checkout. With block sharing, **single target** is
+the default. A warm command clones the saved Cargo target that matches its
+lockfile and compiler into `slots/cow-<n>`. A missing baseline means a cold build.
+`xt build --warm-up -- cargo build` prepares one baseline from trunk. The gate
+continues to publish checked snapshots under the save lock. New wires can still
+receive private clones. The gate's working folder, shared compile cache,
+explicit `--here` builds and files published with `--take` have separate lifetimes.
+
+The private target goes after publication, including on command failure. Trunk
+checks and previews also use disposable targets. A busy target waits for a later
+cleanup. A private marker and matching record protect unrecognized targets.
+Older numbered slot folders and the old trunk-check directory are left alone
+when switching modes. Their verified idle Cargo intermediates remain eligible
+for reclamation. The tradeoff is rebuilding path-specific incremental
+state. `xt init --single-target off` selects persistent per-slot targets.
+`--single-target on` can also be requested on a plain filesystem, where copies
+cost their full size.
 
 - The wire's files are taken as they are, uncommitted and new ones included, as a Git
   commit that touches nothing in the wire. The slot's folder is brought to that
@@ -1178,9 +1193,8 @@ path, which keeps its `target` from build to build, whichever wire asked:
   ignores are not carried: wire-local generated output and unseeded `node_modules` stay
   in the wire, and when a warm build fails `xt build` names any ignored paths the wire
   has that the slot lacks. The line that starts the build says so.
-- What the build makes stays in the slot's folder. Run what you built through
-  `xt build` as well (`xt build -- cargo test ...`, `xt build -- cargo run ...`). The
-  last line says again where the output is, unless `--take` brought it into the wire.
+- Use `--take` in the producing command. A later command can start from a
+  different target. Put steps that depend on each other in a single script.
 - `xt build --take <path> -- cargo build ...` copies a built file or folder into the
   wire at the same path once the command has passed, while the slot is still held:
   `--take target/debug/app.exe`. `--take <path>=<where>` puts it elsewhere (a `<where>`
@@ -1219,9 +1233,9 @@ path, which keeps its `target` from build to build, whichever wire asked:
   folder cannot be brought to the wire's files in place, it is made again from scratch
   (its build output goes, the build does not). If even that fails, the build says so
   and runs in the wire instead, as `--here` would.
-- Each folder is a full copy of the repository, block-shared on ReFS, plus one warm
+- In persistent mode each folder is a full checkout, block-shared on ReFS, plus one warm
   `target`. A wire that builds only through `xt build` needs no `target` of its own.
-- **Each folder warms itself.** Incremental state cannot be copied from one folder to
+- **With single target off, each folder warms itself.** Incremental state cannot be copied from one folder to
   another (rustc throws away state from another path), so each slot's folder has to
   compile a crate once to be warm for edits to it. While it has no state for a crate,
   that crate is compiled for real there, not taken from the compile cache, which would
@@ -1459,7 +1473,10 @@ zero (off) for compatibility. Review with `xt init --show`. The aggregate
 limit counts all used space on the dedicated volume plus registered and
 retained scratch and managed caches on other volumes. On a shared disk,
 xt measures managed roots and combines their shared blocks by filesystem.
-This can take longer on large repositories. Wire creation checks available
+This can take longer on large repositories. Before refusing a request that
+could fit, xt checks for idle Cargo data to reclaim, even above the low-space
+trigger. It measures the result before admitting work. Open and unverified
+folders stay intact. Wire creation checks available
 headroom. Build and check admission also includes growth estimates and
 concurrent reservations. A refusal leaves existing work intact. This is
 admission control. A running process can write more than estimated, and
@@ -1946,6 +1963,10 @@ Omit `wire` to sign notes and task changes from the current folder.
   retrims the live volume, so that ReFS tells the file which room it freed, then
   compacts the detached file in Full mode (Quick mode finds freed room by reading an
   NTFS file system, and so finds none on ReFS).
+  `xt volume compact --when-idle` waits up to a day for two idle observations
+  30 seconds apart. It releases queue locks while waiting, then holds them
+  through one compaction. Run from outside the volume. For periodic operation
+  use an elevated owner schedule. A normal build never detaches the disk.
   Both refuse while any folder on the volume is in use, ask for administrator rights,
   and show their exact steps with `--dry-run`. Neither has been run on a real volume
   yet.
@@ -1978,7 +1999,17 @@ these variables, each pointing at a folder inside it:
 | `npm_config_cache` | `npm` | npm's cache |
 | `PIP_CACHE_DIR`, `UV_CACHE_DIR` | `pip`, `uv` | Python packages |
 | `NUGET_PACKAGES` | `nuget` | .NET packages |
-| `TEMP`, `TMP` | `tmp` | Temporary files, such as the linker's |
+| `TEMP`, `TMP`, `TMPDIR` | `tmp/xt-<id>` | Disposable files for a command or session |
+
+Keep durable results in the wire, registered scratch or landing evidence.
+Choose a folder outside managed TEMP when registering scratch.
+Commands release their private directory when they finish. SessionStart assigns
+one to a Claude Code session with a session ID and SessionEnd cleans it up.
+Refresh installed hooks and open a new session to pick up the change. On Windows
+later builds, wire creation and GC retry abandoned directories. A matching
+ownership record and marker are required. `xt du` lists the largest temporary
+folders separately and `xt du --json` includes all measured temporary folders.
+Untracked legacy folders require review.
 
 ```powershell
 xt init --cache-dir X:\cache

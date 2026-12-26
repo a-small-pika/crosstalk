@@ -269,6 +269,13 @@ Built:
   `slots::collapse_running` groups maintenance for display only. Record the
   current check failure after computing history so same-commit retries count.
 
+- **Single-target builds and temporary files.** `xt init --single-target on`
+  defaults on with block sharing. `warm::BuildTarget` leases a private clone in
+  a disposable slot or trunk-check target through publication. Retain output
+  with `--take`. `temporary.rs` owns command and hooked session TEMP under the
+  configured cache. Keep the marker and private receipt checks. `xt du` reports
+  temporary folders separately. `storage::enforce` retries after reclaiming
+  idle intermediates. `xt volume compact --when-idle` is owner-initiated.
 - **Storage policy (0.29)**. `storage.rs` accounts for physical usage and
   external scratch. `budget::Budget` reserves concurrent growth. Warm slots
   evict older unique Cargo intermediates under slot and Cargo locks. Keep

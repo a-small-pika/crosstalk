@@ -125,7 +125,7 @@ const SHORT: &[Listed] = &[
     ),
     (
         "build",
-        "Run a heavy build or test suite in a build slot, where agents take turns. Returns when the command is done, or a job_id with background. With warm builds on, Cargo runs in the slot's own folder: use `take` for output you need. Run quick commands in your shell instead.",
+        "Run a heavy build or test suite in a build slot, where agents take turns. Returns when the command is done, or a job_id with background. Use `take` for files to keep. Single-target builds discard the private Cargo target after publication. TEMP is disposable. Run quick commands in your shell instead.",
         &[
             ("command", "The program and its arguments, one per item"),
             ("take", "Output to copy into the wire after success: `<path>` or `<path>=<where>`. List every program you use together"),
@@ -464,7 +464,7 @@ fn base_tools() -> Value {
         },
         {
             "name": "scratch_add",
-            "description": "Record a folder outside the wire that holds the wire's output, such as a game's screenshots or a long run's logs. Status counts it with the wire, and removing the wire asks whether to keep or delete it, instead of leaving it behind unseen.",
+            "description": "Record a folder outside the wire and disposable TEMP that holds the wire's output, such as a game's screenshots or a long run's logs. Status counts it with the wire, and removing the wire asks whether to keep or delete it, instead of leaving it behind unseen.",
             "inputSchema": { "type": "object", "required": ["path"], "properties": {
                 "path": { "type": "string", "description": "The folder, absolute or relative to the session folder" },
                 "wire": wire.clone()
@@ -536,7 +536,7 @@ A wire is for one piece of work and goes after it lands. Finished work that wait
 Give `model`, `session` and `transcript` once, to `status` or `wire_new`. \
 \n\nHeavy builds and tests: `build`, or `xt build -- <command>` in a shell with nothing piped after it. One user at a \
 time: `xt lock <name> -- <command>`. A refused write: `own`. Find code, notes and tasks: `search`; claim a task with \
-`task_update`. Save uncommitted work with `xt checkpoint`. \
+`task_update`. Save uncommitted work with `xt checkpoint`. Keep output via `take` or registered scratch. Command and session TEMP folders are disposable. \
 \n\nWaiting: `build` and `plug` return when done. For a long one use background=true, then `job` with wait_ms=60000; do \
 not poll the queues. Read isError and structuredContent.state: only `landed` advanced trunk. After a lost connection \
 call `job` without job_id (or `xt job`), then `health` with wire and the preview's head, before repeating a write. \

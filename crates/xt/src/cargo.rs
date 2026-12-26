@@ -84,7 +84,7 @@ const FILE_TIMES: &str = "xt-file-times.txt";
 /// it and whose lock is free was left half done, and must not be used.
 const UPDATING: &str = "xt-updating.txt";
 /// The files in a saved build output that are Crosstalk's.
-const NOTES: [&str; 4] = [BUILT_AT, BUILT_FROM, FILE_TIMES, UPDATING];
+const NOTES: [&str; 5] = [BUILT_AT, BUILT_FROM, FILE_TIMES, UPDATING, ".xt-clone"];
 /// How long a landing waits for wires that are copying the saved output. It
 /// then lands without saving: the lane keeps its own output, and the next
 /// landing saves.
@@ -423,9 +423,14 @@ pub fn settle_cmake(target: &Path) -> usize {
 
 /// Give a new wire the golden build output for its lockfile, if one exists.
 pub fn restore(repo: &Repo, wire: &Path) -> Result<Option<Restored>> {
+    restore_into(repo, wire, false)
+}
+
+/// Only a newly created, marked build clone can be populated in place.
+pub(crate) fn restore_into(repo: &Repo, wire: &Path, private: bool) -> Result<Option<Restored>> {
     // Nothing saved yet: nothing to ask the compiler about.
     let any_saved = fs::read_dir(gold_dir(repo)).map(|mut d| d.next().is_some()).unwrap_or(false);
-    if !any_saved || wire.join("target").exists() {
+    if !any_saved || (!private && wire.join("target").exists()) {
         return Ok(None);
     }
     let Some(key) = key(repo, wire)? else { return Ok(None) };
@@ -443,7 +448,9 @@ pub fn restore(repo: &Repo, wire: &Path) -> Result<Option<Restored>> {
         held = crate::slots::share_quiet(repo, &lock_name(gold)).ok();
         held.is_some() && usable(gold)
     });
-    let Some(gold) = gold.filter(|_| !target.exists()) else { return Ok(None) };
+    let Some(gold) = gold.filter(|_| private || !target.exists()) else {
+        return Ok(None);
+    };
     let cloner = Cloner::for_paths(&gold, wire);
     // The lane's incremental state is no use anywhere but in the lane.
     let here_too = is_lane(repo, wire);

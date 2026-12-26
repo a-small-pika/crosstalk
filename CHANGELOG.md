@@ -3,6 +3,27 @@
 Crosstalk is a preview. Versions before 1.0 may change commands and the layout of
 `.git\crosstalk` between minor versions; the notes below say when one does.
 
+## 0.32.0
+
+**Upgrading on ReFS**
+
+Use `xt build --take <path> -- cargo build` for each output you want to keep.
+Restart existing agent sessions after updating so they receive private temporary
+folders. Keep lasting results in a wire or registered scratch.
+
+### Changes
+
+- Added single-target builds, on by default with block sharing. Warm builds and
+  trunk checks release their private Cargo target after publication or failure.
+  `xt init --single-target off` keeps per-slot targets.
+- Commands and hooked sessions get private temporary directories under a configured
+  cache. Finished directories expire automatically. `xt du` separates temporary
+  output from downloads and lists the largest folders.
+- Before rejecting work at the aggregate budget, Crosstalk tries to reclaim idle
+  build data and measures again. Existing scratch and untracked temp stay intact.
+- Added `xt volume compact --when-idle`, process details for busy volumes, and
+  an exit for removal waiters left holding an empty, unregistered wire.
+
 ## 0.31.2
 
 The v0.31.1 tag failed one of its tests before publication, so this version takes its place.

@@ -98,7 +98,7 @@ fn candidates(repo: &Repo) -> Vec<(String, PathBuf)> {
     ];
     if let Ok(entries) = fs::read_dir(xt.join("slots")) {
         for e in entries.flatten() {
-            if let Ok(i) = e.file_name().to_string_lossy().parse::<usize>() {
+            if let Some(i) = crate::warm::slot_index(repo, &e.file_name().to_string_lossy()) {
                 if e.path() == crate::warm::folder(repo, i) && crate::warm::registered(repo, i) {
                     roots.push((format!("slot {i}"), e.path()));
                 }

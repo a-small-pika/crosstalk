@@ -16,7 +16,7 @@ use rayon::prelude::*;
 use crate::repo::{human, Repo};
 
 /// Each variable and the folder under the cache folder it points at.
-const VARS: [(&str, &str); 8] = [
+const VARS: [(&str, &str); 9] = [
     ("CARGO_HOME", "cargo"),
     ("BUN_INSTALL_CACHE_DIR", "bun"),
     ("npm_config_cache", "npm"),
@@ -25,6 +25,7 @@ const VARS: [(&str, &str); 8] = [
     ("NUGET_PACKAGES", "nuget"),
     ("TEMP", "tmp"),
     ("TMP", "tmp"),
+    ("TMPDIR", "tmp"),
 ];
 
 /// Written into the new Cargo home once the old one's downloads are in it.
@@ -61,7 +62,7 @@ pub fn vars(repo: &Repo) -> Vec<(&'static str, PathBuf)> {
 /// and the first time, copies Cargo's downloads into the new Cargo home so
 /// that offline builds keep working. If that cannot be done, Cargo is left
 /// where it was and the rest still moves.
-pub fn prepare(repo: &Repo) -> Vec<(&'static str, PathBuf)> {
+pub fn prepare(repo: &Repo) -> Result<(Vec<(&'static str, PathBuf)>, crate::temporary::CommandTemp)> {
     let mut out = vars(repo);
     for (_, dir) in &out {
         let _ = fs::create_dir_all(dir);
@@ -73,7 +74,8 @@ pub fn prepare(repo: &Repo) -> Vec<(&'static str, PathBuf)> {
         }
     }
     out.extend(build_settings(repo));
-    out
+    let temp = crate::temporary::assign(repo, &mut out, None)?;
+    Ok((out, temp))
 }
 
 /// How builds in wires are run, beside where their caches go: without

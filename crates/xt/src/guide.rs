@@ -128,11 +128,13 @@ pub const TOPICS: [Topic; 8] = [
   35 s`), and a pipe hides both that line and the exit code. For short output, write to a
   file and read its end.
 - With warm builds on (`xt doctor` says), `xt build -- cargo ...` runs in the slot's own
-  folder with your wire's files, uncommitted ones included, and keeps its build output, so
-  rebuilds are quick even in a new wire. Use `--warm` for a script that wraps Cargo: one
+  folder with your wire's files, uncommitted ones included.
+  Use `--warm` for a script that wraps Cargo. One
   script with all the steps takes one turn. `--here` builds in the wire itself.
-- What a warm build makes stays in the slot, which the next build overwrites. Run it
-  through `xt build` too, or bring it out while the slot is yours:
+- With `xt init --single-target on` (default with block sharing), each warm build uses
+  a private clone of the saved target. Crosstalk releases it after the command. In
+  persistent mode the next build may overwrite it. Bring out files while the slot is yours
+  with a command like
   `xt build --take target/debug/app.exe -- cargo build` (`--take <path>=<where>` puts it
   elsewhere). Repeat `--take` for every program you use together: a sibling left from an
   older build gives false results. `--replace` allows replacing a generated folder. Never
@@ -159,8 +161,13 @@ pub const TOPICS: [Topic; 8] = [
 
 ### Output and disk space
 
+- Command and hooked session temporary folders expire on completion. Save results
+  outside TEMP. `xt du` lists the largest temporary folders. The owner can request
+  `xt volume compact --when-idle` to return free blocks to the host disk.
+
 - `xt build --scratch NAME -- <command>` gives the command a registered folder in
-  `XT_SCRATCH` for large output. `xt scratch add <folder>` registers one you have;
+  `XT_SCRATCH` for large output. `xt scratch add <folder>` registers an existing folder
+  outside disposable TEMP.
   `xt scratch list` shows them. Never work around a refusal with an unregistered folder.
 - When space is short, `xt wire trim` drops build output of your wire that is cheap to
   make again. `xt du`, `xt gc --dry-run` and `xt gc --dry-run --reclaim` show the rest,

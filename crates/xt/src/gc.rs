@@ -111,6 +111,17 @@ pub fn old_goldens(repo: &Repo) -> Vec<std::path::PathBuf> {
 }
 
 pub fn run(repo: &Repo, landed: bool) -> Result<Report> {
+    crate::temporary::sweep(repo, None, None);
+    if repo.single_target() {
+        for i in 0..repo.build_slots() {
+            if let Ok(Some(_slot)) = crate::slots::try_index(repo, i, "xt", "cleaning abandoned target") {
+                let _ = crate::warm::BuildTarget::recover(repo, &crate::warm::folder(repo, i));
+            }
+        }
+        if let Ok(Some(_lock)) = crate::slots::try_quiet(repo, "trunk-check") {
+            let _ = crate::warm::BuildTarget::recover(repo, &crate::trunkcheck::folder(repo));
+        }
+    }
     let mut report = Report::default();
 
     // Lanes: only when no plug is running.
@@ -257,6 +268,7 @@ pub fn run(repo: &Repo, landed: bool) -> Result<Report> {
 
 /// Report candidates without running a sweep, pruning Git or changing a wire.
 pub fn preview(repo: &Repo, landed: bool, plan: &mut crate::storage::Plan) -> Result<()> {
+    crate::temporary::sweep(repo, None, Some(plan));
     let hour = Duration::from_secs(3600);
     let dirs = |p: &Path| fs::read_dir(p).into_iter().flatten().flatten().map(|e| e.path()).collect::<Vec<_>>();
     let days = repo.cfg.kept_days();
@@ -300,7 +312,13 @@ pub fn preview(repo: &Repo, landed: bool, plan: &mut crate::storage::Plan) -> Re
     }
     let users = wire::Users::look(repo);
     for p in dirs(&repo.cfg.xt_dir.join("slots")) {
-        let Some(i) = p.file_name().and_then(|s| s.to_str()).and_then(|s| s.parse::<usize>().ok()) else { continue };
+        let Some(i) = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|s| crate::warm::slot_index(repo, s))
+        else {
+            continue;
+        };
         if p != crate::warm::folder(repo, i) || !crate::warm::registered(repo, i) {
             plan.skipped.push(format!("unverified slot {}", p.display()));
             continue;

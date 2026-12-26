@@ -1075,13 +1075,18 @@ pub fn context_for(cwd: &Path, model_known: bool) -> Option<String> {
         if !rec.checks.is_empty() {
             text.push_str(&format!(" This wire's plug also runs: {}.", rec.checks.join("; ")));
         }
-        if repo.warm_builds_on() {
+        if repo.warm_builds_on() && repo.single_target() {
+            text.push_str(" Single target: use `xt build --take <path> -- cargo ...` for every output to keep. The build clone expires after the command.");
+        } else if repo.warm_builds_on() {
             text.push_str(match compact {
                 true => " Warm builds on: `xt build -- cargo ...` runs in a slot folder (`--take <path>` copies output here; `--here` builds in the wire).",
                 false => " `xt build -- cargo ...` runs in a warm build folder with this wire's files, so rebuilds are \
                  incremental; run what you built through `xt build` too, or copy it into the wire with \
                  `xt build --take <path> -- cargo ...`.",
             });
+        }
+        if repo.cfg.cache_dir.is_some() {
+            text.push_str(" Command and session TEMP folders are disposable. Use registered scratch to keep results.");
         }
         if repo.rust_cache_on() {
             text.push_str(match compact {
@@ -1292,6 +1297,16 @@ pub fn env_file_with(before: &str, lines: &str) -> String {
     out
 }
 
+pub fn session_end() -> Result<()> {
+    let input = read_input()?;
+    if let Some(id) = input["session_id"].as_str().filter(|s| !s.is_empty()) {
+        if let Ok(repo) = crate::repo::Repo::open(&input_cwd(&input)) {
+            crate::temporary::sweep(&repo, Some(id), None);
+        }
+    }
+    Ok(())
+}
+
 /// `SessionStart`: tell the agent where it is.
 pub fn session_start() -> Result<()> {
     let input = read_input().unwrap_or(serde_json::Value::Null);
@@ -1320,7 +1335,12 @@ pub fn session_start() -> Result<()> {
             if input["session_id"].as_str().is_some() {
                 let _ = author_of(&repo, &input, "main").save(&repo);
             }
-            let lines = crate::cache::shell_lines(&crate::cache::for_session(&repo)) + crate::cache::UNSET_TARGET_DIR + &who;
+            let mut vars = crate::cache::for_session(&repo);
+            if let Some(id) = input["session_id"].as_str().filter(|s| !s.is_empty()) {
+                crate::temporary::sweep(&repo, None, None);
+                crate::temporary::assign(&repo, &mut vars, Some(id))?;
+            }
+            let lines = crate::cache::shell_lines(&vars) + crate::cache::UNSET_TARGET_DIR + &who;
             // The hook runs again on every resume and compaction, with the
             // same file: replace what it wrote before, or the file grows
             // until the shell cannot take it in.
@@ -1404,6 +1424,7 @@ pub fn hooks_json(exe: &str) -> serde_json::Value {
         "WorktreeCreate": [{ "hooks": [hook("worktree-create")] }],
         "WorktreeRemove": [{ "hooks": [hook("worktree-remove")] }],
         "SessionStart": [{ "hooks": [hook("session-start")] }],
+        "SessionEnd": [{ "hooks": [hook("session-end")] }],
         "SubagentStart": [{ "hooks": [hook("subagent-start")] }],
         "PreToolUse": [
             { "matcher": edits, "hooks": [hook("pre-tool-use")] },
@@ -1540,6 +1561,8 @@ its own branch that shares disk space with the others. Work reaches trunk only t
   Leave findings with `xt note add <topic> "<text>"`. Track work with
   `xt task claim <id>` (`--takeover` only for an agreed handoff).
 - What one agent can use at a time: `xt lock <name> -- <command>`.
+- Single-target builds release their Cargo target after `--take`. Command and session
+  TEMP folders are disposable. Store results in the wire or registered scratch.
 - Short of disk space: `xt wire trim` in your finished wire, then show the owner
   `xt gc --dry-run --reclaim`. Never put output in an unregistered folder.
   `xt purge` is human-only.

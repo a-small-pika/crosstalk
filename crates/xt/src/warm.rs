@@ -26,7 +26,23 @@ use crate::repo::{dir_name, Repo};
 
 /// The build folder of build slot `index`.
 pub fn folder(repo: &Repo, index: usize) -> PathBuf {
-    repo.cfg.xt_dir.join("slots").join(index.to_string())
+    repo.cfg.xt_dir.join("slots").join(slot_name(repo, index))
+}
+
+fn slot_name(repo: &Repo, index: usize) -> String {
+    if repo.single_target() {
+        format!("cow-{index}")
+    } else {
+        index.to_string()
+    }
+}
+
+pub fn slot_index(repo: &Repo, name: &str) -> Option<usize> {
+    if repo.single_target() {
+        name.strip_prefix("cow-")?.parse().ok()
+    } else {
+        name.parse().ok()
+    }
 }
 
 /// Whether a command is one that warm builds are for: Cargo's.
@@ -167,15 +183,30 @@ fn note_made(record: &Path, at: &Path, wire: &str, files: Vec<String>) {
 }
 
 pub fn registered(repo: &Repo, index: usize) -> bool {
-    let path = folder(repo, index);
-    let Some(held) = fs::read(held_file(repo, index)).ok().and_then(|b| serde_json::from_slice::<Held>(&b).ok()) else {
+    registered_at(repo, &folder(repo, index))
+}
+
+/// Legacy numbered slots still contain reclaimable intermediates after an
+/// upgrade. Use their own record, never the new clone slot's HEAD.
+pub fn registered_at(repo: &Repo, path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
-    crate::storage::verified(repo, &path) && head_of(&path).as_ref() == Some(&held.head)
+    let record = repo.state.join("slots/held").join(format!("{name}.json"));
+    let Some(held) = fs::read(record)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Held>(&b).ok())
+    else {
+        return false;
+    };
+    crate::storage::verified(repo, path) && head_of(path).as_ref() == Some(&held.head)
 }
 
 fn held_file(repo: &Repo, index: usize) -> PathBuf {
-    repo.state.join("slots").join("held").join(format!("{index}.json"))
+    repo.state
+        .join("slots")
+        .join("held")
+        .join(format!("{}.json", slot_name(repo, index)))
 }
 
 /// The commit a detached build folder is at, read from its files.
@@ -510,9 +541,12 @@ pub fn in_slot<T>(repo: &Repo, index: usize, commit: &str, wire: &str, f: impl F
     for failed in crate::seed::fill(repo, &at).failed {
         eprintln!("crosstalk: not seeded into slot {index}'s folder: {failed}");
     }
+    let _target = BuildTarget::begin(repo, &at)?;
     settle_cmake(&at.join("target"));
     let since = SystemTime::now();
-    std::env::set_var("XT_KEEP_INCREMENTAL", "1");
+    if !repo.single_target() {
+        std::env::set_var("XT_KEEP_INCREMENTAL", "1");
+    }
     let out = f(&at);
     let (changed, held) = after_command(&at, commit, since);
     keep_record(repo, index, held);
@@ -734,6 +768,7 @@ pub fn run(
     taking: bool,
     required: &[PathBuf],
     with: &[String],
+    target: &mut Option<BuildTarget>,
 ) -> Result<(i32, Warm)> {
     // One look at the wire serves the snapshot and, through the times of its
     // uncommitted files, the copy back: a file the wire changed while the
@@ -753,6 +788,7 @@ pub fn run(
     for failed in crate::seed::fill(repo, &at).failed {
         eprintln!("crosstalk: not seeded into slot {index}'s folder: {failed}");
     }
+    *target = BuildTarget::begin(repo, &at)?;
     let lent = lend(repo, root, &at, &held_file(repo, index), wire, with)?;
     if let Some(parent) = last_file(repo, wire).parent() {
         let _ = fs::create_dir_all(parent);
@@ -765,7 +801,9 @@ pub fn run(
     settle_cmake(&at.join("target"));
     let since = SystemTime::now();
     // Compiles here keep their incremental state (see `rustcache`).
-    std::env::set_var("XT_KEEP_INCREMENTAL", "1");
+    if !repo.single_target() {
+        std::env::set_var("XT_KEEP_INCREMENTAL", "1");
+    }
     let run_at = if run_at.is_dir() { run_at } else { at.clone() };
     crate::seed::required(repo, &at, &run_at, required)?;
     let opts = crate::slots::RunOptions { limit, cwd: Some(&run_at), keep_target_dir: false, extra_env };
@@ -905,9 +943,12 @@ const WARM_UP: &str = " warm-up";
 
 pub fn warm_up(repo: &Repo, command: &[String], limit: Option<std::time::Duration>) -> Result<Vec<(usize, i32, u64)>> {
     let commit = repo.trunk_commit()?;
-    std::env::set_var("XT_KEEP_INCREMENTAL", "1");
+    if !repo.single_target() {
+        std::env::set_var("XT_KEEP_INCREMENTAL", "1");
+    }
     let mut out = Vec::new();
-    for index in 0..repo.build_slots() {
+    let count = if repo.single_target() { 1 } else { repo.build_slots() };
+    for index in 0..count {
         let _slot = crate::slots::acquire_index(repo, index, "warm-up", &command.join(" "))?;
         let began = std::time::Instant::now();
         let at = folder(repo, index);
@@ -917,6 +958,7 @@ pub fn warm_up(repo: &Repo, command: &[String], limit: Option<std::time::Duratio
         for failed in crate::seed::fill(repo, &at).failed {
             eprintln!("crosstalk: not seeded into slot {index}'s folder: {failed}");
         }
+        let _target = BuildTarget::begin(repo, &at)?;
         eprintln!("crosstalk: warming slot {index}'s folder ({})", at.display());
         let since = SystemTime::now();
         let code = crate::slots::run_in(repo, command, limit, Some(&at))?;
@@ -926,6 +968,10 @@ pub fn warm_up(repo: &Repo, command: &[String], limit: Option<std::time::Duratio
         let (made, held) = after_command(&at, &commit, since);
         keep_record(repo, index, held);
         note_made(&held_file(repo, index), &at, WARM_UP, made.ignored);
+        if code == 0 && repo.single_target() && at.join("Cargo.lock").is_file() && at.join("target").is_dir() {
+            crate::cargo::save(repo, &at, None, None)?;
+        }
+        drop(_target);
         crate::housekeep::trim_slot(repo, index);
         crate::storage::bound_slot(repo, index);
         out.push((index, code, began.elapsed().as_secs()));
@@ -945,7 +991,9 @@ pub fn remove_idle(repo: &Repo, keep: usize) -> usize {
     let mut removed = 0;
     let mut users = None;
     for entry in dir.flatten() {
-        let Ok(i) = entry.file_name().to_string_lossy().parse::<usize>() else { continue };
+        let Some(i) = slot_index(repo, &entry.file_name().to_string_lossy()) else {
+            continue;
+        };
         let path = entry.path();
         if i < keep || path != folder(repo, i) || crate::links::is_link(&path) || crate::links::is_link(&path.join(".git")) {
             continue;
@@ -1015,4 +1063,97 @@ pub fn describe(w: &Warm) -> String {
         ));
     }
     out
+}
+
+/// Exists only while the slot (or trunk check) lock is held, including
+/// publication of --take. Never adopt a target that we did not create.
+pub struct BuildTarget {
+    path: PathBuf,
+    receipt: PathBuf,
+    token: String,
+}
+
+impl BuildTarget {
+    pub fn begin(repo: &Repo, at: &Path) -> Result<Option<Self>> {
+        if !repo.single_target() {
+            return Ok(None);
+        }
+        let path = at.join("target");
+        let receipt = repo.state.join("target-owners").join(at.file_name().unwrap());
+        anyhow::ensure!(
+            crate::temporary::plain(&path)
+                && crate::temporary::plain(&receipt)
+                && crate::storage::verified(repo, at)
+                && git(at, ["ls-files", "--", "target"])?.is_empty(),
+            "refusing unverified, linked or tracked target at {}",
+            path.display()
+        );
+        if path.try_exists()? {
+            Self::recover(repo, at)?;
+        }
+        let token = format!("{}-{:?}", std::process::id(), SystemTime::now());
+        fs::create_dir_all(receipt.parent().unwrap())?;
+        let target = Self { path, receipt, token };
+        // Restore holds the snapshot lock and resets workspace crates that
+        // may embed paths from a different working directory.
+        fs::create_dir(&target.path)?;
+        crate::repo::atomic_write(&target.receipt, target.token.as_bytes())?;
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(target.path.join(".xt-clone"))
+            .and_then(|mut f| std::io::Write::write_all(&mut f, target.token.as_bytes()))?;
+        crate::cargo::restore_into(repo, at, true)?;
+        Ok(Some(target))
+    }
+
+    fn matches(&self) -> bool {
+        let mark = self.path.join(".xt-clone");
+        crate::temporary::plain(&mark)
+            && crate::temporary::plain(&self.receipt)
+            && !self.token.is_empty()
+            && fs::read_to_string(mark).ok().as_ref() == Some(&self.token)
+            && fs::read_to_string(&self.receipt).ok().as_ref() == Some(&self.token)
+    }
+
+    pub fn recover(repo: &Repo, at: &Path) -> Result<()> {
+        let path = at.join("target");
+        if !path.try_exists()? {
+            return Ok(());
+        }
+        let receipt = repo.state.join("target-owners").join(at.file_name().unwrap());
+        anyhow::ensure!(
+            crate::temporary::plain(&receipt)
+                && crate::storage::verified(repo, at)
+                && git(at, ["ls-files", "--", "target"])?.is_empty(),
+            "unverified build folder"
+        );
+        let token = fs::read_to_string(&receipt).unwrap_or_default();
+        let old = Self { path, receipt, token };
+        anyhow::ensure!(
+            old.matches(),
+            "unrecognized target at {} left intact",
+            old.path.display()
+        );
+        drop(old);
+        anyhow::ensure!(
+            !at.join("target").try_exists()?,
+            "previous target in use at {}",
+            at.display()
+        );
+        Ok(())
+    }
+}
+
+impl Drop for BuildTarget {
+    fn drop(&mut self) {
+        if !self.matches() {
+            return;
+        }
+        if !crate::wire::is_in_use(&self.path) && crate::temporary::release(&self.path, ".xt-clone").is_ok() {
+            let _ = fs::remove_file(&self.receipt);
+        } else {
+            eprintln!("crosstalk: target cleanup deferred for {}", self.path.display());
+        }
+    }
 }

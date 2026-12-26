@@ -658,11 +658,24 @@ fn commands_xt_runs_keep_caches_and_temporary_files_in_the_cache_folder() {
     assert!(out.status.success(), "{}", text(&out));
     let printed = String::from_utf8_lossy(&out.stdout).to_string();
     let home = cache.join("cargo");
-    for line in [format!("CARGO_HOME={}", home.display()), format!("TEMP={}", cache.join("tmp").display())] {
-        assert!(printed.lines().any(|l| l.eq_ignore_ascii_case(&line)), "no `{line}` in:\n{printed}");
-    }
-    assert!(String::from_utf8_lossy(&out.stderr).contains("copying Cargo's downloads"), "{}", text(&out));
-    for rel in ["registry/index/x/config.json", "registry/cache/x/a-1.0.crate", "git/db/dep/HEAD", "config.toml"] {
+    assert!(printed
+        .lines()
+        .any(|l| l.eq_ignore_ascii_case(&format!("CARGO_HOME={}", home.display()))));
+    let temp = printed.lines().find_map(|l| l.strip_prefix("TEMP=")).unwrap();
+    assert!(Path::new(temp).starts_with(cache.join("tmp")) && !Path::new(temp).exists());
+    assert!(printed.lines().any(|l| l == format!("TMP={temp}")));
+    assert!(printed.lines().any(|l| l == format!("TMPDIR={temp}")));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("copying Cargo's downloads"),
+        "{}",
+        text(&out)
+    );
+    for rel in [
+        "registry/index/x/config.json",
+        "registry/cache/x/a-1.0.crate",
+        "git/db/dep/HEAD",
+        "config.toml",
+    ] {
         assert!(home.join(rel).is_file(), "{rel} was not copied");
     }
     assert!(!home.join("registry/src").exists(), "unpacked sources are made again, not copied");
@@ -673,12 +686,28 @@ fn commands_xt_runs_keep_caches_and_temporary_files_in_the_cache_folder() {
 
     // A Claude Code session gets the same folders for its own shell commands.
     let env_file = lab.root.join("session-env.sh");
-    let input = serde_json::json!({ "cwd": lab.repo }).to_string();
+    let input = serde_json::json!({ "cwd": lab.repo, "session_id": "temp-life" }).to_string();
     let hook = xt_env(&lab.repo, &["hook", "session-start"], &[("CLAUDE_ENV_FILE", env_file.as_path())], &input);
     assert!(hook.status.success(), "{}", text(&hook));
     let lines = fs::read_to_string(&env_file).unwrap();
-    assert!(lines.contains(&format!("export CARGO_HOME='{}'", home.display())), "{lines}");
-    assert!(lines.contains(&format!("export TMP='{}'", cache.join("tmp").display())), "{lines}");
+    assert!(
+        lines.contains(&format!("export CARGO_HOME='{}'", home.display())),
+        "{lines}"
+    );
+    let folder = lines
+        .lines()
+        .find_map(|s| s.strip_prefix("export TMP='"))
+        .unwrap()
+        .trim_end_matches('\'');
+    let folder = Path::new(folder);
+    assert!(folder.starts_with(cache.join("tmp")) && folder.is_dir(), "{lines}");
+    fs::write(folder.join("generated"), "scratch").unwrap();
+    let legacy = cache.join("tmp/old-unowned");
+    fs::write(&legacy, "keep").unwrap();
+    assert!(xt_env(&lab.repo, &["hook", "session-end"], &[], &input)
+        .status
+        .success());
+    assert!(!folder.exists() && legacy.is_file());
 
     // Turned off, commands get the machine's own settings back.
     lab.ok(&lab.repo, &["init", "--cache-dir", "none"]);
@@ -1135,7 +1164,7 @@ fn mcp_offers_every_tool_and_acts_on_a_named_wire_from_the_main_folder() {
             "wire_wait", "wire_list", "wire_path", "wire_show", "wire_trim", "wire_migrate", "evidence_list", "scratch_list", "scratch_remove",
             "cache", "whoami", "check", "build", "lock", "note_list", "note_show", "golden_save", "agents_install",
             "agents_print", "agents_instructions", "agents_guide", "adopt", "du", "hook_worktree_create",
-            "hook_worktree_remove", "hook_session_start", "hook_subagent_start", "hook_pre_tool_use",
+            "hook_worktree_remove", "hook_session_start", "hook_session_end", "hook_subagent_start", "hook_pre_tool_use",
             "hook_post_tool_use", "index", "task_show", "task_claim", "task_done", "task_import", "web",
             "volume_create", "volume_remove", "volume_grow", "volume_compact", "volume_status", "unlock",
             "gc", "update", "plug_queue", "xt_cli", "job"
@@ -5950,6 +5979,8 @@ fn storage_gc_previews_idle_cargo_without_touching_unknown_files() {
     fs::create_dir_all(slots.join("9/target/debug/deps")).unwrap();
     let unknown = slots.join("9/target/debug/deps/libabc-0123456789abcdef.rlib");
     fs::write(&unknown, "unmanaged").unwrap();
+    lab.ok(r, &["init", "--single-target", "on"]);
+    assert!(lab.ok(r, &["init", "--show"]).contains("--single-target on"));
     let plan = lab.ok(r, &["gc", "--dry-run", "--reclaim", "--json"]);
     let value: serde_json::Value = serde_json::from_str(&plan).unwrap();
     assert!(value["estimated_bytes"].as_u64().unwrap() >= 8192, "{plan}");
@@ -6595,4 +6626,102 @@ fn giving_a_model_for_an_inherited_session_is_pointed_out() {
     assert!(said.contains("session first was recorded as model first-model and is now second-model"), "{said}");
     let own = lab.xt(&wire, &["--model", "third-model", "--session", "third", "whoami"]);
     assert!(!text(&own).contains("was recorded as"), "{}", text(&own));
+}
+
+#[test]
+fn single_target_preserves_the_baseline_and_releases_failed_and_successful_clones() {
+    let lab = Lab::new("one-target");
+    let r = &lab.repo;
+    fs::write(r.join(".gitignore"), "target/\n").unwrap();
+    fs::write(
+        r.join("Cargo.toml"),
+        "[package]\nname='small'\nversion='0.1.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    fs::write(r.join("src/main.rs"), "fn main() {}\n").unwrap();
+    fs::write(r.join("Cargo.lock"), "# This file is automatically @generated by Cargo.\n# It is not intended for manual editing.\nversion = 4\n\n[[package]]\nname = \"small\"\nversion = \"0.1.0\"\n").unwrap();
+    lab.git(r, &["add", "-A"]);
+    lab.git(r, &["commit", "-qm", "crate"]);
+    lab.ok(
+        r,
+        &[
+            "init",
+            "--single-target",
+            "on",
+            "--warm-builds",
+            "on",
+            "--build-slots",
+            "2",
+        ],
+    );
+    lab.ok(r, &["build", "--warm-up", "--", "cargo", "build", "--offline"]);
+    let slot = lab.root.join("repo.xt/slots/cow-0");
+    assert!(!slot.join("target").exists());
+    let wire = lab.wire("change");
+    let exe = if cfg!(windows) {
+        "target/debug/small.exe"
+    } else {
+        "target/debug/small"
+    };
+    assert!(wire.join(exe).is_file(), "the wire must receive the warmed binary");
+    let dest = format!("{exe}=kept-program");
+    lab.ok(&wire, &["build", "--take", &dest, "--", "cargo", "build", "--offline"]);
+    assert!(wire.join("kept-program").is_file());
+    fs::write(wire.join("src/main.rs"), "this is invalid Rust").unwrap();
+    assert!(!lab
+        .xt(&wire, &["build", "--", "cargo", "build", "--offline"])
+        .status
+        .success());
+    for i in 0..2 {
+        assert!(!lab.root.join(format!("repo.xt/slots/cow-{i}/target")).exists());
+    }
+    assert!(lab.wire("unchanged").join(exe).is_file());
+}
+
+#[test]
+fn temp_owners_only_reap_their_own_output_and_du_splits_legacy_files() {
+    let lab = Lab::new("owned-temp");
+    let cache = lab.root.join("cache");
+    lab.ok(&lab.repo, &["init", "--cache-dir", cache.to_str().unwrap()]);
+    let old = cache.join("tmp/old-playtest");
+    fs::create_dir_all(&old).unwrap();
+    fs::write(old.join("keep.txt"), "keep").unwrap();
+    let env_file = lab.root.join("session-env.sh");
+    let start = |id: &str| {
+        let input = serde_json::json!({"cwd":lab.repo,"session_id":id}).to_string();
+        let out = xt_env(
+            &lab.repo,
+            &["hook", "session-start"],
+            &[("CLAUDE_ENV_FILE", env_file.as_path())],
+            &input,
+        );
+        assert!(out.status.success(), "{}", text(&out));
+        let lines = fs::read_to_string(&env_file).unwrap();
+        PathBuf::from(
+            lines
+                .lines()
+                .find_map(|l| l.strip_prefix("export TMP='"))
+                .unwrap()
+                .trim_end_matches('\''),
+        )
+    };
+    let a = start("session-a");
+    assert_eq!(a, start("session-a"));
+    let b = start("session-b");
+    assert_ne!(a, b);
+    fs::write(b.join(".xt-owner"), "invalid").unwrap();
+    for id in ["session-a", "session-b"] {
+        let input = serde_json::json!({"cwd":lab.repo,"session_id":id}).to_string();
+        assert!(xt_env(&lab.repo, &["hook", "session-end"], &[], &input)
+            .status
+            .success());
+    }
+    assert!(!a.exists() && b.exists() && old.join("keep.txt").exists());
+    let du = lab.ok(&lab.repo, &["du", "--json"]);
+    let data: serde_json::Value = serde_json::from_str(&du).unwrap();
+    assert!(data["crosstalk"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["what"].as_str().unwrap().contains("old-playtest") && r["bytes"] == 4));
 }

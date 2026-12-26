@@ -645,7 +645,7 @@ pub fn try_checks(repo: &Repo, p: &mut Preview, who: &str) -> Result<()> {
     let mut budget = crate::budget::Budget::start(repo, slot.index, &folder, &commands, !folder.join("target").is_dir())?;
     let logs = repo.state.join("logs");
     fs::create_dir_all(&logs)?;
-    let env = crate::cache::prepare(repo);
+    let (env, _temp) = crate::cache::prepare(repo)?;
     let id = format!("{}-{}", crate::repo::dir_name(&p.wire), now_unix());
     let ran = crate::warm::in_slot(repo, slot.index, &commit, &p.wire, |at| {
         let mut ran = Vec::new();
@@ -1631,7 +1631,7 @@ fn in_lane(job: &Job, lane: &Path, commit: Option<&str>, made: Option<&wire::Mat
     let logs = repo.state.join("logs");
     fs::create_dir_all(&logs)?;
     let mut ran: Vec<CheckRun> = Vec::new();
-    let env = crate::cache::prepare(repo);
+    let (env, _temp) = crate::cache::prepare(repo)?;
     // Acquire one build slot for the whole check run instead of re-queuing
     // between checks while holding the plug queue.
     let mut phases = job.phases.get();
@@ -1863,7 +1863,9 @@ fn run_check_as(
     let mut cmd = slots::shell(&check.run);
     crate::cache::apply(&mut cmd, env);
     // The lane keeps its incremental state from plug to plug (see `rustcache`).
-    cmd.env("XT_KEEP_INCREMENTAL", "1");
+    if !repo.single_target() || lane == cargo::lane_path(repo) {
+        cmd.env("XT_KEEP_INCREMENTAL", "1");
+    }
     let mut child = cmd
         .current_dir(lane)
         .stdin(Stdio::null())

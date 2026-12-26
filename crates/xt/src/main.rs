@@ -43,6 +43,7 @@ mod status;
 mod storage;
 mod symbols;
 mod tasks;
+mod temporary;
 mod trace;
 mod trunkcheck;
 mod tui;
@@ -282,11 +283,13 @@ enum Cmd {
         /// Days a kept compile stays unused before `xt gc` removes it (default 14).
         #[arg(long)]
         rust_cache_days: Option<u64>,
-        /// Run `xt build -- cargo ...` from a wire in its build slot's own
-        /// folder, which keeps its build output and incremental state from
-        /// build to build, with the wire's files: `on` or `off`.
+        /// Build in an isolated slot with this wire's files. See --single-target
+        /// for build output retention.
         #[arg(long, value_name = "on|off")]
         warm_builds: Option<String>,
+        /// Clone one saved Cargo target for each warm build and discard private changes after --take. Defaults on with block sharing.
+        #[arg(long, value_name = "on|off")]
+        single_target: Option<String>,
         /// Let agents write down feedback on Crosstalk itself (`xt feedback`):
         /// what failed, slowed them down, confused them or was missing, and
         /// what worked well, for you to pass on. `on` or `off` (the default).
@@ -518,10 +521,8 @@ enum Cmd {
         /// where the repository does not do so by itself.
         #[arg(long)]
         warm: bool,
-        /// Run the command once in every slot's warm folder, with trunk's
-        /// files, so that each keeps incremental state for every crate it
-        /// builds: as `xt build --warm-up -- cargo build`. Each slot is taken
-        /// in turn as it comes free.
+        /// Warm the saved Cargo target once from trunk in single-target mode.
+        /// With persistent targets, warm each slot in turn.
         #[arg(long, conflicts_with_all = ["here", "warm", "exclusive"])]
         warm_up: bool,
         /// Trim every warm folder nothing is building in: incremental
@@ -542,9 +543,8 @@ enum Cmd {
         /// After the command succeeds, copy this file or folder it built out
         /// of the build folder: `<path>` to the same place in this wire, or
         /// `<path>=<destination>`. Paths are read from the folder the
-        /// command runs in. Repeatable. A warm build's output stays in its
-        /// slot's folder, which the next build there overwrites: take what
-        /// you need to keep or run.
+        /// command runs in. Repeat for every output you need before the
+        /// private target is released or a later command overwrites it.
         #[arg(long, value_name = "PATH[=TO]")]
         take: Vec<String>,
         /// Create or reuse registered output outside this wire and pass its folder as XT_SCRATCH.
@@ -1085,6 +1085,9 @@ enum VolumeCmd {
     /// Give the host disk back the room freed inside the volume. Detaches it
     /// for a moment, so every wire must be idle; asks for administrator rights.
     Compact {
+        /// Wait up to a day for two idle observations, then compact once.
+        #[arg(long)]
+        when_idle: bool,
         /// Print the exact steps instead of doing them.
         #[arg(long)]
         dry_run: bool,
@@ -1228,6 +1231,8 @@ enum HookCmd {
     WorktreeCreate,
     WorktreeRemove,
     SessionStart,
+    /// Release only the temporary folder owned by this finished Claude Code session.
+    SessionEnd,
     SubagentStart,
     PreToolUse,
     PostToolUse,
@@ -1364,6 +1369,7 @@ fn run() -> Result<i32> {
             rust_cache,
             rust_cache_days,
             warm_builds,
+            single_target,
             feedback,
             guard_main,
             trunk_check,
@@ -1404,6 +1410,10 @@ fn run() -> Result<i32> {
             }
             if let Some(d) = rust_cache_days {
                 repo.cfg.rust_cache_days = d;
+                changed = true;
+            }
+            if let Some(v) = &single_target {
+                repo.cfg.single_target = Some(on_off(v, "single-target")?);
                 changed = true;
             }
             if let Some(v) = &warm_builds {
@@ -1913,8 +1923,8 @@ fn run() -> Result<i32> {
                 VolumeCmd::Grow { size_gb, dry_run } => {
                     println!("{}", volume::grow(&Repo::open(&cwd)?, size_gb, dry_run)?);
                 }
-                VolumeCmd::Compact { dry_run } => {
-                    println!("{}", volume::compact(&Repo::open(&cwd)?, dry_run)?);
+                VolumeCmd::Compact { dry_run, when_idle } => {
+                    println!("{}", volume::compact(&Repo::open(&cwd)?, dry_run, when_idle)?);
                 }
                 VolumeCmd::Status { file, letter } => {
                     let file = match letter {
@@ -3190,6 +3200,7 @@ fn run() -> Result<i32> {
             let mut outputs = None;
             let mut came_back = String::new();
             // Where a warm build left its output, for the last line.
+            let mut clone_target = None;
             let mut output_in: Option<(usize, PathBuf)> = None;
             slots::watch_errors();
             let code = match (warm, &wire_here) {
@@ -3198,8 +3209,8 @@ fn run() -> Result<i32> {
                     eprintln!(
                         "crosstalk: building in slot {index}'s warm folder ({}) with this wire's files: those Git \
                          tracks, its uncommitted changes, and the seed list. Other files Git ignores (wire-local \
-                         generated output, unseeded node_modules) are not carried. The output stays there and the next \
-                         build may replace it: `--take <path>` copies a built file into this wire; `--here` builds in the wire.",
+                         generated output, unseeded node_modules) are not carried. Use --take for output to keep. A single-target \
+                         build releases its target when done: `--take <path>` copies a built file into this wire; `--here` builds in the wire.",
                         warm::folder(&repo, index).display()
                     );
                     match warm::run(
@@ -3213,6 +3224,7 @@ fn run() -> Result<i32> {
                         !take.is_empty(),
                         &require_input,
                         &with,
+                        &mut clone_target,
                     ) {
                         Ok((code, done)) => {
                             eprint!("{}", warm::describe(&done));
@@ -3374,6 +3386,7 @@ fn run() -> Result<i32> {
                 eprintln!("crosstalk: --take succeeded. Requested outputs are ready. Finishing build cleanup.");
             }
             let index = held.iter().map(|s| s.index).min();
+            drop(clone_target);
             let mut freed = housekeep::after_slot(&repo, index);
             if let (true, Some(slot)) = (warm, index) {
                 storage::bound_slot(&repo, slot);
@@ -3603,6 +3616,7 @@ fn run() -> Result<i32> {
             HookCmd::WorktreeCreate => hook::worktree_create()?,
             HookCmd::WorktreeRemove => hook::worktree_remove()?,
             HookCmd::SessionStart => hook::session_start()?,
+            HookCmd::SessionEnd => hook::session_end()?,
             HookCmd::SubagentStart => hook::subagent_start()?,
             HookCmd::PreToolUse => hook::pre_tool_use()?,
             HookCmd::PostToolUse => hook::post_tool_use()?,
@@ -3651,7 +3665,15 @@ fn show_setup(repo: &Repo) -> String {
     let quote = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
     let mut out = String::new();
     let mut command = vec!["xt init".to_string()];
-    for (flag, gb) in [("storage-limit-gb", repo.cfg.storage_limit_gb), ("slot-limit-gb", repo.cfg.slot_limit_gb)] {
+    let target = if repo.single_target() { "on" } else { "off" };
+    out.push_str(&format!("Storage policy --single-target {target}\n"));
+    if repo.cfg.single_target.is_some() {
+        command.push(format!("--single-target {target}"));
+    }
+    for (flag, gb) in [
+        ("storage-limit-gb", repo.cfg.storage_limit_gb),
+        ("slot-limit-gb", repo.cfg.slot_limit_gb),
+    ] {
         if gb > 0 {
             out.push_str(&format!("Storage policy --{flag} {gb}\n"));
             command.push(format!("--{flag} {gb}"));
@@ -3870,7 +3892,9 @@ fn init(
     if repo.rust_cache_on() {
         println!("  rust cache   on: wires share what they compile, through {}", rustcache::folder(&repo).display());
     }
-    if repo.warm_builds_on() {
+    if repo.warm_builds_on() && repo.single_target() {
+        println!("  single target  on (private build clones released after --take)");
+    } else if repo.warm_builds_on() {
         println!("  warm builds  on: `xt build -- cargo ...` from a wire builds in its slot's own folder, which stays warm");
     }
     match (repo.cfg.sccache && !repo.rust_cache_on(), repo.cfg.cargo_incremental) {
@@ -3931,13 +3955,28 @@ fn du(repo: &Repo, only: Option<&str>, json: bool) -> Result<()> {
             ("bases", xt.join("base")),
             ("kept files", xt.join("kept")),
             ("seed copy", xt.join("seed")),
-            ("trunk-check folder", trunkcheck::folder(repo)),
+            ("trunk-check folder", xt.join("check")),
             ("gate lane", xt.join("gate")),
         ],
     };
+    // Keep TEMP separate even when thousands of project mirrors sit beside
+    // package downloads. Never descend into a junction to an external cache.
+    let mut temporary = Vec::new();
     if let (None, Some(dir)) = (only, &repo.cfg.cache_dir) {
-        own.push(("tool caches (Cargo, npm, ...)", dir.clone()));
+        if temporary::plain(dir) {
+            let tmp = dir.join("tmp");
+            if temporary::plain(&tmp) && tmp.is_dir() {
+                for entry in std::fs::read_dir(&tmp)?.flatten() {
+                    let path = entry.path();
+                    if entry.file_type().is_ok_and(|t| t.is_dir()) && temporary::plain(&path) {
+                        temporary.push((format!("TEMP {}", path.display()), path));
+                    }
+                }
+            }
+            own.push(("tool caches (excluding TEMP folders)", dir.clone()));
+        }
     }
+    own.extend(temporary.iter().map(|(label, path)| (label.as_str(), path.clone())));
     // Folders outside the wires that hold their output (`xt scratch add`).
     let mut scratch: Vec<std::path::PathBuf> = match only {
         Some(_) => Vec::new(),
@@ -3947,13 +3986,39 @@ fn du(repo: &Repo, only: Option<&str>, json: bool) -> Result<()> {
     let mut seen = std::collections::HashSet::new();
     scratch.retain(|p| seen.insert(procs::fold(p)));
     use rayon::prelude::*;
-    let others: Vec<(&str, fsclone::Footprint)> =
-        own.clone().into_par_iter().filter(|(_, p)| p.exists()).map(|(what, p)| (what, fsclone::footprint(&p))).collect();
+    let others: Vec<(&str, fsclone::Footprint)> = own
+        .clone()
+        .into_par_iter()
+        .filter(|(_, p)| p.exists())
+        .map(|(what, p)| {
+            let f = if what == "tool caches (excluding TEMP folders)" {
+                fsclone::without_temp_dirs(&p)
+            } else {
+                fsclone::footprint(&p)
+            };
+            (what, f)
+        })
+        .collect();
     let scratch_print: Vec<fsclone::Footprint> = scratch.par_iter().map(|p| fsclone::footprint(p)).collect();
+    let mut stored_folders: Vec<_> = others
+        .iter()
+        .filter(|(what, _)| !what.starts_with("TEMP "))
+        .map(|(what, f)| (what.to_string(), f.owned))
+        .collect();
+    if !temporary.is_empty() {
+        stored_folders.push((
+            "temporary folders".to_string(),
+            others
+                .iter()
+                .filter(|(what, _)| what.starts_with("TEMP "))
+                .map(|(_, f)| f.owned)
+                .sum(),
+        ));
+    }
     status::save_measured(
         repo,
         &rows.iter().filter(|r| r.kind != "unregistered").map(|r| (r.name.clone(), r.owned)).collect::<Vec<_>>(),
-        &others.iter().map(|(what, f)| (what.to_string(), f.owned)).collect::<Vec<_>>(),
+        &stored_folders,
         &scratch.iter().zip(&scratch_print).map(|(p, f)| (p.clone(), f.logical)).collect::<Vec<_>>(),
     );
     let space = volume::space(repo);
@@ -3999,7 +4064,32 @@ fn du(repo: &Repo, only: Option<&str>, json: bool) -> Result<()> {
     let (owned, logical): (u64, u64) = rows.iter().fold((0, 0), |(o, l), r| (o + r.owned, l + r.bytes));
     println!("{:>10}  {:>10}            in {} wire(s); linked folders not counted", human(owned), human(logical), rows.len());
     for (what, f) in &others {
-        println!("{:>10}  {:>10}  {:>8}  {what}", human(f.owned), human(f.logical), f.files);
+        if !what.starts_with("TEMP ") {
+            println!(
+                "{:>10}  {:>10}  {:>8}  {what}",
+                human(f.owned),
+                human(f.logical),
+                f.files
+            );
+        }
+    }
+    let mut temp: Vec<_> = others.iter().filter(|(what, _)| what.starts_with("TEMP ")).collect();
+    if !temp.is_empty() {
+        temp.sort_by_key(|(_, f)| std::cmp::Reverse(f.owned));
+        println!(
+            "{:>10}  {:>10}  {:>8}  temporary folders (largest below, review legacy paths manually)",
+            human(temp.iter().map(|(_, f)| f.owned).sum()),
+            human(temp.iter().map(|(_, f)| f.logical).sum()),
+            temp.iter().map(|(_, f)| f.files).sum::<u64>()
+        );
+        for (what, f) in temp.into_iter().take(10).filter(|(_, f)| f.files > 0) {
+            println!(
+                "{:>10}  {:>10}  {:>8}    {what}",
+                human(f.owned),
+                human(f.logical),
+                f.files
+            );
+        }
     }
     for (p, f) in scratch.iter().zip(&scratch_print) {
         println!("{:>10}  {:>10}  {:>8}  scratch {}", human(f.owned), human(f.logical), f.files, p.display());

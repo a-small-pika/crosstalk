@@ -298,6 +298,10 @@ pub fn remove_when_free(repo: &Repo, name: &str, options: &wire::DropOptions) ->
 /// nothing uses the wire, then remove it. Gives up after a day; the mark
 /// stays, so a later sweep can.
 pub fn wait_and_remove(repo: &Repo, name: &str) -> i32 {
+    // Never keep the directory being removed open as our working directory.
+    if std::env::set_current_dir(&repo.main).is_err() {
+        return 1;
+    }
     let started = Instant::now();
     loop {
         let users = wire::Users::look(repo);
@@ -311,6 +315,15 @@ pub fn wait_and_remove(repo: &Repo, name: &str) -> i32 {
                 return 0;
             }
             Freed::InUse => {}
+        }
+        if repo.record(name).is_some_and(|r| {
+            r.removing.is_some()
+                && !r.path.join(".git").exists()
+                && std::fs::read_dir(&r.path).is_ok_and(|mut d| d.next().is_none())
+        }) {
+            // Release any process-local handles. The next sweep can finish
+            // the registration even if a third party still holds the folder.
+            return 0;
         }
         if started.elapsed() > Duration::from_secs(86_400) {
             return 0;

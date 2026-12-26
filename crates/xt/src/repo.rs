@@ -143,6 +143,8 @@ pub struct Config {
     /// wires' volume shares blocks: see [`Repo::warm_builds_on`].
     #[serde(default)]
     pub warm_builds: Option<bool>,
+    #[serde(default)]
+    pub single_target: Option<bool>,
     /// Agents may write down feedback on Crosstalk itself (`xt feedback`),
     /// for the owner to pass on. Off unless the owner turns it on.
     #[serde(default)]
@@ -566,6 +568,7 @@ impl Repo {
             rust_cache: None,
             rust_cache_days: 0,
             warm_builds: None,
+            single_target: None,
             feedback: false,
             checks_in_given_order: false,
             guard_main: false,
@@ -584,6 +587,10 @@ impl Repo {
     /// folder is a copy of the repository.
     pub fn warm_builds_on(&self) -> bool {
         self.cfg.warm_builds.unwrap_or_else(|| self.tier() == Tier::Shared)
+    }
+
+    pub fn single_target(&self) -> bool {
+        self.cfg.single_target.unwrap_or_else(|| self.tier() == Tier::Shared)
     }
 
     pub fn build_slots(&self) -> usize {
