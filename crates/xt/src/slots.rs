@@ -1251,8 +1251,14 @@ fn dispatch(repo: &Repo, job: &Job, prefer: Option<usize>) -> Result<Vec<Slot>> 
             idle_ms += last.elapsed().as_millis() as u64 * count.saturating_sub(busy.len()) as u64;
         }
         last = std::time::Instant::now();
-        if admission(&line, &busy, count, pressure) == Some(place)
-            || (could_fill && backfill(repo, &line, &busy, count, recent.as_deref().unwrap_or_default()) == Some(place))
+        let ready = admission(&line, &busy, count, pressure) == Some(place)
+            || (could_fill && backfill(repo, &line, &busy, count, recent.as_deref().unwrap_or_default()) == Some(place));
+        let blocked = ready && constrained(job.class)
+            && crate::budget::crowded(repo, &job.what, busy.iter().filter(|b| constrained(b.class)).count());
+        if blocked && due {
+            eprintln!("crosstalk: waiting for disk reservations to clear before another heavy build");
+        }
+        if ready && !blocked
         {
             if let Some(guard) = barrier(repo, job.exclusive)? {
                 let mut started = job.clone();
@@ -1731,6 +1737,7 @@ fn start_command(
             c.stdout(std::process::Stdio::piped());
         }
         crate::cache::apply_with(c, &env, opts.keep_target_dir);
+        if let Some(cwd) = opts.cwd { crate::cache::disposable(repo, c, cwd); }
         for (k, v) in opts.extra_env {
             c.env(k, v);
         }

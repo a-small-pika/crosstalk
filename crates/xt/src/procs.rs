@@ -114,18 +114,22 @@ pub fn confirmed_gone(pid: u32) -> bool {
     }
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_INVALID_PARAMETER};
-        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
-        // SAFETY: only query whether this PID can be opened. The handle
-        // returned on success belongs to this call and is closed once.
+        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+        // A launcher may retain a handle after exit. Only a signaled process
+        // or absent PID proves termination. Access and wait errors defer cleanup.
+        // SAFETY: the non-null handle is owned here and closed once after polling.
         unsafe {
-            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
             if handle.is_null() {
                 return GetLastError() == ERROR_INVALID_PARAMETER;
             }
+            let exited = WaitForSingleObject(handle, 0) == WAIT_OBJECT_0;
             CloseHandle(handle);
+            exited
         }
     }
+    #[cfg(not(windows))]
     false
 }
 

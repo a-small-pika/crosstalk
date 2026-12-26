@@ -1088,6 +1088,9 @@ enum VolumeCmd {
         /// Wait up to a day for two idle observations, then compact once.
         #[arg(long)]
         when_idle: bool,
+        /// Owner only. Stay running elevated and compact idle volumes with at least 8 GiB potential savings.
+        #[arg(long, conflicts_with = "when_idle")]
+        watch: bool,
         /// Print the exact steps instead of doing them.
         #[arg(long)]
         dry_run: bool,
@@ -1923,8 +1926,8 @@ fn run() -> Result<i32> {
                 VolumeCmd::Grow { size_gb, dry_run } => {
                     println!("{}", volume::grow(&Repo::open(&cwd)?, size_gb, dry_run)?);
                 }
-                VolumeCmd::Compact { dry_run, when_idle } => {
-                    println!("{}", volume::compact(&Repo::open(&cwd)?, dry_run, when_idle)?);
+                VolumeCmd::Compact { dry_run, when_idle, watch } => {
+                    println!("{}", volume::compact(&Repo::open(&cwd)?, dry_run, when_idle, watch)?);
                 }
                 VolumeCmd::Status { file, letter } => {
                     let file = match letter {

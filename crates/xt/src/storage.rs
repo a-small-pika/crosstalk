@@ -243,6 +243,12 @@ fn trim_groups(root: &Path, mut groups: Vec<Batch>, limit: u64, plan: &mut Plan)
     }
 }
 
+/// A retired slot may contain arbitrary test results. Only trim the same
+/// uniquely held files as reclaim, never whole profiles or user output.
+pub fn retire_cache(path: &Path, plan: &mut Plan) {
+    trim(path, 0, plan);
+}
+
 fn slot_folders(repo: &Repo, i: usize) -> impl Iterator<Item = PathBuf> {
     let legacy = repo.cfg.xt_dir.join("slots").join(i.to_string());
     std::iter::once(warm::folder(repo, i))
@@ -392,8 +398,11 @@ pub fn enforce(repo: &Repo, space: &crate::volume::Space, reserved: u64) -> Resu
     }
     let mut occupied = used(repo, space);
     let cap = limit(gb);
-    let excess = |n: u64| n.saturating_add(reserved).saturating_sub(cap);
-    if excess(occupied) > 0 && reserved <= cap {
+    // A high-water crossing should buy breathing room for the next build.
+    // The lower goal is best effort. Only the configured limit can refuse work.
+    let goal = cap.saturating_sub((cap / 20).min(4 * GIB));
+    let excess = |n: u64| n.saturating_add(reserved).saturating_sub(goal);
+    if occupied.saturating_add(reserved) > cap && reserved <= cap {
         // Aggregate limits include other volumes. The free-space trigger on
         // the build volume alone can never see this shortfall.
         let wanted = space.free.saturating_add(excess(occupied));
@@ -457,7 +466,11 @@ pub fn enforce(repo: &Repo, space: &crate::volume::Space, reserved: u64) -> Resu
             );
         }
     }
-    if excess(occupied) > 0 {
+    if occupied.saturating_add(reserved) > cap {
+        crate::metrics::emit(repo, "storage_refused", serde_json::json!({
+            "limit": cap, "occupied": occupied, "reserved": reserved,
+            "volume_free": space.free, "host_free": space.host_free
+        }));
         bail!("storage limit of {gb} GiB reached. {} in use plus {} for this request, active reservations and margin. Run xt gc --dry-run --reclaim and xt du. Keep outputs in the wire or registered scratch. No command started.",human(occupied),human(reserved))
     }
     Ok(())

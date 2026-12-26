@@ -132,7 +132,8 @@ pub const TOPICS: [Topic; 8] = [
   Use `--warm` for a script that wraps Cargo. One
   script with all the steps takes one turn. `--here` builds in the wire itself.
 - With `xt init --single-target on` (default with block sharing), each warm build uses
-  a private clone of the saved target. Crosstalk releases it after the command. In
+  a private clone, normally without incremental writes. Use --here for repeated
+  edits in one wire. Crosstalk releases the clone after the command. In
   persistent mode the next build may overwrite it. Bring out files while the slot is yours
   with a command like
   `xt build --take target/debug/app.exe -- cargo build` (`--take <path>=<where>` puts it
@@ -164,7 +165,7 @@ pub const TOPICS: [Topic; 8] = [
 - Command and hooked session temporary folders expire on completion. Save results
   outside TEMP. `xt du` lists large temporary folders and scans the whole drive only
   on a configured dedicated volume. The owner can request
-  `xt volume compact --when-idle` to return free blocks to the host disk.
+  `xt volume compact --when-idle` once or --watch in an elevated terminal.
 
 - `xt build --scratch NAME -- <command>` gives the command a registered folder in
   `XT_SCRATCH` for large output. `xt scratch add <folder>` registers an existing folder

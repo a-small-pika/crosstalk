@@ -3,6 +3,20 @@
 Crosstalk is a preview. Versions before 1.0 may change commands and the layout of
 `.git\crosstalk` between minor versions; the notes below say when one does.
 
+## 0.33.0
+
+- Sample peak disk growth during builds, including failures. Record overlaps
+  separately and delay heavy builds when concurrent estimates crowd out landings.
+- Reclaim toward a lower usage target when the combined storage limit is
+  exceeded. Periodically retire verified obsolete slots while keeping unknown
+  files, final programs and busy checkouts.
+- Skip incremental writes by default in disposable Rust clones. In-place
+  edit loops, the gate and explicit incremental settings keep their behavior.
+- Recover temporary files after a Windows process exits even while a launcher
+  still holds its handle. Unknown process states continue to defer cleanup.
+- Added owner-only `xt volume compact --watch` for recurring idle compaction
+  in an already elevated terminal. Use `--dry-run` to preview it.
+
 ## 0.32.1
 
 - Fixed Windows updates started from PowerShell 7. The updater isolates the

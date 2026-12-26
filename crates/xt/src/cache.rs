@@ -126,6 +126,16 @@ pub fn for_session(repo: &Repo) -> Vec<(&'static str, PathBuf)> {
     out
 }
 
+pub fn disposable(repo: &Repo, cmd: &mut Command, cwd: &std::path::Path) {
+    // Do not disturb an owner's policy, a developer override or the persistent gate.
+    if repo.single_target() && repo.cfg.cargo_incremental.is_none()
+        && std::env::var_os("CARGO_INCREMENTAL").is_none()
+        && (cwd.starts_with(repo.cfg.xt_dir.join("slots")) || cwd == crate::trunkcheck::folder(repo))
+    {
+        cmd.env("CARGO_INCREMENTAL", "0");
+    }
+}
+
 /// Give a command the variables. Each wire builds into its own `target`, and
 /// what a plug saves for new wires is the gate lane's own, so a build folder
 /// set for the whole machine is not passed on.

@@ -6,6 +6,60 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
+use std::sync::{mpsc, Arc, atomic::{AtomicU64, Ordering}};
+use std::time::Duration;
+
+// Poll the allocator only. A filesystem walk here would itself distort the build.
+struct Peak {
+    low: Arc<AtomicU64>,
+    stop: mpsc::Sender<()>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Peak {
+    fn start(root: &Path, before: u64) -> Self {
+        let low = Arc::new(AtomicU64::new(before));
+        let sample = low.clone();
+        let path = root.to_owned();
+        let (stop, rx) = mpsc::channel();
+        let worker = std::thread::Builder::new().name("xt-space".into()).spawn(move || {
+            while let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(Duration::from_secs(1)) {
+                if let Ok(v) = fsclone::volume_info(&path) {
+                    sample.fetch_min(v.free, Ordering::Relaxed);
+                }
+            }
+        }).ok();
+        Self { low, stop, worker }
+    }
+
+    fn finish(&self, before: u64, after: u64) -> u64 {
+        before.saturating_sub(after.min(self.low.swap(after, Ordering::Relaxed)))
+    }
+}
+
+impl Drop for Peak {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(worker) = self.worker.take() { let _ = worker.join(); }
+    }
+}
+
+fn family(command: &str) -> Option<String> {
+    let mut args = command.split_whitespace();
+    let program = Path::new(args.next()?).file_stem()?.to_str()?;
+    if !program.eq_ignore_ascii_case("cargo") { return None; }
+    let verb = args.find(|a| !a.starts_with(['+', '-']))?;
+    if !matches!(verb, "check" | "build" | "test" | "clippy" | "run" | "bench" | "rustc" | "doc") { return None; }
+    let mut profile = "dev";
+    while let Some(arg) = args.next() {
+        if arg == "--" { break; }
+        if arg == "--release" || arg == "-r" { profile = "release"; }
+        if arg == "--profile" { profile = args.next()?; }
+        if let Some(name) = arg.strip_prefix("--profile=") { profile = name; }
+    }
+    Some(slots::key_of(&format!("family/{verb}/{profile}")))
+}
+
 
 const GB: u64 = 1 << 30;
 const MARGIN: u64 = GB / 4;
@@ -39,14 +93,24 @@ impl Ledger {
         }
     }
 
+    fn request(&self, commands: &[&str], cold: bool) -> u64 {
+        let mut total = 0u64;
+        for cmd in commands {
+            let mut peak = self.estimate(&[&slots::key_of(cmd)], false);
+            if let Some(key) = family(cmd) {
+                peak = peak.max(self.estimate(&[&key], false)).max(GB);
+            }
+            total = total.saturating_add(peak);
+        }
+        total.max(if cold { 2 * GB } else { 0 })
+    }
+
     fn estimate(&self, keys: &[&str], cold: bool) -> u64 {
         let mut total = 0u64;
         for &key in keys {
-            let mut samples: Vec<_> = self.samples.iter().rev().filter(|(k, _)| k == key).take(5).map(|(_, bytes)| *bytes).collect();
-            samples.sort_unstable();
-            if let Some(bytes) = samples.get(samples.len() / 2) {
-                total = total.saturating_add(*bytes);
-            }
+            let peak = self.samples.iter().rev().filter(|(k, _)| k == key)
+                .take(5).map(|(_, bytes)| *bytes).max().unwrap_or(0);
+            total = total.saturating_add(peak);
         }
         total.max(if cold { 2 * GB } else { 0 })
     }
@@ -58,13 +122,14 @@ fn short(free: u64, own: u64, other: u64) -> bool {
 
 /// Each live claim has an OS lock. A killed process cannot leave a
 /// reservation behind. Free-space deltas from overlapping work are noisy,
-/// so only uncontended, successful runs teach the next estimate.
+/// so only uncontended runs teach the next estimate.
 pub struct Budget<'a> {
     repo: &'a Repo,
     slot: usize,
     _live: slots::Named,
     before: u64,
-    samples: Vec<(String, u64)>,
+    peak: Peak,
+    samples: Vec<(String, Option<String>, u64, bool)>,
 }
 
 fn free(repo: &Repo) -> Option<u64> {
@@ -90,8 +155,7 @@ impl<'a> Budget<'a> {
         let lock = |i| format!("space-claim-{i}");
         book.active.retain(|c| !matches!(slots::try_named(repo, &lock(c.slot)), Ok(Some(_))));
         let Some(live) = slots::try_named(repo, &lock(slot))? else { return Ok(None) };
-        let keys: Vec<_> = commands.iter().map(|c| slots::key_of(c)).collect();
-        let own = book.estimate(&keys.iter().map(String::as_str).collect::<Vec<_>>(), cold);
+        let own = book.request(commands, cold);
         let other = book.active.iter().fold(0u64, |n, c| n.saturating_add(c.bytes));
         let wanted = own.saturating_add(other).saturating_add(MARGIN);
         let available = free(repo).unwrap_or(space.free);
@@ -132,14 +196,13 @@ impl<'a> Budget<'a> {
         }
         book.active.push(Claim { slot, bytes: own, overlapped: !book.active.is_empty() });
         book.save(repo)?;
-        Ok(Some(Self { repo, slot, _live: live, before, samples: Vec::new() }))
+        Ok(Some(Self { repo, slot, _live: live, before, peak: Peak::start(&space.root, before), samples: Vec::new() }))
     }
 
     pub fn finished(&mut self, command: &str, passed: bool) {
         if let Some(after) = free(self.repo) {
-            if passed {
-                self.samples.push((slots::key_of(command), self.before.saturating_sub(after)));
-            }
+            let bytes = self.peak.finish(self.before, after);
+            self.samples.push((slots::key_of(command), family(command), bytes, passed));
             self.before = after;
         }
     }
@@ -149,19 +212,54 @@ impl Drop for Budget<'_> {
     fn drop(&mut self) {
         let Ok(_turn) = slots::acquire_quiet(self.repo, ".space-budget") else { return };
         let mut book = Ledger::read(self.repo);
-        if book.active.iter().any(|c| c.slot == self.slot && !c.overlapped) {
-            for (key, bytes) in &self.samples {
+        let isolated = book.active.iter().any(|c| c.slot == self.slot && !c.overlapped);
+        for (key, family, bytes, passed) in &self.samples {
+            if isolated {
                 book.record(key, *bytes);
+                if let Some(k) = family { book.record(k, *bytes); }
             }
+            crate::metrics::emit(self.repo, "space_peak", serde_json::json!({
+                "key": key, "bytes": bytes, "passed": passed, "overlap": !isolated
+            }));
         }
         book.active.retain(|c| c.slot != self.slot);
         let _ = book.save(self.repo);
     }
 }
 
+// Cheap queue hint. The locked admission check still includes external scratch.
+// Never block the first worker here: it can reclaim space or report a refusal.
+pub fn crowded(repo: &Repo, command: &str, running: usize) -> bool {
+    if running == 0 { return false; }
+    let Some(space) = volume::space(repo) else { return false; };
+    let cap = crate::storage::limit(repo.cfg.storage_limit_gb);
+    let headroom = if space.dedicated() && cap > 0 {
+        cap.saturating_sub(space.total.saturating_sub(space.free)).min(space.free)
+    } else { space.free.saturating_sub(space.act) };
+    let book = Ledger::read(repo);
+    let active = book.active.iter().fold(0u64, |n, c| n.saturating_add(c.bytes));
+    // Include newly dispatched jobs which have not yet registered a claim.
+    let demand = active.max((running as u64).saturating_mul(2 * GB));
+    short(headroom, book.request(&[command], true).saturating_add(2 * GB), demand)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peaks_survive_cleanup_and_transfer_only_within_a_profile() {
+        let peak = Peak::start(Path::new("."), 10 * GB);
+        peak.low.store(6 * GB, Ordering::Relaxed);
+        assert_eq!(peak.finish(10 * GB, 9 * GB), 4 * GB);
+        assert_eq!(peak.finish(9 * GB, 9 * GB), 0);
+        let mut book = Ledger::default();
+        let key = family("cargo check --profile fast -p a").unwrap();
+        for bytes in [4 * GB, 0, 0] { book.record(&key, bytes); }
+        assert_eq!(book.request(&["cargo check -p b --profile=fast"], false), 4 * GB);
+        assert_eq!(book.request(&["cargo check --release"], false), GB);
+        assert_eq!(book.request(&["git status"], false), 0);
+    }
 
     #[test]
     fn overlapping_commands_do_not_learn_each_others_growth_or_keep_dead_claims() {
@@ -184,7 +282,7 @@ mod tests {
         drop(two);
         let book = Ledger::read(&repo);
         assert!(book.samples.is_empty() && book.active.is_empty());
-        start(0).finished("build", true);
+        start(0).finished("build", false);
         assert_eq!(Ledger::read(&repo).samples.len(), 1);
         fs::remove_dir_all(root).unwrap();
     }

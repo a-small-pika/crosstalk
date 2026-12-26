@@ -1076,7 +1076,7 @@ pub fn context_for(cwd: &Path, model_known: bool) -> Option<String> {
             text.push_str(&format!(" This wire's plug also runs: {}.", rec.checks.join("; ")));
         }
         if repo.warm_builds_on() && repo.single_target() {
-            text.push_str(" Single target: use `xt build --take <path> -- cargo ...` for every output to keep. The build clone expires after the command.");
+            text.push_str(" Single target: use `xt build --take <path> -- cargo ...` for every output to keep. Build clones expire without keeping incremental state. Use --here for repeated edits.");
         } else if repo.warm_builds_on() {
             text.push_str(match compact {
                 true => " Warm builds on: `xt build -- cargo ...` runs in a slot folder (`--take <path>` copies output here; `--here` builds in the wire).",
@@ -1561,6 +1561,7 @@ its own branch that shares disk space with the others. Work reaches trunk only t
   Leave findings with `xt note add <topic> "<text>"`. Track work with
   `xt task claim <id>` (`--takeover` only for an agreed handoff).
 - What one agent can use at a time: `xt lock <name> -- <command>`.
+- For repeated Rust edits use `xt build --here -- cargo check` in a short-lived wire.
 - Single-target builds release their Cargo target after `--take`. Command and session
   TEMP folders are disposable. Store results in the wire or registered scratch.
 - `xt du` measures configured folders on shared drives and accounts for the

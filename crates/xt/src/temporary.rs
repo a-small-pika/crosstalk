@@ -236,7 +236,8 @@ mod tests {
         assert!(t.path.exists());
         drop(child.stdin.take());
         child.wait().unwrap();
-        drop(child);
+        // Exercise the case where another program still holds the process handle.
+        assert!(procs::confirmed_gone(child.id()));
         let legacy = t.path.parent().unwrap().join("unmarked");
         fs::write(&legacy, b"keep").unwrap();
         let mut plan = crate::storage::Plan { dry_run: true, ..Default::default() };

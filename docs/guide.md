@@ -1549,17 +1549,35 @@ save build output you need. Unknown folders and links are left alone.
 **Shared disk budget.** Before a command or suite starts on the wires' volume,
 builds, warm-ups, plug checks, dry runs with checks and trunk checks compare
 their expected growth and other active estimates with free space. Each command
-uses the median of its last five recorded samples. A suite adds up its checks.
-A cold build slot or check folder without a `target` directory gets a minimum
-estimate of 2 GiB. Other commands with no samples have no known growth.
+uses the largest of its last five isolated growth samples, including failures.
+Direct Cargo builds also use a floor of 1 GiB and recent peaks for their
+subcommand and profile across packages. A suite adds up its checks. Cold
+slots and check folders reserve at least 2 GiB. While another heavy job
+runs, dispatch waits if estimated demand plus 2 GiB for landing and a margin
+exceeds measured headroom. The first job can still attempt cleanup.
+
+The aggregate limit covers build output, managed TEMP and caches together.
+On crossing it cleanup aims for 5% below it (up to 4 GiB of extra room).
+Only the configured limit is enforced. Periodic maintenance and GC also
+retire idle obsolete slots, including numbered slots after switching to
+single-target mode. A matching detached checkout must be clean, including
+ignored files, for removal. Otherwise only verified Cargo intermediates
+can go. Use `xt gc --dry-run` to preview.
+
+Single-target slot and trunk-check commands default to CARGO_INCREMENTAL=0.
+An explicit incremental setting or environment variable still wins.
+Use `xt build --here -- cargo check` for repeated edits in one wire. The
+gate and wire keep normal profile settings. Use `--no-build-output` when
+creating a wire for slot-only builds.
 
 Crosstalk leaves a 256 MiB margin and tries to reclaim idle data if needed.
 If two positive estimates still cannot fit together, the new command stops
 before starting. Retry after the other work finishes or free space. Otherwise
 a shortfall produces a warning. File locks release claims on process exit.
-`growth.json` keeps the latest 1,000 successful samples from runs that did
-not overlap another budgeted job. They measure net volume growth. Temporary
-peaks, unrelated writes and output on other drives can still cause failures.
+`growth.json` retains 1,000 command and family samples. The allocator is
+sampled once a second and at completion. Overlapping peaks are logged in
+`metrics.jsonl` but excluded from learning. Subsecond peaks, unrelated
+writes and output on other drives can still cause failures.
 When redirected build stderr reports a disk-full error, the final verdict
 repeats it and gives the free space on the working volume.
 
@@ -1969,7 +1987,11 @@ Omit `wire` to sign notes and task changes from the current folder.
   `xt volume compact --when-idle` waits up to a day for two idle observations
   30 seconds apart. It releases queue locks while waiting, then holds them
   through one compaction. Run from outside the volume. For periodic operation
-  use an elevated owner schedule. A normal build never detaches the disk.
+  leave `xt volume compact --watch` running in an elevated owner terminal.
+  It checks every 15 minutes for at least 8 GiB between the host file size
+  and used space, requires the same two idle observations, then waits a
+  day after success. Stop with Ctrl+C while waiting. It installs no task.
+  Preview with `--dry-run`. A normal build never detaches the disk.
   Both refuse while any folder on the volume is in use, ask for administrator rights,
   and show their exact steps with `--dry-run`. Neither has been run on a real volume
   yet.

@@ -1862,6 +1862,7 @@ fn run_check_as(
     let (said, load) = (slots::estimate_for(repo, &slot_job), slots::load_now(repo));
     let mut cmd = slots::shell(&check.run);
     crate::cache::apply(&mut cmd, env);
+    crate::cache::disposable(repo, &mut cmd, lane);
     // The lane keeps its incremental state from plug to plug (see `rustcache`).
     if !repo.single_target() || lane == cargo::lane_path(repo) {
         cmd.env("XT_KEEP_INCREMENTAL", "1");

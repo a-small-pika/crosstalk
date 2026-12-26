@@ -574,14 +574,22 @@ if ($v.VhdType -eq 'Dynamic' -and $v.BlockSize -gt {BLOCK_BYTES}) {{
 
 /// Give the host disk back the room that was freed inside the volume: a
 /// volume that grows as used never shrinks by itself.
-pub fn compact(repo: &crate::repo::Repo, dry_run: bool, when_idle: bool) -> Result<String> {
+pub fn compact(repo: &crate::repo::Repo, dry_run: bool, when_idle: bool, watch: bool) -> Result<String> {
     let file = repo.cfg.volume_file.clone().context("this repository's wires are not on a volume in a file")?;
     must_be_disk_file(&file)?;
     let s = space(repo).context("the wires' volume cannot be read")?;
     let script = compact_script(&file, letter_of(&s.root)?);
     if dry_run {
-        return Ok(format!("Would run, with administrator rights:\n\n{script}"));
+        let policy = if watch { "Watch every 15 minutes. Require 8 GiB potential savings and two idle checks. Wait a day after success.\n" } else { "" };
+        return Ok(format!("{policy}Would run, with administrator rights:\n\n{script}"));
     }
+    if watch && !is_elevated() {
+        bail!("start xt volume compact --watch in an administrator terminal outside the volume");
+    }
+    let _watcher = if watch {
+        Some(crate::slots::try_named(repo, "compact-watch")?.context("already watching this repository")?)
+    } else { None };
+    let when_idle = when_idle || watch;
     let idle = || -> Result<_> {
         let guard = crate::slots::cold_reset(repo)?;
         let plug = crate::slots::try_named(repo, "plug-queue")?.context("plug active")?;
@@ -593,8 +601,27 @@ pub fn compact(repo: &crate::repo::Repo, dry_run: bool, when_idle: bool) -> Resu
     let mut quiet = false;
     let mut last = String::new();
     loop {
+        if watch {
+            let current = space(repo).context("cannot recheck the wires' volume")?;
+            if current.root != s.root || current.file.as_ref() != Some(&file) {
+                bail!("volume changed while watching. Nothing detached");
+            }
+            if !worth_compacting(current.file_bytes, current.total, current.free) {
+                quiet = false;
+                std::thread::sleep(Duration::from_secs(900));
+                continue;
+            }
+        }
         match idle() {
-            Ok(_locks) if !when_idle || quiet => return run_as_admin(&script),
+            Ok(locks) if !when_idle || quiet => {
+                let result = run_as_admin(&script)?;
+                drop(locks);
+                if !watch { return Ok(result); }
+                eprintln!("crosstalk: {result}");
+                quiet = false;
+                std::thread::sleep(Duration::from_secs(86400));
+                continue;
+            }
             Ok(_) => quiet = true,
             Err(e) if !when_idle => return Err(e),
             Err(e) => {
@@ -605,11 +632,15 @@ pub fn compact(repo: &crate::repo::Repo, dry_run: bool, when_idle: bool) -> Resu
                 }
             }
         }
-        if start.elapsed() >= Duration::from_secs(86400) {
+        if !watch && start.elapsed() >= Duration::from_secs(86400) {
             bail!("still busy after a day. Nothing detached. {last}");
         }
-        std::thread::sleep(Duration::from_secs(30));
+        std::thread::sleep(Duration::from_secs(if watch && !quiet { 900 } else { 30 }));
     }
+}
+
+fn worth_compacting(file: Option<u64>, total: u64, free: u64) -> bool {
+    file.unwrap_or(0).saturating_sub(total.saturating_sub(free)) >= 8 << 30
 }
 
 /// The block size of a volume file that grows as used, in bytes: `None` for
@@ -655,6 +686,13 @@ mod tests {
         assert!(shown.contains("-DriveLetter Q -DevDrive") && shown.contains("107374182400"));
         // A file that grows as used gets small blocks, so that compacting can give room back.
         assert!(shown.contains("-Dynamic -BlockSizeBytes 1048576"), "{shown}");
+    }
+
+    #[test]
+    fn watch_requires_meaningful_savings() {
+        assert!(!worth_compacting(None, 64 << 30, 32 << 30));
+        assert!(!worth_compacting(Some(39 << 30), 64 << 30, 32 << 30));
+        assert!(worth_compacting(Some(40 << 30), 64 << 30, 32 << 30));
     }
 
     #[test]

@@ -414,7 +414,13 @@ pub fn trim(wire: &Path) -> Trimmed {
 pub(crate) fn hold_cargo(profile: &Path) -> Option<Vec<fs::File>> {
     let mut held = Vec::new();
     for lock in [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"] {
-        let Ok(file) = fs::OpenOptions::new().read(true).write(true).open(profile.join(lock)) else { continue };
+        let path = profile.join(lock);
+        if crate::links::is_link(&path) { return None; }
+        let file = match fs::OpenOptions::new().read(true).write(true).open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        };
         if file.try_lock().is_err() {
             return None;
         }

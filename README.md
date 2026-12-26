@@ -220,7 +220,16 @@ With a cache folder configured, commands and hooked sessions get private
 temporary folders. Store results you need outside TEMP. Refresh existing hooks
 with `xt agents install --refresh` and start a new session. Previously untracked
 temp directories stay intact. `xt du` lists the largest ones separately.
-An owner can run `xt volume compact --when-idle` to wait for an idle Windows
+For repeated Rust checks use `xt build --here -- cargo check` in a short-lived
+wire. Disposable clones normally turn off incremental writes. The persistent
+gate and in-place builds keep the project's settings. Admission samples peak
+growth and slows concurrent compiles under disk pressure. The aggregate
+limit covers managed TEMP, caches and build targets together. Idle cleanup
+retires obsolete slots conservatively, preserving unrecognized files.
+
+An owner can leave `xt volume compact --watch` running in an elevated
+terminal outside the drive for recurring maintenance, or run
+`xt volume compact --when-idle` to wait for an idle Windows
 volume and return freed space to the host.
 
 Run `xt du` for unique usage and host space. Whole-drive scans are limited

@@ -5993,6 +5993,13 @@ fn storage_gc_previews_idle_cargo_without_touching_unknown_files() {
     lab.ok(r, &["gc", "--reclaim"]);
     assert!(!cache.exists());
     assert!(precious.exists() && unknown.exists());
+    fs::write(&cache, vec![9; 8192]).unwrap();
+    fs::File::options().write(true).open(&cache).unwrap().sync_all().unwrap();
+    lab.ok(r, &["gc", "--dry-run"]);
+    assert!(cache.exists());
+    lab.ok(r, &["gc"]);
+    assert!(!cache.exists());
+    assert!(precious.exists() && unknown.exists());
 }
 
 #[test]

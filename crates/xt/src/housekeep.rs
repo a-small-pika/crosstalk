@@ -423,6 +423,9 @@ pub fn after_build_global(repo: &Repo, already_trimmed: Option<usize>, published
     let is_due = due(repo);
     let activity = if published { "trimming build data (--take succeeded)" } else { "trimming build data" };
     let low = crate::volume::space(repo).is_some_and(|s| s.needs_room());
+    if is_due && crate::slots::waiting(repo).is_empty() {
+        crate::warm::remove_idle(repo, repo.build_slots());
+    }
     if is_due && !low {
         out.add(trim_cache(repo));
         // Trim other idle slots one at a time, only while nobody is waiting in

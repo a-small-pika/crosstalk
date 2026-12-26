@@ -312,14 +312,15 @@ pub fn preview(repo: &Repo, landed: bool, plan: &mut crate::storage::Plan) -> Re
     }
     let users = wire::Users::look(repo);
     for p in dirs(&repo.cfg.xt_dir.join("slots")) {
+        let retired = crate::warm::retired_index(repo, &p, repo.build_slots());
         let Some(i) = p
             .file_name()
             .and_then(|s| s.to_str())
-            .and_then(|s| crate::warm::slot_index(repo, s))
+            .and_then(|s| crate::warm::slot_index(repo, s)).or(retired)
         else {
             continue;
         };
-        if p != crate::warm::folder(repo, i) || !crate::warm::registered(repo, i) {
+        if !crate::warm::registered_at(repo, &p) {
             plan.skipped.push(format!("unverified slot {}", p.display()));
             continue;
         }
@@ -327,8 +328,13 @@ pub fn preview(repo: &Repo, landed: bool, plan: &mut crate::storage::Plan) -> Re
             plan.skipped.push(format!("busy slot {i}"));
             continue;
         }
-        if i >= repo.build_slots() {
-            plan.candidate("surplus warm slot", &p)
+        if retired.is_some() {
+            if crate::warm::pristine(&p) {
+                plan.candidate("surplus warm slot", &p)
+            } else {
+                crate::storage::retire_cache(&p, plan);
+                plan.skipped.push(format!("{} retained with other contents", p.display()));
+            }
         } else {
             crate::storage::profile_preview(plan, &p.join("target"));
         }

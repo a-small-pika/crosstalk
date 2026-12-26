@@ -129,7 +129,7 @@ const SHORT: &[Listed] = &[
         &[
             ("command", "The program and its arguments, one per item"),
             ("take", "Output to copy into the wire after success: `<path>` or `<path>=<where>`. List every program you use together"),
-            ("warm", "Use the slot's warm folder for a script that wraps Cargo"),
+            ("warm", "Run a script in the slot. Single-target clones normally skip incremental state"),
             ("here", "Run in the wire itself, such as a program you built"),
             ("exclusive", "Hold every slot, for a timing. Put all runs you compare in one script"),
             ("quiet_before", "With exclusive: first wait for this long a quiet spell, such as 3s"),
@@ -536,7 +536,7 @@ A wire is for one piece of work and goes after it lands. Finished work that wait
 Give `model`, `session` and `transcript` once, to `status` or `wire_new`. \
 \n\nHeavy builds and tests: `build`, or `xt build -- <command>` in a shell with nothing piped after it. One user at a \
 time: `xt lock <name> -- <command>`. A refused write: `own`. Find code, notes and tasks: `search`; claim a task with \
-`task_update`. Save uncommitted work with `xt checkpoint`. Keep output via `take` or registered scratch. Command and session TEMP folders are disposable. \
+`task_update`. Save uncommitted work with `xt checkpoint`. Keep output via `take` or registered scratch. Use `xt build --here -- cargo check` for repeated edits in a wire. Command and session TEMP folders are disposable. \
 `xt du` scans the whole drive only for a configured dedicated volume. \
 \n\nWaiting: `build` and `plug` return when done. For a long one use background=true, then `job` with wait_ms=60000; do \
 not poll the queues. Read isError and structuredContent.state: only `landed` advanced trunk. After a lost connection \

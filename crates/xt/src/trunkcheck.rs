@@ -206,6 +206,7 @@ pub fn run(repo: &Repo, if_due: bool) -> Result<std::result::Result<Run, String>
         turn.say(&format!("check {} of {}: {}", i + 1, wanted.len(), check.run));
         let mut cmd = slots::shell(&check.run);
         crate::cache::apply(&mut cmd, &env);
+        crate::cache::disposable(repo, &mut cmd, &at);
         if !repo.single_target() {
             cmd.env("XT_KEEP_INCREMENTAL", "1");
         }

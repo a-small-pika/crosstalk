@@ -982,6 +982,18 @@ pub fn warm_up(repo: &Repo, command: &[String], limit: Option<std::time::Duratio
 /// Reclaim only detached worktrees we created, registered in this repo
 /// and still at the recorded commit. An arbitrary numeric folder or a
 /// junction under slots is never permission to remove its contents.
+pub fn retired_index(repo: &Repo, path: &Path, keep: usize) -> Option<usize> {
+    let name = path.file_name()?.to_str()?;
+    let i: usize = name.strip_prefix("cow-").unwrap_or(name).parse().ok()?;
+    if name != i.to_string() && name != format!("cow-{i}") { return None; }
+    (i >= keep || path != folder(repo, i)).then_some(i)
+}
+
+pub fn pristine(path: &Path) -> bool {
+    git(path, ["status", "--porcelain", "--ignored", "--untracked-files=normal"])
+        .is_ok_and(|out| out.is_empty())
+}
+
 pub fn remove_idle(repo: &Repo, keep: usize) -> usize {
     let root = repo.cfg.xt_dir.join("slots");
     if crate::links::is_link(&root) || crate::links::is_link(&repo.cfg.xt_dir) {
@@ -991,15 +1003,14 @@ pub fn remove_idle(repo: &Repo, keep: usize) -> usize {
     let mut removed = 0;
     let mut users = None;
     for entry in dir.flatten() {
-        let Some(i) = slot_index(repo, &entry.file_name().to_string_lossy()) else {
-            continue;
-        };
         let path = entry.path();
-        if i < keep || path != folder(repo, i) || crate::links::is_link(&path) || crate::links::is_link(&path.join(".git")) {
+        let Some(i) = retired_index(repo, &path, keep) else { continue; };
+        if !crate::temporary::plain(&path.join(".git")) {
             continue;
         }
         let Ok(Some(_slot)) = crate::slots::try_index(repo, i, "xt", "reclaiming a warm folder") else { continue };
-        let record = held_file(repo, i);
+        let record = repo.state.join("slots/held").join(format!("{}.json", entry.file_name().to_string_lossy()));
+        if !crate::temporary::plain(&record) { continue; }
         let Some(held) = fs::read(&record).ok().and_then(|b| serde_json::from_slice::<Held>(&b).ok()) else { continue };
         if head_of(&path).as_ref() != Some(&held.head)
             || !crate::git::worktrees(&repo.main).is_ok_and(|trees| {
@@ -1011,11 +1022,29 @@ pub fn remove_idle(repo: &Repo, keep: usize) -> usize {
         if users.get_or_insert_with(|| crate::wire::Users::look(repo)).of(&path).is_some() {
             continue;
         }
-        // Git validates the registration again before deleting anything.
-        if git(&repo.main, ["worktree", "remove", "--force", "--force", &path.to_string_lossy()]).is_ok() {
+        if !pristine(&path) {
+            let mut plan = crate::storage::Plan::default();
+            crate::storage::retire_cache(&path, &mut plan);
+            if plan.removed_files > 0 {
+                eprintln!("crosstalk: retired {} idle Cargo files in {}. Kept other contents.", plan.removed_files, path.display());
+            }
+            continue;
+        }
+        // Outside main we lock against pruning while a drive is detached.
+        // Release only our own lock. Let Git recheck cleanliness without force.
+        let name = path.to_string_lossy();
+        let Ok(admin) = git(&path, ["rev-parse", "--absolute-git-dir"]) else { continue };
+        let locked = fs::read_to_string(Path::new(admin.trim()).join("locked"))
+            .is_ok_and(|reason| reason.trim() == "crosstalk");
+        if locked && git(&repo.main, ["worktree", "unlock", &name]).is_err() {
+            continue;
+        }
+        if git(&repo.main, ["worktree", "remove", &name]).is_ok() {
             let _ = fs::remove_file(made_file(&record));
             let _ = fs::remove_file(record);
             removed += 1;
+        } else if locked {
+            let _ = git(&repo.main, ["worktree", "lock", "--reason", "crosstalk", &name]);
         }
     }
     removed
