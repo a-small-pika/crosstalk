@@ -560,8 +560,8 @@ fn tasks_track_status_owner_and_progress() {
     assert!(!open.contains("Port the loader") && open.contains("1 finished"), "{open}");
     assert!(lab.ok(&lab.repo, &["task", "list", "--all"]).contains("Port the loader"));
     let shown = lab.ok(&lab.repo, &["task", "show", "t1"]);
-    assert!(shown.contains("alpha [model not given Â· session not given]: 40%; parser done"), "{shown}");
-    assert!(shown.contains("main [model not given Â· session not given]: created"), "{shown}");
+    assert!(shown.contains("alpha [model not given · session not given]: 40%; parser done"), "{shown}");
+    assert!(shown.contains("main [model not given · session not given]: created"), "{shown}");
 
     // Tasks are not notes, but search finds both.
     assert!(!lab.ok(&lab.repo, &["note", "list"]).contains("task-"));
@@ -3449,19 +3449,19 @@ fn wires_say_what_they_are_for_and_every_writer_says_who_it_is() {
     let env = [("XT_MODEL", "m-2"), ("XT_SESSION", "s-2"), ("XT_TRANSCRIPT", "T-2")];
     assert!(xt_with(&beta, &["note", "add", "glossary", "atlas means texture sheet"], &env).status.success());
     let note = lab.ok(&lab.repo, &["note", "show", "glossary"]);
-    assert!(note.contains(" UTC by beta") && note.contains("*model m-2 Â· session s-2 Â· transcript T-2*"), "{note}");
+    assert!(note.contains(" UTC by beta") && note.contains("*model m-2 · session s-2 · transcript T-2*"), "{note}");
     let kept = xt_with(&beta, &["whoami", "--model", "m-3", "--session", "s-3", "--transcript", "T-3"], &[]);
     assert!(text(&kept).contains("Kept for session s-3") && text(&kept).contains("for wire beta"), "{}", text(&kept));
     let added = xt_with(&beta, &["task", "add", "Time the cold build"], &[("XT_SESSION", "s-3")]);
     assert!(added.status.success() && !text(&added).contains("not given"), "{}", text(&added));
     let shown = lab.ok(&lab.repo, &["task", "show", "t1"]);
-    assert!(shown.contains("made by beta Â· model m-3 Â· session s-3 Â· transcript T-3"), "{shown}");
-    assert!(shown.contains("UTC beta [model m-3 Â· session s-3 Â· transcript T-3]: created"), "{shown}");
+    assert!(shown.contains("made by beta · model m-3 · session s-3 · transcript T-3"), "{shown}");
+    assert!(shown.contains("UTC beta [model m-3 · session s-3 · transcript T-3]: created"), "{shown}");
     // In the wire where `xt whoami` was told, a command given nothing at all,
     // as from a tool that starts every command afresh, is still signed.
     let bare = xt_with(&beta, &["task", "update", "t1", "--progress", "10"], &[]);
     assert!(bare.status.success() && !text(&bare).contains("not given"), "{}", text(&bare));
-    assert!(lab.ok(&lab.repo, &["task", "show", "t1"]).contains("beta [model m-3 Â· session s-3 Â· transcript T-3]: 10%"));
+    assert!(lab.ok(&lab.repo, &["task", "show", "t1"]).contains("beta [model m-3 · session s-3 · transcript T-3]: 10%"));
     // A session that says who it is is not taken for the wire's last one.
     let other = xt_with(&beta, &["task", "update", "t1", "--progress", "15"], &[("XT_SESSION", "s-9")]);
     assert!(text(&other).contains("not given"), "{}", text(&other));
@@ -3469,7 +3469,7 @@ fn wires_say_what_they_are_for_and_every_writer_says_who_it_is() {
     let same = xt_with(&lab.repo, &["task", "update", "t1", "--progress", "17"], &[]);
     // (Its output lists the task's log, which has a line from s-9.)
     assert!(same.status.success() && !String::from_utf8_lossy(&same.stderr).contains("not given"), "{}", text(&same));
-    assert!(lab.ok(&lab.repo, &["task", "show", "t1"]).contains("main [model m-3 Â· session s-3 Â· transcript T-3]: 17%"));
+    assert!(lab.ok(&lab.repo, &["task", "show", "t1"]).contains("main [model m-3 · session s-3 · transcript T-3]: 17%"));
     // The main folder is shared, so another agent there takes nothing from a
     // wire. It is told in full once, then in one line.
     let nobody = as_another_agent(
@@ -3478,14 +3478,14 @@ fn wires_say_what_they_are_for_and_every_writer_says_who_it_is() {
     );
     assert_eq!(nobody.matches("Say who you are once").count(), 1, "{nobody}");
     assert!(nobody.contains("recorded with model, session, transcript not given (`xt whoami`"), "{nobody}");
-    assert!(lab.ok(&lab.repo, &["task", "show", "t1"]).contains("main [model not given Â· session not given]: 20%"));
+    assert!(lab.ok(&lab.repo, &["task", "show", "t1"]).contains("main [model not given · session not given]: 20%"));
     // A model alone is kept for the agent that gave it, wherever it works.
     let alone = as_another_agent(
         &lab.repo,
         &[&["whoami", "--model", "m-4"], &["task", "update", "t1", "--progress", "22"]],
     );
     assert!(alone.contains("Kept for the program running your commands"), "{alone}");
-    assert!(lab.ok(&lab.repo, &["task", "show", "t1"]).contains("main [model m-4 Â· session not given]: 22%"));
+    assert!(lab.ok(&lab.repo, &["task", "show", "t1"]).contains("main [model m-4 · session not given]: 22%"));
 
     // The page has the wires, with what they are for and who made them.
     let page = fs::read_to_string(lab.ok(&lab.repo, &["web"]).trim()).unwrap();
@@ -4613,7 +4613,7 @@ fn feedback_is_written_only_where_the_owner_turned_it_on() {
     let list = lab.ok(&lab.repo, &["feedback", "list"]);
     assert!(list.contains("+2  (open again)"), "{list}");
     let report = lab.ok(&lab.repo, &["feedback", "report"]);
-    assert!(report.contains("### f1") && report.contains("Â· open again") && report.contains("still no estimate"), "{report}");
+    assert!(report.contains("### f1") && report.contains("· open again") && report.contains("still no estimate"), "{report}");
     assert!(report.contains("in xt 0.10.0") && report.contains("opened again") && !report.contains("### f2"), "{report}");
     lab.ok(&lab.repo, &["feedback", "mark", "fixed", "f1", "--in", "99.0"]);
     let early = lab.ok(&lab.repo, &["feedback", "add", "--same-as", "f1", "and once more on the next build"]);
