@@ -146,7 +146,7 @@ pub fn release_by_tag(tag: &str) -> Result<Release> {
 
 fn fetch_text(url: &str, timeout_secs: u64) -> Result<String> {
     let out = if cfg!(windows) {
-        crate::procs::command("powershell")
+        crate::procs::windows_powershell()
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -174,7 +174,7 @@ fn fetch_text(url: &str, timeout_secs: u64) -> Result<String> {
 
 fn download_file(url: &str, dest: &Path) -> Result<()> {
     let out = if cfg!(windows) {
-        crate::procs::command("powershell")
+        crate::procs::windows_powershell()
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -410,6 +410,33 @@ pub fn replace_exe(target: &Path, new_exe: &Path) -> Result<ReplaceOutcome> {
     }
 }
 
+/// Extract one executable to a fixed destination. Release ZIPs contain a
+/// versioned top-level directory. No archive path is used as an output path.
+fn extract_binary(archive: &Path, exe: &Path) -> Result<()> {
+    let script = r#"
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$zip = [IO.Compression.ZipFile]::OpenRead($env:XT_UPDATE_ZIP)
+try {
+    $entries = @($zip.Entries | Where-Object { $_.Name -eq 'xt.exe' })
+    if ($entries.Count -ne 1) { throw "expected one xt.exe, found $($entries.Count)" }
+    [IO.Compression.ZipFileExtensions]::ExtractToFile($entries[0], $env:XT_UPDATE_EXE)
+} finally {
+    $zip.Dispose()
+}
+"#;
+    let out = crate::procs::windows_powershell()
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("XT_UPDATE_ZIP", archive)
+        .env("XT_UPDATE_EXE", exe)
+        .output()
+        .context("extracting release executable")?;
+    if !out.status.success() || !exe.is_file() {
+        bail!("extracting release executable failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(())
+}
+
 /// Download, verify, extract, and install the latest (or a specific `--tag`)
 /// Windows release from GitHub into the currently running executable's path.
 pub fn install_release(tag: Option<&str>) -> Result<Installed> {
@@ -443,9 +470,8 @@ pub fn install_release(tag: Option<&str>) -> Result<Installed> {
         format!("release {} has no Windows x86_64 zip asset yet (CI may still be publishing it)", rel.tag)
     })?;
     let sha_url = rel.sha_url.as_deref().with_context(|| format!("release {} has no SHA-256 checksum asset", rel.tag))?;
-    let tmp = std::env::temp_dir().join(format!("xt-update-{}-{}", rel.tag, std::process::id()));
-    let _ = fs::remove_dir_all(&tmp);
-    fs::create_dir_all(&tmp)?;
+    let tmp = std::env::temp_dir().join(format!("xt-update-{}-{}", std::process::id(), crate::repo::now_unix()));
+    fs::create_dir(&tmp)?;
     let cleanup = || {
         let _ = fs::remove_dir_all(&tmp);
     };
@@ -454,30 +480,12 @@ pub fn install_release(tag: Option<&str>) -> Result<Installed> {
         download_file(zip_url, &zip_path)?;
         let sha_text = fetch_text(sha_url, 30).context("downloading SHA-256 checksum")?;
         verify_sha256(&zip_path, &sha_text)?;
-        let extract_dir = tmp.join("extracted");
-        let out = crate::procs::command("powershell")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                &format!(
-                    "$ProgressPreference='SilentlyContinue'; Expand-Archive -Path '{}' -DestinationPath '{}' -Force",
-                    zip_path.display().to_string().replace('\'', "''"),
-                    extract_dir.display().to_string().replace('\'', "''")
-                ),
-            ])
-            .output()
-            .context("extracting release archive")?;
-        if !out.status.success() {
-            bail!("extracting archive failed: {}", String::from_utf8_lossy(&out.stderr).trim());
-        }
-        let exe = walkdir::WalkDir::new(&extract_dir)
-            .into_iter()
-            .flatten()
-            .find(|e| e.file_type().is_file() && e.file_name().to_string_lossy().eq_ignore_ascii_case("xt.exe"))
-            .map(|e| e.into_path())
-            .context("release archive did not contain xt.exe")?;
+        let exe = tmp.join("xt.exe");
+        extract_binary(&zip_path, &exe)?;
         let new_ver = probe_version(&exe)?;
+        if new_ver != rel.version {
+            bail!("release {} contained xt {new_ver}. The installed executable was left unchanged.", rel.tag);
+        }
         let replaced = replace_exe(&target, &exe)?;
         record_installed(&new_ver);
         Ok(Installed {
@@ -525,6 +533,43 @@ pub fn refresh_repo_with(exe: &Path, cwd: &Path) -> Option<Result<Vec<String>>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn nested_release_extracts_one_executable_and_reports_invalid_archives() {
+        let dir = std::env::temp_dir().join(format!("xt-zip-'[{}]'-{}", std::process::id(), crate::repo::now_unix()));
+        fs::create_dir(&dir).unwrap();
+        let zip = dir.join("release.zip");
+        let exe = dir.join("xt.exe");
+        let source = dir.join("source");
+        let package = source.join("xt-v0.32.0-x86_64-pc-windows-msvc");
+        fs::create_dir_all(&package).unwrap();
+        fs::write(package.join("README.md"), "readme").unwrap();
+        fs::write(package.join("xt.exe"), b"test binary").unwrap();
+        let pack = || {
+            let output = crate::procs::windows_powershell()
+                .args(["-NoProfile", "-NonInteractive", "-Command",
+                    "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; \
+                     [IO.Compression.ZipFile]::CreateFromDirectory($env:XT_TEST_SRC,$env:XT_TEST_ZIP)"])
+                .env("XT_TEST_SRC", &source)
+                .env("XT_TEST_ZIP", &zip)
+                .output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        };
+        pack();
+        extract_binary(&zip, &exe).unwrap();
+        assert_eq!(fs::read(&exe).unwrap(), b"test binary");
+        assert!(!dir.join("xt-v0.32.0-x86_64-pc-windows-msvc").exists());
+        fs::remove_file(&exe).unwrap();
+        fs::remove_file(&zip).unwrap();
+        fs::write(source.join("xt.exe"), b"ambiguous").unwrap();
+        pack();
+        assert!(extract_binary(&zip, &exe).is_err());
+        fs::write(&zip, b"invalid").unwrap();
+        assert!(extract_binary(&zip, &exe).is_err());
+        assert!(!exe.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn versions_compare_numerically() {

@@ -3,6 +3,16 @@
 Crosstalk is a preview. Versions before 1.0 may change commands and the layout of
 `.git\crosstalk` between minor versions; the notes below say when one does.
 
+## 0.32.1
+
+- Fixed Windows updates started from PowerShell 7. The updater isolates the
+  Windows PowerShell module path, extracts one executable from the verified
+  archive and checks its version before replacing the current installation.
+- `xt du` skips unrelated folders on shared secondary drives. Full-volume
+  accounting remains available on a configured dedicated virtual disk.
+- Temporary cleanup checks the recorded process directly on Windows and
+  leaves the folder intact when the process status is unknown.
+
 ## 0.32.0
 
 **Upgrading on ReFS**

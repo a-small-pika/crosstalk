@@ -223,7 +223,8 @@ temp directories stay intact. `xt du` lists the largest ones separately.
 An owner can run `xt volume compact --when-idle` to wait for an idle Windows
 volume and return freed space to the host.
 
-Run `xt du` for unique usage and host space. Inspect `xt gc --dry-run`
+Run `xt du` for unique usage and host space. Whole-drive scans are limited
+to dedicated virtual disks configured with `--volume-file`. Inspect `xt gc --dry-run`
 for ordinary cleanup or `xt gc --dry-run --reclaim` for idle Cargo caches.
 Set `--storage-limit-gb` and `--slot-limit-gb` with `xt init`. For large
 generated results, use `xt build --scratch NAME -- <command>` and write to

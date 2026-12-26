@@ -10,15 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-/// Windows PowerShell, started without the module path of whatever shell ran
-/// xt: started from PowerShell 7, it inherits 7's path, loads 7's
-/// `Microsoft.PowerShell.Security` and cannot run it, so `Get-Acl` fails
-/// halfway through creating a volume. Without one it builds its own.
-fn windows_powershell() -> std::process::Command {
-    let mut cmd = crate::procs::command("powershell.exe");
-    cmd.env_remove("PSModulePath");
-    cmd
-}
+use crate::procs::windows_powershell;
 
 fn powershell(script: &str) -> Result<String> {
     let out = windows_powershell()
@@ -300,6 +292,12 @@ pub struct Space {
 }
 
 impl Space {
+    /// A second drive letter alone does not make a disk ours. Match the
+    /// scope used for budget accounting when measuring the rest of a disk.
+    pub fn dedicated(&self) -> bool {
+        self.file.is_some() && !crate::is_system_volume(&self.root)
+    }
+
     /// Whether builds should give back room: the volume or the disk holding
     /// its file is short.
     pub fn short(&self) -> bool {

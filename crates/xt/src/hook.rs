@@ -1086,7 +1086,7 @@ pub fn context_for(cwd: &Path, model_known: bool) -> Option<String> {
             });
         }
         if repo.cfg.cache_dir.is_some() {
-            text.push_str(" Command and session TEMP folders are disposable. Use registered scratch to keep results.");
+            text.push_str(" Command and session TEMP folders are disposable. Use registered scratch to keep results. `xt du` scopes shared drives to configured folders.");
         }
         if repo.rust_cache_on() {
             text.push_str(match compact {
@@ -1563,6 +1563,8 @@ its own branch that shares disk space with the others. Work reaches trunk only t
 - What one agent can use at a time: `xt lock <name> -- <command>`.
 - Single-target builds release their Cargo target after `--take`. Command and session
   TEMP folders are disposable. Store results in the wire or registered scratch.
+- `xt du` measures configured folders on shared drives and accounts for the
+  entire disk on a dedicated Crosstalk volume.
 - Short of disk space: `xt wire trim` in your finished wire, then show the owner
   `xt gc --dry-run --reclaim`. Never put output in an unregistered folder.
   `xt purge` is human-only.

@@ -162,7 +162,8 @@ pub const TOPICS: [Topic; 8] = [
 ### Output and disk space
 
 - Command and hooked session temporary folders expire on completion. Save results
-  outside TEMP. `xt du` lists the largest temporary folders. The owner can request
+  outside TEMP. `xt du` lists large temporary folders and scans the whole drive only
+  on a configured dedicated volume. The owner can request
   `xt volume compact --when-idle` to return free blocks to the host disk.
 
 - `xt build --scratch NAME -- <command>` gives the command a registered folder in

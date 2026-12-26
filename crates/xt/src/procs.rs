@@ -106,6 +106,37 @@ pub fn list() -> Vec<Proc> {
     imp::list()
 }
 
+/// Check just the process on a receipt. A failed lookup due to permissions
+/// or any other unknown error must never authorize deleting a live tree.
+pub fn confirmed_gone(pid: u32) -> bool {
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_INVALID_PARAMETER};
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        // SAFETY: only query whether this PID can be opened. The handle
+        // returned on success belongs to this call and is closed once.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return GetLastError() == ERROR_INVALID_PARAMETER;
+            }
+            CloseHandle(handle);
+        }
+    }
+    false
+}
+
+/// Windows PowerShell cannot load every PowerShell 7 module. Let it build
+/// its own module search path even when xt was started by pwsh.
+pub fn windows_powershell() -> std::process::Command {
+    let mut cmd = command("powershell.exe");
+    cmd.env_remove("PSModulePath");
+    cmd
+}
+
 /// The program this `xt` was run by, past the shells in between: the agent
 /// (Claude Code, an editor, a terminal) whose command it is. An agent that
 /// runs every command in a new shell is the same process each time, so what

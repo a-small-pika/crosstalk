@@ -49,7 +49,10 @@ SHA-256 checksum, replaces `xt.exe` via rename-and-replace so running MCP server
 never interrupted, and automatically refreshes hooks, MCP configs, `AGENTS.md`, the Rust
 cache wrapper, and every existing wire's `.claude/settings.local.json` in place
 (`--no-sync` skips the repository refresh). `xt update --check` checks GitHub without
-installing.
+installing. Windows updates use a clean Windows PowerShell module path even
+when launched from PowerShell 7. The archive must contain exactly one `xt.exe`
+whose reported version matches the release tag. Existing MCP hosts need to
+reconnect to load the new binary.
 
 ### 2. Create the shared volume (Windows, once per machine)
 
@@ -1420,11 +1423,11 @@ It needs a terminal: with its output in a pipe or a file, it says so and does no
   then the saved build output, bases, kept files, the tool caches, Crosstalk's own
   worktrees and the wires' scratch folders, and the volume's free space. On ReFS the
   volume says which blocks a file shares with others; elsewhere every byte a wire
-  holds itself counts. `--wire <name>` for one. On a volume of its own (not the
-  system disk), it then says where all the used space goes, so the parts add up to
-  it: what the folders above own, what several of them share and nobody owns
-  (clones, and files with several names, counted once), each other folder on the
-  volume with what it owns, and the rest: the volume's own records, files deleted
+  holds itself counts. `--wire <name>` measures one wire. Shared drives are
+  scoped to the repository's configured folders. On a dedicated non-system
+  volume with an existing `--volume-file`, it also accounts for the whole drive.
+  It counts blocks shared by clones and hard links once and lists what other
+  folders own. The remainder includes the volume's own records, files deleted
   while a program still holds them open, room the volume has not given back yet,
   and what could not be read. Most of the rest is usually the records: on ReFS,
   `fsutil volume diskfree <drive>` shows them as "Total metadata bytes".

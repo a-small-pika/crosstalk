@@ -181,7 +181,6 @@ pub fn sweep(repo: &Repo, ending: Option<&str>, mut preview: Option<&mut crate::
     }
     let Ok(entries) = fs::read_dir(&dir) else { return };
     let ending = ending.map(digest);
-    let live = std::sync::OnceLock::new();
     for file in entries.flatten() {
         if !file.file_type().is_ok_and(|t| t.is_file()) {
             continue;
@@ -193,29 +192,59 @@ pub fn sweep(repo: &Repo, ending: Option<&str>, mut preview: Option<&mut crate::
             continue;
         };
         let Some(t) = Temp::open(repo, &owner) else { continue };
-        if file.path() != t.receipt || !t.owned() {
+        if file.path() != t.receipt {
             continue;
         }
         if ending.is_some() {
             if ending != owner.session {
                 continue;
             }
-        } else {
-            if !cfg!(windows) || owner.pid == 0 || owner.pid == std::process::id() {
-                continue;
-            }
-            let all = live.get_or_init(procs::list);
-            if all.is_empty() || all.iter().any(|p| p.pid == owner.pid) {
-                continue;
-            }
-        }
-        if wire::is_in_use(&t.path) {
+        } else if !procs::confirmed_gone(owner.pid) {
             continue;
         }
         if let Some(plan) = preview.as_deref_mut() {
-            plan.candidate("finished temporary files", &t.path);
+            if t.owned() && !wire::is_in_use(&t.path) {
+                plan.candidate("finished temporary files", &t.path);
+            }
         } else {
             t.clear();
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sweep_waits_for_the_recorded_process_and_keeps_unmarked_files() {
+        let root = std::env::temp_dir().join(format!("xt-temp-{}-{}", std::process::id(), crate::repo::now_unix()));
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(root.join(".git")).unwrap();
+        fs::write(root.join(".git/HEAD"), "ref: refs/heads/main").unwrap();
+        let mut repo = Repo::discover(&root).unwrap();
+        repo.cfg.cache_dir = Some(root.join("cache"));
+        let t = Temp::create(&repo, None).unwrap();
+        let mut child = procs::command("cmd.exe")
+            .args(["/d", "/c", "pause"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn().unwrap();
+        let owner = Owner { pid: child.id(), session: None, token: t.token.clone() };
+        fs::write(&t.receipt, serde_json::to_vec(&owner).unwrap()).unwrap();
+        sweep(&repo, None, None);
+        assert!(t.path.exists());
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        drop(child);
+        let legacy = t.path.parent().unwrap().join("unmarked");
+        fs::write(&legacy, b"keep").unwrap();
+        let mut plan = crate::storage::Plan { dry_run: true, ..Default::default() };
+        sweep(&repo, None, Some(&mut plan));
+        assert_eq!(plan.items.len(), 1);
+        assert!(t.path.exists());
+        sweep(&repo, None, None);
+        assert!(!t.path.exists() && !t.receipt.exists() && legacy.exists());
+        fs::remove_dir_all(root).unwrap();
     }
 }

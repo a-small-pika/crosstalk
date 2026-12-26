@@ -6719,6 +6719,7 @@ fn temp_owners_only_reap_their_own_output_and_du_splits_legacy_files() {
     assert!(!a.exists() && b.exists() && old.join("keep.txt").exists());
     let du = lab.ok(&lab.repo, &["du", "--json"]);
     let data: serde_json::Value = serde_json::from_str(&du).unwrap();
+    assert!(data["accounting"].is_null(), "a shared test drive must not be scanned");
     assert!(data["crosstalk"]
         .as_array()
         .unwrap()

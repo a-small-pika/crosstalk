@@ -276,6 +276,10 @@ Built:
   configured cache. Keep the marker and private receipt checks. `xt du` reports
   temporary folders separately. `storage::enforce` retries after reclaiming
   idle intermediates. `xt volume compact --when-idle` is owner-initiated.
+  `Space::dedicated` controls whether `xt du` also walks unrelated folders.
+  `procs::confirmed_gone` checks temporary owners without inspecting every
+  process. Use `procs::windows_powershell` for Windows updates and volume
+  commands so a PowerShell 7 module path cannot break Windows PowerShell.
 - **Storage policy (0.29)**. `storage.rs` accounts for physical usage and
   external scratch. `budget::Budget` reserves concurrent growth. Warm slots
   evict older unique Cargo intermediates under slot and Cargo locks. Keep

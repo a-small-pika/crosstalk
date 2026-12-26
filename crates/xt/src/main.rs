@@ -608,7 +608,7 @@ enum Cmd {
         /// The worktree folder (default: the current folder).
         path: Option<PathBuf>,
     },
-    /// Disk use including shared blocks, retained scratch and offload links. Preview with xt gc --dry-run..
+    /// Measure repository storage. Whole-drive accounting runs only on a configured dedicated volume.
     Du {
         /// Measure only this wire.
         #[arg(long)]
@@ -4022,11 +4022,10 @@ fn du(repo: &Repo, only: Option<&str>, json: bool) -> Result<()> {
         &scratch.iter().zip(&scratch_print).map(|(p, f)| (p.clone(), f.logical)).collect::<Vec<_>>(),
     );
     let space = volume::space(repo);
-    // How the volume's used space divides, when everything was measured and
-    // the volume is not the system's own disk (whose other folders are far
-    // too many to measure).
+    // Never walk another project's files just because this checkout lives
+    // on a secondary drive. Only a configured dedicated volume opts in.
     let account = match (only, &space) {
-        (None, Some(s)) if !is_system_volume(&s.root) => {
+        (None, Some(s)) if s.dedicated() => {
             Some(account_volume(s, &rows, &own, &others, &scratch, &scratch_print))
         }
         _ => None,
@@ -4169,8 +4168,9 @@ fn account_volume(
         owned += r.owned;
         shared.add(&r.shared);
     }
+    let paths: std::collections::HashMap<_, _> = own.iter().map(|(label, path)| (*label, path)).collect();
     for (what, f) in measured {
-        let Some((_, path)) = own.iter().find(|(w, _)| w == what) else { continue };
+        let Some(&path) = paths.get(what) else { continue };
         if on_volume(path) {
             listed.push(procs::fold(path));
             owned += f.owned;

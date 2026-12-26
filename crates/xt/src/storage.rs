@@ -354,7 +354,7 @@ pub fn limit(gb: u64) -> u64 {
 /// On a dedicated volume the allocator already counts shared extents once.
 /// Otherwise combine managed trees by filesystem, deduplicating nested roots.
 pub fn used(repo: &Repo, space: &crate::volume::Space) -> u64 {
-    let dedicated = space.file.is_some() && !crate::is_system_volume(&space.root);
+    let dedicated = space.dedicated();
     let mut used = if dedicated { space.total.saturating_sub(space.free) } else { 0 };
     let mut paths = vec![repo.cfg.xt_dir.clone()];
     if let Some(cache) = &repo.cfg.cache_dir {

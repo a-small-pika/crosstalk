@@ -537,6 +537,7 @@ Give `model`, `session` and `transcript` once, to `status` or `wire_new`. \
 \n\nHeavy builds and tests: `build`, or `xt build -- <command>` in a shell with nothing piped after it. One user at a \
 time: `xt lock <name> -- <command>`. A refused write: `own`. Find code, notes and tasks: `search`; claim a task with \
 `task_update`. Save uncommitted work with `xt checkpoint`. Keep output via `take` or registered scratch. Command and session TEMP folders are disposable. \
+`xt du` scans the whole drive only for a configured dedicated volume. \
 \n\nWaiting: `build` and `plug` return when done. For a long one use background=true, then `job` with wait_ms=60000; do \
 not poll the queues. Read isError and structuredContent.state: only `landed` advanced trunk. After a lost connection \
 call `job` without job_id (or `xt job`), then `health` with wire and the preview's head, before repeating a write. \
