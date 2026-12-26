@@ -2304,18 +2304,32 @@ fn removals(procs: &[crate::procs::Proc]) -> std::collections::HashSet<u32> {
     }
 }
 
+// The Windows snapshot gives a numeric parent ID even after that
+// process has exited. Never exempt a wire user on the strength of a
+// missing, unverified or chronologically impossible parent link.
+fn command_chain(procs: &[crate::procs::Proc], caller: u32) -> Vec<u32> {
+    let mut chain = vec![caller];
+    let mut at = caller;
+    for _ in 0..32 {
+        let Some(child) = procs.iter().find(|p| p.pid == at) else { break };
+        if child.parent == 0 || chain.contains(&child.parent) {
+            break;
+        }
+        let Some(parent) = procs.iter().find(|p| p.pid == child.parent) else { break };
+        if !matches!((parent.started, child.started), (Some(p), Some(c)) if p <= c) {
+            break;
+        }
+        at = parent.pid;
+        chain.push(at);
+    }
+    chain
+}
+
 impl Users {
     pub fn look(repo: &Repo) -> Users {
         let main = crate::procs::fold(&repo.main);
         let procs = crate::procs::list();
-        let mut mine = vec![std::process::id()];
-        for _ in 0..32 {
-            let last = *mine.last().unwrap_or(&0);
-            match procs.iter().find(|p| p.pid == last).map(|p| p.parent) {
-                Some(parent) if parent != 0 && !mine.contains(&parent) => mine.push(parent),
-                _ => break,
-            }
-        }
+        let mine = command_chain(&procs, std::process::id());
         Users {
             ours: removals(&procs),
             procs,
@@ -3826,6 +3840,24 @@ pub fn wait(repo: &Repo, name: &str) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reused_ancestor_id_cannot_exempt_an_unrelated_wire_user() {
+        let process = |pid, parent, started| crate::procs::Proc {
+            pid, parent, started, name: "helper.exe".into(), command: None, cwd: None, exe: None,
+        };
+        let mut snapshot = [
+            process(10, 20, Some(500)),
+            process(20, 30, Some(100)),
+            process(30, 40, Some(450)), // older than xt, newer than xt's parent
+            process(40, 0, Some(80)),
+        ];
+        assert_eq!(command_chain(&snapshot, 10), [10, 20]);
+        snapshot[2].started = None;
+        assert_eq!(command_chain(&snapshot, 10), [10, 20]);
+        snapshot[2].started = Some(100);
+        assert_eq!(command_chain(&snapshot, 10), [10, 20, 30, 40]);
+    }
 
     #[test]
     fn crosstalks_own_removal_and_what_it_runs_are_not_users() {

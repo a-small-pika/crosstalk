@@ -8,7 +8,8 @@ Crosstalk is a preview. Versions before 1.0 may change commands and the layout o
 - On Windows, the optional startup task checks for compaction before managed
   work resumes. It can restore a detached volume and optimize it in the same
   boot pass. Keep the host-side task installed for this feature.
-
+- Wire removal checks parent start times before treating a process as part
+  of the calling command, guarding against Windows process ID reuse.
 - Volume compaction and growth accept `--queue`. Status, MCP and hooks ask
   agents to yield while existing work finishes. New work waits before taking
   slots. Abandoned requests release their locks automatically.
