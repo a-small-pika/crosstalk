@@ -196,7 +196,7 @@ pub fn run(repo: &Repo, if_due: bool) -> Result<std::result::Result<Run, String>
     };
     let mut budget = if let Some(slot) = &_slot {
         let commands: Vec<_> = wanted.iter().map(|c| c.run.as_str()).collect();
-        crate::budget::Budget::start(repo, slot.index, &at, &commands, !at.join("target").is_dir())?
+        crate::budget::Budget::checks(repo, slot.index, &at, &commands, crate::budget::Suite::Trunk)?
     } else {
         None
     };

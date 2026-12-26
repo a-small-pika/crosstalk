@@ -3,6 +3,16 @@
 Crosstalk is a preview. Versions before 1.0 may change commands and the layout of
 `.git\crosstalk` between minor versions; the notes below say when one does.
 
+## 0.33.1
+
+- Fix excessive disk reservations that blocked landings after large standalone
+  Cargo builds. The gate, dry-run checks and trunk checks each learn their
+  own peaks. A sequence of checks reserves the space earlier steps retain
+  plus the next step's peak.
+- Prefer exact command history over package-wide estimates. New checks in
+  the same Cargo family share one fallback premium. Storage refusals now
+  separate the request, other active work and the safety margin.
+
 ## 0.33.0
 
 - Sample peak disk growth during builds, including failures. Record overlaps

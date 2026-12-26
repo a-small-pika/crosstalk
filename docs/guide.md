@@ -1552,9 +1552,15 @@ save build output you need. Unknown folders and links are left alone.
 builds, warm-ups, plug checks, dry runs with checks and trunk checks compare
 their expected growth and other active estimates with free space. Each command
 uses the largest of its last five isolated growth samples, including failures.
-Direct Cargo builds also use a floor of 1 GiB and recent peaks for their
-subcommand and profile across packages. A suite adds up its checks. Cold
-slots and check folders reserve at least 2 GiB. While another heavy job
+Direct Cargo builds reserve at least 1 GiB. They use recent peaks from the
+same subcommand and profile across packages only for unfamiliar commands.
+The gate, dry-run checks and trunk checks each learn separately. For checks
+in sequence, Crosstalk estimates the highest point reached as earlier checks
+retain output and the next check reaches its peak. Transient space released
+between checks can be reused. Older exact measurements count as retained
+until the check has fresh history. Unseen Cargo checks reserve 1 GiB each
+and share any extra fallback for the same subcommand and profile once.
+Cold slots and check folders reserve at least 2 GiB. While another heavy job
 runs, dispatch waits if estimated demand plus 2 GiB for landing and a margin
 exceeds measured headroom. The first job can still attempt cleanup.
 
@@ -1576,7 +1582,7 @@ Crosstalk leaves a 256 MiB margin and tries to reclaim idle data if needed.
 If two positive estimates still cannot fit together, the new command stops
 before starting. Retry after the other work finishes or free space. Otherwise
 a shortfall produces a warning. File locks release claims on process exit.
-`growth.json` retains 1,000 command and family samples. The allocator is
+`growth.json` retains up to 1,000 standalone samples and 1,000 check samples. The allocator is
 sampled once a second and at completion. Overlapping peaks are logged in
 `metrics.jsonl` but excluded from learning. Subsecond peaks, unrelated
 writes and output on other drives can still cause failures.

@@ -217,7 +217,7 @@ Built:
   file cannot shrink by itself, so the same removes everything idle for a day. A check that stops
   on a full disk is reported as that (`volume_full`), and run once more after making
   room. `xt build --trim-all` also drops profiles idle for a day.
-  `budget.rs` tracks concurrent estimates and isolated peak growth samples
+  `budget.rs` tracks concurrent estimates and isolated peaks with retained growth for sequential checks
   in `state/growth.json` for builds and checks. `xt gc` reclaims verified idle
   surplus and obsolete slots after count or mode changes (`warm::remove_idle`).
 - **Storage:** `xt volume create|remove|status|grow|compact` (a ReFS Dev Drive in a

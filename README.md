@@ -223,7 +223,9 @@ temp directories stay intact. `xt du` lists the largest ones separately.
 For repeated Rust checks use `xt build --here -- cargo check` in a short-lived
 wire. Disposable clones normally turn off incremental writes. The persistent
 gate and in-place builds keep the project's settings. Admission samples peak
-growth and slows concurrent compiles under disk pressure. The aggregate
+growth and slows concurrent compiles under disk pressure. A landing reserves
+space for the largest expected peak across its sequential checks, including
+output left by earlier checks. The aggregate
 limit covers managed TEMP, caches and build targets together. Idle cleanup
 retires obsolete slots conservatively, preserving unrecognized files.
 

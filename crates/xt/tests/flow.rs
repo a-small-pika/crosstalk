@@ -6003,6 +6003,28 @@ fn storage_gc_previews_idle_cargo_without_touching_unknown_files() {
 }
 
 #[test]
+fn standalone_cargo_peaks_do_not_block_independent_checks_in_a_single_gate() {
+    use sha2::{Digest, Sha256};
+    let lab = Lab::new("gate-growth");
+    let r = &lab.repo;
+    lab.ok(r, &["init", "--check", "cargo test --profile fast --help",
+        "--check", "cargo test --profile fast --offline --help", "--storage-limit-gb", "6"]);
+    let a = lab.wire("gate-growth");
+    fs::write(a.join("edit.txt"), "checked").unwrap();
+    lab.commit_all(&a, "edit");
+    let ledger = r.join(".git/crosstalk/growth.json");
+    let family = format!("{:x}", Sha256::digest(b"family/test/fast"));
+    let prior = serde_json::json!({"samples": [[&family[..16], 14u64 << 30]], "active": []});
+    fs::write(&ledger, serde_json::to_vec(&prior).unwrap()).unwrap();
+    lab.ok(&a, &["plug", "--keep-wire"]);
+    let after: serde_json::Value = serde_json::from_slice(&fs::read(ledger).unwrap()).unwrap();
+    assert_eq!(after["samples"], prior["samples"]);
+    let samples = after["checks"].as_array().unwrap();
+    assert_eq!(samples.len(), 2);
+    assert!(samples.iter().all(|s| s["suite"] == "Gate" && s["retained"].as_u64() <= s["peak"].as_u64()));
+}
+
+#[test]
 fn storage_admission_reserves_capacity_and_explains_recovery() {
     let lab = Lab::new("storage-limit");
     let r = &lab.repo;

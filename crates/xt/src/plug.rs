@@ -642,7 +642,7 @@ pub fn try_checks(repo: &Repo, p: &mut Preview, who: &str) -> Result<()> {
     let slot = slots::acquire_slot_preferring(repo, who, &format!("plug --dry-run checks of {}", p.wire), None)?;
     let folder = crate::warm::folder(repo, slot.index);
     let commands: Vec<_> = run.iter().map(|c| c.run.as_str()).collect();
-    let mut budget = crate::budget::Budget::start(repo, slot.index, &folder, &commands, !folder.join("target").is_dir())?;
+    let mut budget = crate::budget::Budget::checks(repo, slot.index, &folder, &commands, crate::budget::Suite::Preview)?;
     let logs = repo.state.join("logs");
     fs::create_dir_all(&logs)?;
     let (env, _temp) = crate::cache::prepare(repo)?;
@@ -1642,7 +1642,7 @@ fn in_lane(job: &Job, lane: &Path, commit: Option<&str>, made: Option<&wire::Mat
     let commands: Vec<_> = run.iter().map(|c| c.run.as_str()).collect();
     phases.slot_wait_ms = millis(wait);
     let prep = Instant::now();
-    let mut budget = crate::budget::Budget::start(repo, _slot.index, lane, &commands, !lane.join("target").is_dir())?;
+    let mut budget = crate::budget::Budget::checks(repo, _slot.index, lane, &commands, crate::budget::Suite::Gate)?;
     phases.preparation_ms += millis(prep);
     job.queue.checks_start(repo, &run);
     let checking = Instant::now();
