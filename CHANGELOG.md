@@ -9,7 +9,8 @@ Crosstalk is a preview. Versions before 1.0 may change commands and the layout o
   separately and delay heavy builds when concurrent estimates crowd out landings.
 - Reclaim toward a lower usage target when the combined storage limit is
   exceeded. Periodically retire verified obsolete slots while keeping unknown
-  files, final programs and busy checkouts.
+  files, final programs and busy checkouts. Explicitly turning warm builds
+  off still discards their generated output.
 - Skip incremental writes by default in disposable Rust clones. In-place
   edit loops, the gate and explicit incremental settings keep their behavior.
 - Recover temporary files after a Windows process exits even while a launcher

@@ -1231,7 +1231,9 @@ cost their full size.
 - `xt build --here -- ...` builds in the wire itself; `xt build --warm -- ...` uses
   the slot's folder for one command where the setting is off. Commands other than
   `cargo` always run in the wire, `pwsh -Command cargo ...` among them, and say so.
-  `xt init --warm-builds off` removes the folders.
+  `xt init --warm-builds off` explicitly removes verified idle folders of
+  the current mode, including generated output. Automatic retirement keeps
+  folders with extra files.
 - **A slot that cannot be readied is the slot's fault, not the build's.** When its
   folder cannot be brought to the wire's files in place, it is made again from scratch
   (its build output goes, the build does not). If even that fails, the build says so

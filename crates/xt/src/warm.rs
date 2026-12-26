@@ -1022,7 +1022,12 @@ pub fn remove_idle(repo: &Repo, keep: usize) -> usize {
         if users.get_or_insert_with(|| crate::wire::Users::look(repo)).of(&path).is_some() {
             continue;
         }
-        if !pristine(&path) {
+        // Only the owner's explicit --warm-builds off request passes zero.
+        // It discards the current mode's generated output as before. A GC
+        // pass or mode migration never inherits that permission.
+        let discard = keep == 0 && path == folder(repo, i)
+            && git(&path, ["status", "--porcelain", "--untracked-files=no"]).is_ok_and(|s| s.is_empty());
+        if !discard && !pristine(&path) {
             let mut plan = crate::storage::Plan::default();
             crate::storage::retire_cache(&path, &mut plan);
             if plan.removed_files > 0 {
@@ -1039,7 +1044,10 @@ pub fn remove_idle(repo: &Repo, keep: usize) -> usize {
         if locked && git(&repo.main, ["worktree", "unlock", &name]).is_err() {
             continue;
         }
-        if git(&repo.main, ["worktree", "remove", &name]).is_ok() {
+        let mut args = vec!["worktree", "remove"];
+        if discard { args.push("--force"); }
+        args.push(&name);
+        if git(&repo.main, args).is_ok() {
             let _ = fs::remove_file(made_file(&record));
             let _ = fs::remove_file(record);
             removed += 1;
