@@ -151,6 +151,7 @@ pub fn run(repo: &Repo, if_due: bool) -> Result<std::result::Result<Run, String>
     if repo.cfg.trunk_checks.is_empty() {
         bail!("no trunk checks are configured: `xt init --trunk-check \"<command>\"` adds one");
     }
+    crate::admin::admit(repo)?;
     let Some(turn) = slots::try_named_as(repo, "trunk-check", "trunk", "preparing")? else {
         return Ok(Err("trunk checks are already running".into()));
     };

@@ -1990,19 +1990,31 @@ Omit `wire` to sign notes and task changes from the current folder.
   file, attaches it again and lets its partition fill the new room. `xt volume
   compact` gives the host disk back room freed inside a volume that grows as used: it
   retrims the live volume, so that ReFS tells the file which room it freed, then
-  compacts the detached file in Full mode (Quick mode finds freed room by reading an
-  NTFS file system, and so finds none on ReFS).
-  `xt volume compact --when-idle` waits up to a day for two idle observations
-  30 seconds apart. It releases queue locks while waiting, then holds them
-  through one compaction. Run from outside the volume. For periodic operation
-  leave `xt volume compact --watch` running in an elevated owner terminal.
+  locks the volume exclusively, then mounts the image read-only without a
+  drive letter for Full optimization. This prevents a fallback to Prezeroed
+  mode. It restores the normal mount in a finally block. `xt volume status`
+  shows allocated host bytes, space used inside and the gap. The gap is an
+  estimate. Compare host allocation before and after a pass to measure recovery.
+- From the main folder outside the volume, an owner can keep
+  `xt volume compact --queue` (also `--when-idle`) or
+  `xt volume grow --size-gb 300 --queue` running for up to a day. Use the
+  intended new capacity for growth. Commands wait in arrival order. Each owns
+  its own arguments and asks for administrator consent when ready. No queued
+  command text is executed by a privileged service. Ctrl+C while waiting
+  cancels that request. A stale file cannot hold the queue open.
+  Two idle checks 30 seconds apart precede a queued operation. An open file
+  blocks detachment. Existing jobs can finish. New builds, wire creation,
+  plugs and checks wait for up to ten minutes per hourly request window.
+  When the notice appears in status, MCP or the hooks, finish current work,
+  save edits, and move shells off the volume. Editors and terminals can hold
+  the disk open even when idle. Check `xt status` from main before resuming.
+  For periodic operation, leave `xt volume compact --watch` running in an elevated owner terminal.
   It checks every 15 minutes for at least 8 GiB between the host file size
   and used space, requires the same two idle observations, then waits a
   day after success. Stop with Ctrl+C while waiting. It installs no task.
   Preview with `--dry-run`. A normal build never detaches the disk.
-  Both refuse while any folder on the volume is in use, ask for administrator rights,
-  and show their exact steps with `--dry-run`. Neither has been run on a real volume
-  yet.
+  Without a queue, a busy disk stops the request immediately. Removing a volume
+  always requires a separate owner decision.
 - `xt status` and `xt doctor` warn when the wires' volume has less than 15% free (or
   `xt init --min-free-gb <n>`; 10 GB when the wires are not on a volume of their own),
   and say whether the disk holding its file has room for it to grow. When that disk
@@ -2285,3 +2297,43 @@ There is no uninstall command yet. By hand:
    Crosstalk folder; or delete the whole volume with `xt volume remove --yes`.
 5. Optionally delete the refs: `git for-each-ref refs/crosstalk` lists them, and
    `git update-ref -d <ref>` removes one. Notes and checkpoints live there.
+
+### Windows startup compaction
+
+For a dedicated dynamic ReFS VHDX labelled `Crosstalk`, use 64-bit Windows
+PowerShell with the Hyper-V and Storage cmdlets available. Use the current
+release on the host drive. From the extracted, trusted release folder, run
+the following as the repository owner, replacing the example values.
+
+```powershell
+.\maintenance\Install-VolumeMaintenance.ps1 -Name Demo -Repository C:\Demo -Image C:\Disks\Demo.vhdx -Drive X
+```
+
+Use `-ValidateOnly` to check the mounted disk without installing anything.
+The optional `-BusyPrograms @('runner.exe','game.exe')` also protects programs
+that do not name the drive on their command line. Keep the main repository,
+worker and VHDX file outside the managed volume. Use a unique profile name
+per repository. The installer requests Windows consent, checks the worker
+hash, pins the image and partition identities, and runs a non-destructive
+check before registering a fixed SYSTEM task. No arbitrary command can be
+queued for that task. Rerun this installer to update the worker after an
+upgrade. Updating the CLI alone does not change scheduled tasks.
+
+At startup, managed clients wait on the host before accessing the volume.
+The worker restores the disk if needed and checks for at least 8 GiB of
+potential savings. It checks existing jobs, queues, processes and disk
+activity, then requires exclusive Windows access before detaching. Startup
+allows about 90 seconds for quiet, then yields if still busy. After a safe
+skip or optimization, the worker verifies the writable mount and signals
+clients. If the worker never starts, the startup wait expires ten minutes
+after boot. The actual optimization can take longer. Existing processes
+and applications launched independently of Crosstalk are never suspended.
+
+A repeating trigger checks every 15 minutes. Outside startup it waits a
+day after successful optimization and requests up to ten minutes of quiet
+per hour. Task Scheduler can report success for a safe deferral. Inspect
+`maintenance.log` and `last-compaction.json` in
+`%ProgramFiles%\Crosstalk Demo Maintenance` for activity and the measured
+change in allocated bytes. To disable automatic maintenance when idle,
+disable the matching task in Task Scheduler and remove its `boot.profile`
+marker in the repository's `.git\crosstalk\maintenance-queue` folder.

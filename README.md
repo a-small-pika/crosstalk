@@ -235,10 +235,18 @@ output left by earlier checks. The aggregate
 limit covers managed TEMP, caches and build targets together. Idle cleanup
 retires obsolete slots conservatively, preserving unrecognized files.
 
+Windows owners can opt into [startup and idle compaction](https://github.com/a-small-pika/crosstalk/blob/main/docs/guide.md#windows-startup-compaction).
+The release zip includes the PowerShell installer under `maintenance`.
+It starts at boot and coordinates new work with Crosstalk. It never forces a dismount.
+
 An owner can leave `xt volume compact --watch` running in an elevated
 terminal outside the drive for recurring maintenance, or run
-`xt volume compact --when-idle` to wait for an idle Windows
-volume and return freed space to the host.
+`xt volume compact --queue` to request a quiet window. The owner leaves
+the command running outside the volume. Growth can wait in the same queue
+with `xt volume grow --size-gb 300 --queue`. Agents see the request in
+`xt status`. Existing work finishes while new work waits for up to ten
+minutes per hourly window. `xt volume status` separates host allocation
+from usage inside the volume.
 
 Run `xt du` for unique usage and host space. Whole-drive scans are limited
 to dedicated virtual disks configured with `--volume-file`. Inspect `xt gc --dry-run`

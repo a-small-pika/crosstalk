@@ -6791,3 +6791,37 @@ fn named_playtest_results_outlive_the_owned_session_without_the_mirror() {
     lab.ok(&lab.repo, &["init","--playtest-project","none"]);
     assert!(!lab.ok(&lab.repo, &["init","--show"]).contains("--playtest-project"));
 }
+
+#[cfg(windows)]
+#[test]
+fn volume_queue_reports_live_requests_and_ignores_abandoned_tickets() {
+    let lab = Lab::new("volume-queue");
+    lab.ok(&lab.repo, &["init"]);
+    let state = lab.repo.join(".git/crosstalk");
+    let cfg = state.join("config.json");
+    let mut config: serde_json::Value = serde_json::from_slice(&fs::read(&cfg).unwrap()).unwrap();
+    let virtual_disk = lab.root.join("mock.vhdx");
+    fs::write(&virtual_disk, b"").unwrap();
+    config["volume_file"] = serde_json::json!(virtual_disk);
+    fs::write(cfg, serde_json::to_vec(&config).unwrap()).unwrap();
+    for command in [
+        vec!["volume", "compact", "--queue", "--dry-run"],
+        vec!["volume", "grow", "--queue", "--size-gb", "9000000", "--dry-run"],
+    ] {
+        let preview = lab.ok(&lab.repo, &command);
+        assert!(preview.contains("Get-VolumeLock"));
+        assert!(!state.join("maintenance-queue").exists());
+    }
+    let dir = state.join("maintenance-queue");
+    fs::create_dir(&dir).unwrap();
+    let ticket = fs::File::create(dir.join("scheduled.compact")).unwrap();
+    ticket.lock().unwrap();
+    let notice = "Volume compaction queued";
+    assert!(lab.ok(&lab.repo, &["status", "--quick"]).contains(notice));
+    for action in ["build", "plug"] {
+        let queue = lab.ok(&lab.repo, &[action, "--queue"]);
+        assert!(queue.contains(notice) && !queue.contains("at once"), "{queue}");
+    }
+    drop(ticket);
+    assert!(!lab.ok(&lab.repo, &["status", "--quick"]).contains(notice));
+}

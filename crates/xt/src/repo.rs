@@ -472,6 +472,21 @@ fn common_dir_from_files(cwd: &Path) -> Option<PathBuf> {
 
 impl Repo {
     pub fn discover(cwd: &Path) -> Result<Repo> {
+        let mut repo = Self::on_host(cwd)?;
+        #[cfg(windows)]
+        if repo.initialised && repo.cfg.volume_file.is_some() {
+            crate::admin::await_boot(&repo.state)?;
+        }
+        let cfg = &mut repo.cfg;
+        cfg.wires_root = crate::procs::long_name(&cfg.wires_root).into_owned();
+        cfg.xt_dir = crate::procs::long_name(&cfg.xt_dir).into_owned();
+        crate::owner::manage(&[&cfg.wires_root, &cfg.xt_dir, &repo.common.join("worktrees")]);
+        Ok(repo)
+    }
+
+    /// MCP can initialize, list tools and open its host-side log during
+    /// startup. Actual work must use discover/open before accessing wires.
+    pub(crate) fn on_host(cwd: &Path) -> Result<Repo> {
         let common = match common_dir_from_files(cwd) {
             Some(found) => found,
             // Anything unusual: let Git say where the repository is.
@@ -502,7 +517,7 @@ impl Repo {
         }
         let state = common.join("crosstalk");
         let cfg_path = state.join("config.json");
-        let (mut cfg, initialised): (Config, bool) = match fs::read(&cfg_path) {
+        let (cfg, initialised): (Config, bool) = match fs::read(&cfg_path) {
             Ok(bytes) => (
                 serde_json::from_slice(&bytes)
                     .with_context(|| format!("unreadable {}", cfg_path.display()))?,
@@ -511,10 +526,6 @@ impl Repo {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Repo::default_config(&main), false),
             Err(e) => return Err(e).with_context(|| format!("reading {}", cfg_path.display())),
         };
-        cfg.wires_root = crate::procs::long_name(&cfg.wires_root).into_owned();
-        cfg.xt_dir = crate::procs::long_name(&cfg.xt_dir).into_owned();
-        // Wires, build slots and the gate lane, and Git's records of them.
-        crate::owner::manage(&[&cfg.wires_root, &cfg.xt_dir, &common.join("worktrees")]);
         Ok(Repo { main, common, state, cfg, initialised, tier_cache: std::sync::OnceLock::new() })
     }
 
@@ -525,6 +536,11 @@ impl Repo {
             bail!("Crosstalk is not set up in {}. Run `xt init` there first.", repo.main.display());
         }
         if let Some(file) = &repo.cfg.volume_file {
+            if repo.cfg.xt_dir.ancestors().last().is_some_and(|p| !p.exists()) {
+                if let Some(note) = crate::admin::notice(&repo) {
+                    bail!("{note} Waiting for the owner to remount the volume.");
+                }
+            }
             crate::volume::ensure(file, &repo.cfg.xt_dir)?;
         }
         Ok(repo)

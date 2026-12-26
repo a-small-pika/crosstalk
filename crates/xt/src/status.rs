@@ -133,6 +133,8 @@ pub fn save_measured(repo: &Repo, wires: &[(String, u64)], folders: &[(String, u
 
 #[derive(Serialize)]
 pub struct Report {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub maintenance: Option<String>,
     pub tier: Tier,
     /// "main folder", "wire <name>" or "outside the repository's folders".
     pub here: String,
@@ -465,6 +467,7 @@ fn collect(repo: &Repo, cwd: &Path, quick: bool, brief: bool, looks: Option<&Loo
         }
     };
     Ok(Report {
+        maintenance: crate::admin::notice(repo),
         tier: repo.tier(),
         here,
         wires,
@@ -627,6 +630,7 @@ const LISTED: usize = 15;
 /// is, what stands in its way, and what waits for it. [`render`] has the rest.
 pub fn brief(report: &Report) -> String {
     let mut out = disk_alarm(report);
+    if let Some(note) = &report.maintenance { out.push_str(note); out.push('\n'); }
     let me = report.here.strip_prefix("wire ").and_then(|name| report.wires.iter().find(|w| w.name == name));
     match me {
         Some(w) => {
@@ -764,6 +768,7 @@ pub fn short(repo: &Repo, cwd: &Path, quick: bool) -> Result<String> {
 
 pub fn render(report: &Report, all: bool) -> String {
     let mut out = disk_alarm(report);
+    if let Some(note) = &report.maintenance { out.push_str(note); out.push('\n'); }
     out.push_str(match report.tier {
         Tier::Shared => "Storage: SHARED. Wires share blocks with their base.\n",
         Tier::Plain => "Storage: PLAIN. Every wire is a full copy; `xt doctor` explains why.\n",

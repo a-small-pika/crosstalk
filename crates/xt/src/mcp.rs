@@ -536,7 +536,7 @@ A wire is for one piece of work and goes after it lands. Finished work that wait
 Give `model`, `session` and `transcript` once, to `status` or `wire_new`. \
 \n\nHeavy builds and tests: `build`, or `xt build -- <command>` in a shell with nothing piped after it. One user at a \
 time: `xt lock <name> -- <command>`. A refused write: `own`. Find code, notes and tasks: `search`; claim a task with \
-`task_update`. Save uncommitted work with `xt checkpoint`. Keep output via `take` or registered scratch. Use `xt build --here -- cargo check` for repeated edits in a wire. TEMP expires. With playtest retention, named saves, logs and shots move to playtest-results under the cache. \
+`task_update`. Save uncommitted work with `xt checkpoint`. Keep output via `take` or registered scratch. Use `xt build --here -- cargo check` for repeated edits in a wire. When status shows volume maintenance queued, save work and leave the volume until it clears. TEMP expires. With playtest retention, named saves, logs and shots move to playtest-results under the cache. \
 `xt du` scans the whole drive only for a configured dedicated volume. \
 \n\nWaiting: `build` and `plug` return when done. For a long one use background=true, then `job` with wait_ms=60000; do \
 not poll the queues. Read isError and structuredContent.state: only `landed` advanced trunk. After a lost connection \
@@ -799,11 +799,16 @@ fn call(name: &str, args: &Value, cwd: &Path, data: &mut Value, given: &crate::i
         "plug_queue" => {
             let rows = crate::plug::queue(&repo);
             let mut text = crate::plug::describe_queue(&repo, true);
-            text.push_str(&crate::plug::outlook(&rows, whose(&repo, &cwd, args).as_deref()));
+            if let Some(note) = crate::admin::notice(&repo) {
+                text.push_str(&format!("{note}\n"));
+            } else {
+                text.push_str(&crate::plug::outlook(&rows, whose(&repo, &cwd, args).as_deref()));
+            }
             *data = json!({ "state": "ok", "output": rows });
             Ok(text)
         }
         "wire_new" => {
+            crate::admin::admit(&repo)?;
             let wire_name = args["name"].as_str().context("`name` is required")?;
             let full = flag(args, "full")?;
             let by = author(&repo, &cwd, &json!({ "model": args["model"], "session": args["session"], "transcript": args["transcript"] }))?;
@@ -1373,11 +1378,11 @@ fn call(name: &str, args: &Value, cwd: &Path, data: &mut Value, given: &crate::i
 fn session_folder(repo: Option<&Path>) -> Result<PathBuf> {
     let here = crate::procs::long_name(&std::env::current_dir()?).into_owned();
     let Some(wanted) = repo else { return Ok(here) };
-    let wanted_main = Repo::discover(wanted)
+    let wanted_main = Repo::on_host(wanted)
         .with_context(|| format!("--repo {}: not a repository", wanted.display()))?
         .main;
     let same = |a: &Path, b: &Path| a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase();
-    match Repo::discover(&here) {
+    match Repo::on_host(&here) {
         Ok(r) if same(&r.main, &wanted_main) => Ok(here),
         _ => Ok(wanted_main),
     }
@@ -1498,7 +1503,8 @@ fn open_log(cwd: &Path) {
     if LOG_FILE.get().is_some() {
         return;
     }
-    let Ok(repo) = Repo::open(cwd) else { return };
+    let Ok(repo) = Repo::on_host(cwd) else { return };
+    if !repo.initialised { return; }
     let dir = repo.state.join("mcp");
     let mut old: Vec<PathBuf> = std::fs::read_dir(&dir)
         .into_iter()
@@ -1592,7 +1598,7 @@ fn talk(cwd: &Path, input: &mut impl BufRead, out: &mut impl Write) -> Result<()
             "ping" => Some(Ok(json!({}))),
             "tools/list" => {
                 // Read at each listing, so that turning feedback on needs no restart.
-                let feedback = Repo::open(cwd).map(|r| r.cfg.feedback).unwrap_or(false);
+                let feedback = Repo::on_host(cwd).map(|r| r.initialised && r.cfg.feedback).unwrap_or(false);
                 Some(Ok(json!({ "tools": listed(feedback) })))
             }
             "tools/call" => {

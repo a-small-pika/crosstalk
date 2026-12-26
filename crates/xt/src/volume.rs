@@ -345,6 +345,24 @@ const HOST_FLOOR: u64 = GB;
 /// no block is ever wholly free, so compacting gives back nothing.
 pub const BLOCK_BYTES: u64 = 1 << 20;
 
+/// Physical allocation (which can differ from file length on a sparse host).
+#[cfg(windows)]
+pub fn allocated(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    let path = path.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>();
+    let mut high = 0;
+    // SAFETY: terminated UTF-16 path and valid output pointer.
+    let low = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetCompressedFileSizeW(path.as_ptr(), &mut high)
+    };
+    (low != u32::MAX).then_some((u64::from(high) << 32) | u64::from(low))
+}
+
+#[cfg(not(windows))]
+pub fn allocated(_path: &Path) -> Option<u64> {
+    None
+}
+
 pub fn space(repo: &crate::repo::Repo) -> Option<Space> {
     let mut v = crate::fsclone::volume_info(&repo.cfg.wires_root).ok()?;
     if let Some(plain) = v.root.to_string_lossy().strip_prefix(r"\\?\").map(PathBuf::from) {
@@ -504,71 +522,77 @@ fn letter_of(root: &Path) -> Result<char> {
         .context("the volume has no drive letter")
 }
 
-/// The exact script `grow` runs with administrator rights.
+// No force-dismount. Even after checking jobs and open handles, the last
+// decision must be an atomic Windows check on the volume itself.
+fn detach(file: &str, letter: char) -> String {
+    let lock = include_str!("volume_lock.ps1").replace("__DRIVE__", &letter.to_string());
+    format!(r#"{lock}
+$handle = Get-VolumeLock
+if (!$handle) {{ throw 'XT-BUSY: Windows still reports open files. Nothing detached.' }}
+try {{ Dismount-VHD -Path '{file}' }} finally {{ $handle.Dispose() }}"#)
+}
+
+fn identity(file: &str, letter: char) -> String {
+    format!(r#"$v = Get-VHD -Path '{file}'
+if (!$v.Attached -or $v.DiskNumber -ne (Get-Partition -DriveLetter {letter}).DiskNumber) {{
+    throw 'The configured drive no longer matches the attached virtual disk.'
+}}"#)
+}
+
 pub fn grow_script(file: &Path, letter: char, size_gb: u64) -> String {
     let file = quoted(file);
-    format!(
-        "$v = Get-VHD -Path '{file}'
+    format!(r#"{identity}
 if ($v.Size -ge {bytes}) {{ throw 'Refusing: the volume is already {size_gb} GB or larger.' }}
-if ($v.Attached) {{ Dismount-VHD -Path '{file}' }}
-Resize-VHD -Path '{file}' -SizeBytes {bytes}
-Mount-VHD -Path '{file}'
+{detach}
+try {{ Resize-VHD -Path '{file}' -SizeBytes {bytes} }} finally {{ Mount-VHD -Path '{file}' }}
 $deadline = (Get-Date).AddSeconds(30)
-while (-not (Test-Path '{letter}:\\') -and (Get-Date) -lt $deadline) {{ Start-Sleep -Milliseconds 250 }}
+while (-not (Test-Path '{letter}:\') -and (Get-Date) -lt $deadline) {{ Start-Sleep -Milliseconds 250 }}
+{identity}
 $max = (Get-PartitionSupportedSize -DriveLetter {letter}).SizeMax
 Resize-Partition -DriveLetter {letter} -Size $max
-'Grew {letter}: to {size_gb} GB'",
+'Grew {letter}: to {size_gb} GB'"#,
+        identity = identity(&file, letter),
+        detach = detach(&file, letter),
         bytes = size_gb * GB,
     )
 }
 
-/// Make the volume larger: detach it, enlarge its file, attach it again and
-/// let its partition fill the new room. Refuses while anything uses it.
-pub fn grow(repo: &crate::repo::Repo, size_gb: u64, dry_run: bool) -> Result<String> {
+pub fn grow(repo: &crate::repo::Repo, size_gb: u64, dry_run: bool, queue: bool) -> Result<String> {
     let file = repo.cfg.volume_file.clone().context("this repository's wires are not on a volume in a file")?;
     must_be_disk_file(&file)?;
     let s = space(repo).context("the wires' volume cannot be read")?;
     let letter = letter_of(&s.root)?;
-    if size_gb * GB <= s.total {
+    if size_gb.checked_mul(GB).context("size too large")? <= s.total {
         bail!("the volume is already {} GB; give a larger --size-gb", s.total / GB);
     }
     let script = grow_script(&file, letter, size_gb);
     if dry_run {
         return Ok(format!("Would run, with administrator rights:\n\n{script}"));
     }
-    must_be_idle(&s.root)?;
-    run_as_admin(&script)
+    operate(repo, &s, &file, &script, "grow", queue, false)
 }
 
-/// The exact script `compact` runs with administrator rights.
-///
-/// ReFS tells the volume's file which room it freed only by trimming it, and
-/// keeps that to itself until asked: so the live volume is retrimmed first.
-/// Then, detached, the file is compacted in Full mode. Quick mode finds
-/// freed room by reading an NTFS file system, which this volume does not
-/// have, and so gives back nothing.
+/// Full silently falls back to Prezeroed on a detached VHDX. Mount
+/// read-only without a drive letter for the scan, then restore in finally.
 pub fn compact_script(file: &Path, letter: char) -> String {
     let file = quoted(file);
-    format!(
-        "$before = (Get-Item -LiteralPath '{file}').Length
-$v = Get-VHD -Path '{file}'
-if (!$v.Attached -or $v.DiskNumber -ne (Get-Partition -DriveLetter {letter}).DiskNumber) {{
-    throw 'The configured drive no longer matches the attached virtual disk.'
-}}
-if ($v.Attached) {{
-    Optimize-Volume -DriveLetter {letter} -ReTrim | Out-Null
-    Dismount-VHD -Path '{file}'
-}}
+    format!(r#"$before = (Get-Item -LiteralPath '{file}').Length
+{identity}
+Optimize-Volume -DriveLetter {letter} -ReTrim | Out-Null
+{identity}
+{detach}
 try {{
+    Mount-VHD -Path '{file}' -ReadOnly -NoDriveLetter
     Optimize-VHD -Path '{file}' -Mode Full
 }} finally {{
+    if ((Get-VHD -Path '{file}').Attached) {{ Dismount-VHD -Path '{file}' }}
     Mount-VHD -Path '{file}'
 }}
+{identity}
 $after = (Get-Item -LiteralPath '{file}').Length
-'Compacted {file}: ' + [math]::Round(($before - $after) / 1GB, 1) + ' GB given back'
-if ($v.VhdType -eq 'Dynamic' -and $v.BlockSize -gt {BLOCK_BYTES}) {{
-    'Its file uses ' + ($v.BlockSize / 1MB) + ' MB blocks, and room goes back only a whole block at a time: ReFS frees room in pieces of about a megabyte, so little can come back. A volume made by this version of xt uses 1 MB blocks; to move to one, empty this volume (no wires, copy off anything else on it), then `xt volume remove` and `xt volume create`.'
-}}"
+'Compacted {file}: ' + [math]::Round(($before - $after) / 1GB, 1) + ' GiB given back'"#,
+        identity = identity(&file, letter),
+        detach = detach(&file, letter),
     )
 }
 
@@ -583,14 +607,27 @@ pub fn compact(repo: &crate::repo::Repo, dry_run: bool, when_idle: bool, watch: 
         let policy = if watch { "Watch every 15 minutes. Require 8 GiB potential savings and two idle checks. Wait a day after success.\n" } else { "" };
         return Ok(format!("{policy}Would run, with administrator rights:\n\n{script}"));
     }
+    operate(repo, &s, &file, &script, "compact", when_idle, watch)
+}
+
+fn operate(repo: &crate::repo::Repo, s: &Space, file: &Path, script: &str, action: &str, queue: bool, watch: bool) -> Result<String> {
+    if crate::repo::is_inside(&std::env::current_dir()?, &s.root) {
+        bail!("run volume maintenance from {} outside the volume", repo.main.display());
+    }
+    let ticket = if queue { Some(crate::admin::Ticket::take(repo, action)?) } else { None };
     if watch && !is_elevated() {
         bail!("start xt volume compact --watch in an administrator terminal outside the volume");
     }
     let _watcher = if watch {
         Some(crate::slots::try_named(repo, "compact-watch")?.context("already watching this repository")?)
     } else { None };
-    let when_idle = when_idle || watch;
+    let when_idle = queue || watch;
     let idle = || -> Result<_> {
+        if let Some(ticket) = &ticket {
+            if !ticket.first()? {
+                bail!("an earlier volume request has priority")
+            }
+        }
         let guard = crate::slots::cold_reset(repo)?;
         let plug = crate::slots::try_named(repo, "plug-queue")?.context("plug active")?;
         let check = crate::slots::try_named(repo, "trunk-check")?.context("trunk check active")?;
@@ -601,9 +638,14 @@ pub fn compact(repo: &crate::repo::Repo, dry_run: bool, when_idle: bool, watch: 
     let mut quiet = false;
     let mut last = String::new();
     loop {
+        if watch && crate::admin::notice(repo).is_some() {
+            quiet = false;
+            std::thread::sleep(Duration::from_secs(30));
+            continue;
+        }
         if watch {
             let current = space(repo).context("cannot recheck the wires' volume")?;
-            if current.root != s.root || current.file.as_ref() != Some(&file) {
+            if current.root != s.root || current.file.as_deref() != Some(file) {
                 bail!("volume changed while watching. Nothing detached");
             }
             if !worth_compacting(current.file_bytes, current.total, current.free) {
@@ -614,8 +656,17 @@ pub fn compact(repo: &crate::repo::Repo, dry_run: bool, when_idle: bool, watch: 
         }
         match idle() {
             Ok(locks) if !when_idle || quiet => {
-                let result = run_as_admin(&script)?;
+                let result = run_as_admin(script);
                 drop(locks);
+                if when_idle && result.as_ref().is_err_and(|e| e.to_string().starts_with("XT-BUSY:")) {
+                    quiet = false;
+                    if start.elapsed() >= Duration::from_secs(86400) && !watch {
+                        bail!("volume still open after one day")
+                    }
+                    std::thread::sleep(Duration::from_secs(30));
+                    continue;
+                }
+                let result = result?;
                 if !watch { return Ok(result); }
                 eprintln!("crosstalk: {result}");
                 quiet = false;
@@ -628,7 +679,7 @@ pub fn compact(repo: &crate::repo::Repo, dry_run: bool, when_idle: bool, watch: 
                 quiet = false;
                 if e.to_string() != last {
                     last = e.to_string();
-                    eprintln!("crosstalk: waiting to compact: {last}");
+                    eprintln!("crosstalk: waiting for volume {action}: {last}");
                 }
             }
         }
@@ -701,7 +752,12 @@ mod tests {
         let retrim = script.find("Optimize-Volume -DriveLetter X -ReTrim").unwrap();
         let detach = script.find("Dismount-VHD").unwrap();
         let full = script.find("Optimize-VHD -Path 'C:\\Crosstalk\\volume.vhdx' -Mode Full").unwrap();
-        assert!(retrim < detach && detach < full, "{script}");
+        let readonly = script.find("-ReadOnly -NoDriveLetter").unwrap();
+        let lock = script.find("$handle = Get-VolumeLock").unwrap();
+        assert!(retrim < lock && lock < detach && detach < readonly && readonly < full, "{script}");
+        assert!(script[full..].contains("finally"));
+        let growth = grow_script(Path::new("C:/demo.vhdx"), 'Y', 300);
+        assert!(growth.contains(r"\\.\Y:") && growth.contains("finally { Mount-VHD"));
         assert!(!script.contains("-Mode Quick"));
     }
 

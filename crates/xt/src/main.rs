@@ -2,6 +2,7 @@
 #[macro_use]
 mod say;
 
+mod admin;
 mod already;
 mod artifact;
 mod base;
@@ -1079,6 +1080,9 @@ enum VolumeCmd {
     /// Make the volume larger. Detaches it for a moment, so every wire must be
     /// idle; asks Windows for administrator rights.
     Grow {
+        /// Wait in the owner queue for a quiet volume. Ctrl+C cancels the wait.
+        #[arg(long)]
+        queue: bool,
         /// The new capacity in GB.
         #[arg(long)]
         size_gb: u64,
@@ -1090,7 +1094,7 @@ enum VolumeCmd {
     /// for a moment, so every wire must be idle; asks for administrator rights.
     Compact {
         /// Wait up to a day for two idle observations, then compact once.
-        #[arg(long)]
+        #[arg(long, visible_alias = "queue")]
         when_idle: bool,
         /// Owner only. Stay running elevated and compact idle volumes with at least 8 GiB potential savings.
         #[arg(long, conflicts_with = "when_idle")]
@@ -1936,13 +1940,16 @@ fn run() -> Result<i32> {
                     }
                     println!("{}", volume::remove(&file, dry_run)?);
                 }
-                VolumeCmd::Grow { size_gb, dry_run } => {
-                    println!("{}", volume::grow(&Repo::open(&cwd)?, size_gb, dry_run)?);
+                VolumeCmd::Grow { size_gb, dry_run, queue } => {
+                    println!("{}", volume::grow(&Repo::open(&cwd)?, size_gb, dry_run, queue)?);
                 }
                 VolumeCmd::Compact { dry_run, when_idle, watch } => {
                     println!("{}", volume::compact(&Repo::open(&cwd)?, dry_run, when_idle, watch)?);
                 }
                 VolumeCmd::Status { file, letter } => {
+                    if let Ok(repo) = Repo::discover(&cwd) {
+                        if let Some(note) = admin::notice(&repo) { println!("{note}"); }
+                    }
                     let file = match letter {
                         Some(l) => volume::file_for_letter(l)?,
                         None => file
@@ -1956,6 +1963,19 @@ fn run() -> Result<i32> {
                         println!("{}", file.display());
                         println!("  on the host disk  {}", human(on_host));
                         println!("  capacity          {}", human(capacity));
+                        if let Some(bytes) = volume::allocated(&file) {
+                            println!("  allocated on host {}", human(bytes));
+                            if let Ok(repo) = Repo::discover(&cwd) {
+                                if let Some(s) = volume::space(&repo).filter(|s| s.file.as_ref() == Some(&file)) {
+                                    let used = s.total.saturating_sub(s.free);
+                                    println!("  used inside       {}", human(used));
+                                    println!("  allocation gap    {} (potential only)", human(bytes.saturating_sub(used)));
+                                    if let Some(free) = s.host_free {
+                                        println!("  host free         {}", human(free));
+                                    }
+                                }
+                            }
+                        }
                         if let Some(block) = volume::block_size(&file) {
                             println!("  block size        {}", human(block));
                             if block > volume::BLOCK_BYTES {
@@ -2721,7 +2741,11 @@ fn run() -> Result<i32> {
                 } else {
                     let me = here(&repo, &cwd).ok().map(|(_, n)| n);
                     print!("{}", plug::describe_queue(&repo, true));
-                    print!("{}", plug::outlook(&plug::queue(&repo), me.as_deref()));
+                    if let Some(note) = admin::notice(&repo) {
+                        println!("{note}");
+                    } else {
+                        print!("{}", plug::outlook(&plug::queue(&repo), me.as_deref()));
+                    }
                 }
                 return Ok(0);
             }
@@ -3011,6 +3035,7 @@ fn run() -> Result<i32> {
                 print!("{}", slots::outlook(&repo, me.as_deref()));
                 return Ok(0);
             }
+            admin::admit(&repo)?;
             if trim || trim_all {
                 let freed = housekeep::trim_slots(&repo, trim_all);
                 if cli.json {

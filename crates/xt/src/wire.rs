@@ -3749,6 +3749,7 @@ pub fn launch(repo: &Repo, name: &str, background: bool, run: impl FnOnce() -> R
     let file = creation_file(repo, name);
     let flag = "XT_BACKGROUND_CREATION";
     let worker = background && std::env::var_os(flag).is_some();
+    if !worker { crate::admin::admit(repo)?; }
     if worker {
         std::env::remove_var(flag);
     }

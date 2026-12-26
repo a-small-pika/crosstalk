@@ -3,6 +3,20 @@
 Crosstalk is a preview. Versions before 1.0 may change commands and the layout of
 `.git\crosstalk` between minor versions; the notes below say when one does.
 
+## 0.33.3
+
+- On Windows, the optional startup task checks for compaction before managed
+  work resumes. It can restore a detached volume and optimize it in the same
+  boot pass. Keep the host-side task installed for this feature.
+
+- Volume compaction and growth accept `--queue`. Status, MCP and hooks ask
+  agents to yield while existing work finishes. New work waits before taking
+  slots. Abandoned requests release their locks automatically.
+- Volume status reports actual host allocation on Windows. Both operations
+  require an exclusive volume lock. Compaction uses a read-only mount for
+  Full optimization and restores the normal mount afterwards.
+- Periodic post-build cleanup retries finished, receipt-owned TEMP folders.
+
 ## 0.33.2
 
 - Added `xt init --playtest-project <file.yyp>` to preserve named run results

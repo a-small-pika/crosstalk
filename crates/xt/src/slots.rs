@@ -894,6 +894,9 @@ pub(crate) fn predictions(
 /// again before then. About `me`'s own build when it has one here, else
 /// about a build started now.
 pub fn outlook(repo: &Repo, me: Option<&str>) -> String {
+    if let Some(note) = crate::admin::notice(repo) {
+        return format!("{note}\n");
+    }
     let (busy, line) = snapshot(repo);
     outlook_of(&busy, &line, &history(repo), repo.build_slots(), me, now_unix())
 }

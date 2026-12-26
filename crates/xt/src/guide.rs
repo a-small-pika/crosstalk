@@ -168,7 +168,9 @@ pub const TOPICS: [Topic; 8] = [
 - Command and hooked session temporary folders expire on completion. Save results
   outside TEMP. `xt du` lists large temporary folders and scans the whole drive only
   on a configured dedicated volume. The owner can request
-  `xt volume compact --when-idle` once or --watch in an elevated terminal.
+  `xt volume compact --queue` (also --when-idle) or `xt volume grow --size-gb 300 --queue`
+  from outside the volume. When maintenance is queued, finish active work and leave
+  the volume. Check `xt status` from main. Queued work resumes automatically.
 
 - `xt build --scratch NAME -- <command>` gives the command a registered folder in
   `XT_SCRATCH` for large output. `xt scratch add <folder>` registers an existing folder

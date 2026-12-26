@@ -1026,7 +1026,8 @@ pub fn post_tool_use() -> Result<()> {
     let Ok(input) = read_input() else { return Ok(()) };
     if is_shell(&input) {
         let notes: Vec<String> =
-            [explain_refusal(&input), hidden_build_failure(&input), build_hint(&input)].into_iter().flatten().collect();
+            [explain_refusal(&input), hidden_build_failure(&input), build_hint(&input),
+             Repo::discover(&input_cwd(&input)).ok().and_then(|r| crate::admin::notice(&r))].into_iter().flatten().collect();
         if !notes.is_empty() {
             let event = input["hook_event_name"].as_str().unwrap_or("PostToolUse");
             println!(
@@ -1249,6 +1250,7 @@ pub fn context_for(cwd: &Path, model_known: bool) -> Option<String> {
             false => FEEDBACK_CONTEXT,
         });
     }
+    if let Some(note) = crate::admin::notice(&repo) { text.insert_str(0, &format!("{note}\n")); }
     Some(text)
 }
 
@@ -1567,6 +1569,7 @@ its own branch that shares disk space with the others. Work reaches trunk only t
 - For repeated Rust edits use `xt build --here -- cargo check` in a short-lived wire.
 - Single-target builds release their Cargo target after `--take`. Command and session
   TEMP folders are disposable. Store results in the wire or registered scratch.
+  If maintenance is queued, finish active work, save, and close terminals on the volume. Check xt status from main before resuming.
   With playtest retention, named results go to the cache's playtest-results folder.
 - `xt du` measures configured folders on shared drives and accounts for the
   entire disk on a dedicated Crosstalk volume.

@@ -1055,6 +1055,7 @@ fn follow_wire(repo: &Repo, root: &Path, head: &str, commit: &str) -> (bool, Str
 /// the repository keeps landed wires; a wire that is in use is removed as
 /// soon as nothing uses it.
 pub fn plug(repo: &Repo, root: &Path, name: &str, options: &PlugOptions) -> Result<Outcome> {
+    crate::admin::admit(repo)?;
     let keep_wire = options.keep_wire;
     crate::evidence::validate(&options.evidence).context("Nothing was plugged.")?;
     if let Some(rec) = repo.record(name) {
@@ -1213,6 +1214,7 @@ pub fn describe_queue(repo: &Repo, include_empty: bool) -> String {
     let rows = queue(repo);
     if rows.is_empty() {
         return match include_empty {
+            true if crate::admin::notice(repo).is_some() => "Plug queue empty.\n".into(),
             true => "Plug queue empty: nothing to wait for. `xt plug` starts at once and returns when it is done.\n".into(),
             false => String::new(),
         };
