@@ -218,8 +218,14 @@ to keep a binary. `--single-target off` retains per-slot incremental builds.
 
 With a cache folder configured, commands and hooked sessions get private
 temporary folders. Store results you need outside TEMP. Refresh existing hooks
-with `xt agents install --refresh` and start a new session. Previously untracked
-temp directories stay intact. `xt du` lists the largest ones separately.
+with `xt agents install --refresh` and start a new session. Untracked temp folders
+stay intact by default. For GameMaker playtests an owner can set
+`xt init --playtest-project C:\Games\Demo\Demo.yyp`. Crosstalk saves named
+results to `playtest-results` under the cache before owned TEMP expires.
+Periodic cleanup and `xt gc` can trim byte-identical inputs in idle legacy
+mirrors. See [playtest retention](docs/guide.md#playtest-retention) for
+the layout and safeguards. `xt du` lists large temp folders separately.
+
 For repeated Rust checks use `xt build --here -- cargo check` in a short-lived
 wire. Disposable clones normally turn off incremental writes. The persistent
 gate and in-place builds keep the project's settings. Admission samples peak

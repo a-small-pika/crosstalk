@@ -1086,6 +1086,9 @@ pub fn context_for(cwd: &Path, model_known: bool) -> Option<String> {
             });
         }
         if repo.cfg.cache_dir.is_some() {
+            if repo.cfg.playtest_project.is_some() {
+                text.push_str(" Named playtest results go to playtest-results under the configured cache.");
+            }
             text.push_str(" Command and session TEMP folders are disposable. Use registered scratch to keep results. `xt du` scopes shared drives to configured folders.");
         }
         if repo.rust_cache_on() {
@@ -1564,6 +1567,7 @@ its own branch that shares disk space with the others. Work reaches trunk only t
 - For repeated Rust edits use `xt build --here -- cargo check` in a short-lived wire.
 - Single-target builds release their Cargo target after `--take`. Command and session
   TEMP folders are disposable. Store results in the wire or registered scratch.
+  With playtest retention, named results go to the cache's playtest-results folder.
 - `xt du` measures configured folders on shared drives and accounts for the
   entire disk on a dedicated Crosstalk volume.
 - Short of disk space: `xt wire trim` in your finished wire, then show the owner

@@ -29,6 +29,7 @@ mod mcp;
 mod metrics;
 mod notes;
 mod owner;
+mod playtests;
 mod plug;
 mod procs;
 mod provenance;
@@ -222,6 +223,9 @@ enum Cmd {
         /// for agent sessions, or `none` (default on a volume: `cache` at its root).
         #[arg(long)]
         cache_dir: Option<String>,
+        /// Keep named playtest results outside TEMP and trim verified idle mirror files. A .yyp path or none.
+        #[arg(long, value_name = "FILE|none")]
+        playtest_project: Option<String>,
         /// Remove a wire once it has landed, or as soon as nothing uses it:
         /// `on` (the default for repositories set up from 0.4 on) or `off`.
         #[arg(long, value_name = "on|off")]
@@ -1356,6 +1360,7 @@ fn run() -> Result<i32> {
             volume_file,
             trunk_branch,
             cache_dir,
+            playtest_project,
             drop_after_plug,
             keep_goldens,
             kept_days,
@@ -1521,6 +1526,14 @@ fn run() -> Result<i32> {
                 list.retain(|p| repo.cfg.seed.contains(p));
                 !list.is_empty()
             });
+            if let Some(project) = playtest_project {
+                repo.cfg.playtest_project = if project == "none" {
+                    None
+                } else {
+                    Some(playtests::validate(&cwd.join(project))?)
+                };
+                changed = true;
+            }
             if let Some(gb) = storage_limit_gb {
                 repo.cfg.storage_limit_gb = gb;
                 changed = true;
@@ -3673,6 +3686,10 @@ fn show_setup(repo: &Repo) -> String {
     if repo.cfg.single_target.is_some() {
         command.push(format!("--single-target {target}"));
     }
+    if let Some(project) = &repo.cfg.playtest_project {
+        out.push_str(&format!("Storage policy --playtest-project {}\n", project.display()));
+        command.push(format!("--playtest-project {}", quote(&project.to_string_lossy())));
+    }
     for (flag, gb) in [
         ("storage-limit-gb", repo.cfg.storage_limit_gb),
         ("slot-limit-gb", repo.cfg.slot_limit_gb),
@@ -3857,6 +3874,9 @@ fn init(
     println!("Crosstalk is set up in {}", repo.main.display());
     println!("  wires        {}", repo.cfg.wires_root.display());
     println!("  crosstalk    {}", repo.cfg.xt_dir.display());
+    if let Some(p) = &repo.cfg.playtest_project {
+        println!("  playtests    {} (keep run results, trim idle duplicates)", p.display());
+    }
     match &repo.cfg.cache_dir {
         Some(d) => println!("  caches       {} (package caches and temporary files)", d.display()),
         None => println!("  caches       where the machine keeps them"),

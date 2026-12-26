@@ -125,7 +125,7 @@ const SHORT: &[Listed] = &[
     ),
     (
         "build",
-        "Run a heavy build or test suite in a build slot, where agents take turns. Returns when the command is done, or a job_id with background. Use `take` for files to keep. Single-target builds discard the private Cargo target after publication. TEMP is disposable. Run quick commands in your shell instead.",
+        "Run a heavy build or test suite in a build slot, where agents take turns. Returns when the command is done, or a job_id with background. Use `take` for files to keep. Single-target builds discard the private Cargo target after publication. TEMP is disposable except for configured playtest results. Run quick commands in your shell instead.",
         &[
             ("command", "The program and its arguments, one per item"),
             ("take", "Output to copy into the wire after success: `<path>` or `<path>=<where>`. List every program you use together"),
@@ -536,7 +536,7 @@ A wire is for one piece of work and goes after it lands. Finished work that wait
 Give `model`, `session` and `transcript` once, to `status` or `wire_new`. \
 \n\nHeavy builds and tests: `build`, or `xt build -- <command>` in a shell with nothing piped after it. One user at a \
 time: `xt lock <name> -- <command>`. A refused write: `own`. Find code, notes and tasks: `search`; claim a task with \
-`task_update`. Save uncommitted work with `xt checkpoint`. Keep output via `take` or registered scratch. Use `xt build --here -- cargo check` for repeated edits in a wire. Command and session TEMP folders are disposable. \
+`task_update`. Save uncommitted work with `xt checkpoint`. Keep output via `take` or registered scratch. Use `xt build --here -- cargo check` for repeated edits in a wire. TEMP expires. With playtest retention, named saves, logs and shots move to playtest-results under the cache. \
 `xt du` scans the whole drive only for a configured dedicated volume. \
 \n\nWaiting: `build` and `plug` return when done. For a long one use background=true, then `job` with wait_ms=60000; do \
 not poll the queues. Read isError and structuredContent.state: only `landed` advanced trunk. After a lost connection \

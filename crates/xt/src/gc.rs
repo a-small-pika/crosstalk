@@ -112,6 +112,7 @@ pub fn old_goldens(repo: &Repo) -> Vec<std::path::PathBuf> {
 
 pub fn run(repo: &Repo, landed: bool) -> Result<Report> {
     crate::temporary::sweep(repo, None, None);
+    crate::playtests::sweep(repo, None, false);
     if repo.single_target() {
         for i in 0..repo.build_slots() {
             if let Ok(Some(_slot)) = crate::slots::try_index(repo, i, "xt", "cleaning abandoned target") {
@@ -269,6 +270,7 @@ pub fn run(repo: &Repo, landed: bool) -> Result<Report> {
 /// Report candidates without running a sweep, pruning Git or changing a wire.
 pub fn preview(repo: &Repo, landed: bool, plan: &mut crate::storage::Plan) -> Result<()> {
     crate::temporary::sweep(repo, None, Some(plan));
+    crate::playtests::sweep(repo, Some(plan), false);
     let hour = Duration::from_secs(3600);
     let dirs = |p: &Path| fs::read_dir(p).into_iter().flatten().flatten().map(|e| e.path()).collect::<Vec<_>>();
     let days = repo.cfg.kept_days();

@@ -90,6 +90,9 @@ pub struct Config {
     /// for everything. `None` leaves them where the machine has them.
     #[serde(default)]
     pub cache_dir: Option<PathBuf>,
+    /// A project whose named test runs keep evidence outside disposable TEMP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playtest_project: Option<PathBuf>,
     /// Remove a wire once it has landed: at once, or as soon as nothing uses
     /// it. On for repositories set up from 0.4 on; a configuration written
     /// before lacks it and keeps its wires.
@@ -550,6 +553,7 @@ impl Repo {
             trunk_branch: String::new(),
             initial_trunk: None,
             cache_dir: None,
+            playtest_project: None,
             drop_after_plug: true,
             keep_goldens: 0,
             kept_days: None,

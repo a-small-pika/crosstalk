@@ -168,6 +168,9 @@ Built:
   never deleted: `xt feedback mark read|resolved|open` sets their state (`--in
   <version>` for the fix), and an addition with `--same-as` to a resolved entry from
   an xt at least as new as the fix opens it again.
+- **Playtests:** `playtests.rs`. The opt-in `--playtest-project` policy rescues
+  run data before receipt-owned TEMP expires and compares old mirror inputs
+  with the source during GC. Never bulk-delete untracked directories.
 - **Caches:** `xt init --cache-dir` points package caches and `TEMP` at a folder on the
   volume for every command xt runs and every Claude Code session, and `--incremental`
   and `--sccache` set how they build (`cache.rs`).

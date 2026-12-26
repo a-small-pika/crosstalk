@@ -425,6 +425,7 @@ pub fn after_build_global(repo: &Repo, already_trimmed: Option<usize>, published
     let low = crate::volume::space(repo).is_some_and(|s| s.needs_room());
     if is_due && crate::slots::waiting(repo).is_empty() {
         crate::warm::remove_idle(repo, repo.build_slots());
+        crate::playtests::sweep(repo, None, true);
     }
     if is_due && !low {
         out.add(trim_cache(repo));

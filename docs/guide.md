@@ -2042,7 +2042,35 @@ Refresh installed hooks and open a new session to pick up the change. On Windows
 later builds, wire creation and GC retry abandoned directories. A matching
 ownership record and marker are required. `xt du` lists the largest temporary
 folders separately and `xt du --json` includes all measured temporary folders.
-Untracked legacy folders require review.
+Untracked legacy folders require review unless an owner opts into the
+narrow duplicate-input check described below.
+
+#### Playtest retention
+
+The owner can opt in with `xt init --playtest-project C:\Games\Demo\Demo.yyp`.
+Use a real, unlinked source project outside TEMP with a name made of letters,
+digits, underscores or hyphens. Check the setting with `xt init --show` and
+turn it off for future runs with `xt init --playtest-project none`.
+
+For a project named Demo, put named tests in `TEMP/demo-play/<run>` or another
+top-level folder starting with `demo-`. Within an owned command or session,
+Crosstalk moves results to `<cache>/playtest-results/<id>/<group>/<run>`
+before releasing TEMP. It keeps saves, logs, screenshots and server data
+beside a disposable `Demo/Demo.yyp` mirror. Embedded save and capture folders
+are rescued too. GameMaker sprite frames stay disposable. Keep source edits
+in a wire. If a move fails, cleanup leaves the receipt and remaining TEMP
+for a retry. Retained results count against storage and do not expire.
+Ordinary TEMP outside the configured groups remains disposable.
+
+For older runs directly under `<cache>/tmp/demo-*/<run>`, results stay in
+place. A run must have a log.txt, a local, shots or data folder, an air.toml
+and a mirrored Demo.yyp identical to the configured source. After at least
+24 hours of inactivity, maintenance checks one eligible run per periodic
+pass. `xt gc --dry-run` previews and `xt gc` checks all eligible runs.
+Only byte-identical files in project input directories can be removed.
+Changed files, linked trees, evidence, unverified caches and busy runs are
+skipped. The one-time cleanup of previously reviewed build output is separate.
+
 
 ```powershell
 xt init --cache-dir X:\cache

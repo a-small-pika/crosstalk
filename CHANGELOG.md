@@ -3,6 +3,15 @@
 Crosstalk is a preview. Versions before 1.0 may change commands and the layout of
 `.git\crosstalk` between minor versions; the notes below say when one does.
 
+## 0.33.2
+
+- Added `xt init --playtest-project <file.yyp>` to preserve named run results
+  when disposable command or session TEMP is released. Save conflicts leave
+  the original files in place for retry.
+- With this policy, periodic maintenance and GC also check idle legacy runs
+  for byte-identical project inputs. Run logs, screenshots, saves and changed
+  inputs stay in place. Use `xt gc --dry-run` to preview.
+
 ## 0.33.1
 
 - Fix excessive disk reservations that blocked landings after large standalone

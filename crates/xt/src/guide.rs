@@ -162,6 +162,9 @@ pub const TOPICS: [Topic; 8] = [
 
 ### Output and disk space
 
+- With owner setting `xt init --playtest-project Demo.yyp`, use
+  `TEMP/demo-play/<run>` for named results. The cache's playtest-results
+  folder keeps saves, logs and shots. Project mirrors remain disposable.
 - Command and hooked session temporary folders expire on completion. Save results
   outside TEMP. `xt du` lists large temporary folders and scans the whole drive only
   on a configured dedicated volume. The owner can request

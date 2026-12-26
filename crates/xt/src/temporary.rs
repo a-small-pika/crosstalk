@@ -11,12 +11,16 @@ struct Owner {
     pid: u32,
     session: Option<String>,
     token: String,
+    #[serde(default)]
+    playtest: Option<String>,
 }
 
 pub struct Temp {
     receipt: PathBuf,
     path: PathBuf,
+    source: Option<PathBuf>,
     token: String,
+    playtest: Option<String>,
 }
 
 fn digest(s: &str) -> String {
@@ -58,7 +62,9 @@ impl Temp {
         Some(Self {
             receipt,
             path,
+            source: repo.cfg.playtest_project.as_deref().and_then(Path::parent).map(Path::to_owned),
             token: owner.token.clone(),
+            playtest: owner.playtest.clone().or_else(|| crate::playtests::name(repo)),
         })
     }
 
@@ -72,7 +78,7 @@ impl Temp {
         };
         let session = session.map(digest);
         let token = digest(&format!("{:?}-{pid}-{:?}", repo.state, std::time::SystemTime::now()));
-        let owner = Owner { pid, session, token };
+        let owner = Owner { pid, session, token, playtest: crate::playtests::name(repo) };
         let temp = Self::open(repo, &owner).unwrap();
         ensure!(plain(&temp.receipt) && plain(&temp.path), "linked temporary path");
         fs::create_dir_all(receipt_root(repo))?;
@@ -98,7 +104,13 @@ impl Temp {
         if !self.owned() || wire::is_in_use(&self.path) {
             return;
         }
-        if release(&self.path, ".xt-owner").is_ok() {
+        if let Some(project) = &self.playtest {
+            if let Err(err) = crate::playtests::preserve(&self.path, &self.token, project, self.source.as_deref()) {
+                eprintln!("crosstalk: keeping TEMP {} until playtest results can be saved: {err}", self.path.display());
+                return;
+            }
+        }
+        if self.owned() && release(&self.path, ".xt-owner").is_ok() {
             let _ = fs::remove_file(&self.receipt);
         }
     }
@@ -204,7 +216,11 @@ pub fn sweep(repo: &Repo, ending: Option<&str>, mut preview: Option<&mut crate::
         }
         if let Some(plan) = preview.as_deref_mut() {
             if t.owned() && !wire::is_in_use(&t.path) {
-                plan.candidate("finished temporary files", &t.path);
+                if t.playtest.is_some() {
+                    plan.notes.push(format!("Finished TEMP {} will keep named playtest results before cleanup", t.path.display()));
+                } else {
+                    plan.candidate("finished temporary files", &t.path);
+                }
             }
         } else {
             t.clear();
@@ -230,7 +246,7 @@ mod tests {
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .spawn().unwrap();
-        let owner = Owner { pid: child.id(), session: None, token: t.token.clone() };
+        let owner = Owner { pid: child.id(), session: None, token: t.token.clone(), playtest: None };
         fs::write(&t.receipt, serde_json::to_vec(&owner).unwrap()).unwrap();
         sweep(&repo, None, None);
         assert!(t.path.exists());
